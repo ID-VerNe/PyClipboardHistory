@@ -14,7 +14,7 @@ use pyclip_core::{CaptureEvent, HistoryEntry};
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
 use crate::fonts;
 use crate::format::TimestampFormatter;
-use crate::list::{Filter, ListState, RowAction};
+use crate::list::{Filter, ListState, RowAction, should_trigger_fuzzy};
 use crate::platform;
 use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::system::{self, SystemAction};
@@ -291,9 +291,27 @@ impl PyClipApp {
                             "[list] 首屏返回 {count} 条（has_more={}，generation={generation}）",
                             self.list.has_more
                         );
+                        self.maybe_request_fuzzy(generation, count);
                     }
                 }
                 Err(message) => self.list.fail_first(generation, message),
+            },
+            AppEvent::FuzzyResults { generation, result } => match result {
+                Ok(entries) => {
+                    if generation != self.list.generation {
+                        println!("[search] 丢弃过期的模糊响应（generation={generation}）");
+                        return;
+                    }
+                    let count = entries.len();
+                    if self.list.merge_fuzzy(generation, entries) {
+                        println!(
+                            "[search] 模糊兜底并入 {count} 条（共 {} 条，generation={generation}）",
+                            self.list.entries.len()
+                        );
+                    }
+                }
+                // 模糊兜底失败不得影响已经展示的 SQL 结果。
+                Err(message) => eprintln!("[search] 模糊兜底失败（已忽略）: {message}"),
             },
             AppEvent::MorePage {
                 generation,
@@ -337,6 +355,28 @@ impl PyClipApp {
                     println!("[list] 捕获{kind} #{id} 不匹配当前筛选/搜索，忽略");
                 }
             }
+        }
+    }
+
+    /// 首屏 SQL 结果过少时提交一次模糊兜底请求（仅第一页）。
+    fn maybe_request_fuzzy(&mut self, generation: u64, sql_count: usize) {
+        if !should_trigger_fuzzy(self.list.filter, &self.list.query, sql_count) {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let request = DbRequest::FuzzyFallback {
+            generation,
+            filter: self.list.filter.history_filter(),
+            query: self.list.query.clone(),
+        };
+        match session.send(request) {
+            Ok(()) => println!(
+                "[search] 触发模糊兜底: {:?}（SQL {sql_count} 条，generation={generation}）",
+                self.list.query
+            ),
+            Err(err) => eprintln!("[search] 模糊兜底请求失败（已忽略）: {err}"),
         }
     }
 
@@ -587,7 +627,9 @@ impl PyClipApp {
             self.reload_first(true);
             return;
         }
-        if self.debounce.has_pending() && !ime_busy {
+        if self.debounce.has_pending() {
+            // IME 组合/提交帧会顺延截止时间；这里必须继续安排重绘，
+            // 否则最终查询要等到光标闪烁或下一次输入才会触发。
             ctx.request_repaint_after(self.debounce.remaining(now));
         }
     }

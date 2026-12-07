@@ -16,10 +16,13 @@ mod tests;
 pub use error::DbError;
 pub use models::{HistoryEntry, HistoryFilter};
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+
+use crate::search::{FuzzyQuery, MIN_FUZZY_QUERY_CHARS, derive_pinyin, normalize_candidate};
 
 /// 基表建表语句与四个索引。
 const SCHEMA_BASE: &str = r#"
@@ -84,6 +87,24 @@ const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview,
 /// IMAGE 记录的路径对：`(content, thumbnail_path)`。
 pub type ImagePathPair = (Option<String>, Option<String>);
 
+/// 模糊兜底的候选行：已转小写的正文与全拼。
+#[derive(Debug, Clone)]
+struct FuzzyCandidate {
+    id: i64,
+    content: String,
+    pinyin: String,
+    is_favorite: bool,
+}
+
+/// 拼音回填结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillReport {
+    /// 本次实际更新（写入拼音列）的条数。
+    pub updated: usize,
+    /// 检查过但无需处理（不含 CJK）的条数。
+    pub skipped: usize,
+}
+
 /// SQLite 数据层封装。
 ///
 /// 内部持有单个 `rusqlite::Connection`，与 Electron 版 better-sqlite3 的单连接语义一致。
@@ -91,6 +112,8 @@ pub struct Db {
     conn: Connection,
     /// 数据库文件路径；图片目录与一次性清理标记均从它派生。
     path: PathBuf,
+    /// 模糊兜底候选缓存；插入/删除/回填后失效，避免每次查询都全表重读。
+    fuzzy_cache: RefCell<Option<Vec<FuzzyCandidate>>>,
 }
 
 impl Db {
@@ -122,7 +145,11 @@ impl Db {
         conn.pragma_update(None, "cache_size", -20_000i64)?;
         conn.pragma_update(None, "mmap_size", 67_108_864i64)?;
 
-        let db = Self { conn, path };
+        let db = Self {
+            conn,
+            path,
+            fuzzy_cache: RefCell::new(None),
+        };
         db.init()?;
         Ok(db)
     }
@@ -191,7 +218,10 @@ impl Db {
     }
 
     /// 重建 FTS：drop 触发器与虚拟表后重建，并 INSERT-SELECT 全量回灌。
-    fn rebuild_fts(&self) -> Result<(), DbError> {
+    ///
+    /// 外部内容表的 `UPDATE` 不会触发索引更新；拼音回填等就地改列的操作必须
+    /// 走这里（而不是 FTS5 的 `rebuild` 命令，见 Step 2 的验证结论）。
+    pub fn rebuild_fts(&self) -> Result<(), DbError> {
         self.conn.execute_batch(
             "DROP TRIGGER IF EXISTS clipboard_history_ai;
              DROP TRIGGER IF EXISTS clipboard_history_ad;
@@ -321,9 +351,207 @@ impl Db {
         Ok(id)
     }
 
+    /// 模糊兜底查询：仅匹配 TEXT 行的 content / content_pinyin。
+    ///
+    /// 评分语义对齐 Electron 版 fuse.js：归一化编辑距离 ≤ 0.3 即命中，允许
+    /// 任意位置子串、大小写不敏感、相邻字符互换算一次编辑。查询长度不足
+    /// 4 个字符、筛选为 IMAGE 或没有候选时返回空列表。
+    ///
+    /// 与 Electron 不同的是结果尊重当前筛选：`Favorites` 只并入收藏项，
+    /// `IMAGE` 直接不触发（Electron 在两种筛选下也会混入文本结果）。
+    pub fn fuzzy_search(
+        &self,
+        query: &str,
+        filter: HistoryFilter,
+        limit: i64,
+    ) -> Result<Vec<HistoryEntry>, DbError> {
+        if filter == HistoryFilter::Image {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.trim();
+        if trimmed.chars().count() < MIN_FUZZY_QUERY_CHARS {
+            return Ok(Vec::new());
+        }
+        let Some(fuzzy) = FuzzyQuery::new(trimmed) else {
+            return Ok(Vec::new());
+        };
+
+        self.ensure_fuzzy_cache()?;
+
+        let mut scored: Vec<(f64, usize, i64)> = Vec::new();
+        {
+            let cache = self.fuzzy_cache.borrow();
+            let candidates = cache.as_deref().expect("模糊候选缓存应已填充");
+            for (index, candidate) in candidates.iter().enumerate() {
+                if filter.favorites_only() && !candidate.is_favorite {
+                    continue;
+                }
+                let mut best = fuzzy.score(&candidate.content);
+                if let Some(score) = fuzzy.score(&candidate.pinyin) {
+                    best = Some(best.map_or(score, |current| current.min(score)));
+                }
+                if let Some(score) = best {
+                    scored.push((score, index, candidate.id));
+                }
+            }
+        }
+
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 分数升序；同分按缓存顺序（timestamp 倒序）稳定排列。
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        scored.truncate(limit.max(0) as usize);
+        let ids: Vec<i64> = scored.iter().map(|(_, _, id)| *id).collect();
+        self.fetch_entries_by_ids(&ids)
+    }
+
+    /// 一次性拼音回填：仅处理含 CJK 且拼音列为 `NULL` 的 TEXT 行。
+    ///
+    /// 更新后必须重建 FTS（外部内容表的 UPDATE 不会更新索引）；重复执行幂等，
+    /// 只有确实发生更新时才重建索引。
+    pub fn backfill_pinyin(&self) -> Result<BackfillReport, DbError> {
+        let mut rows: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, content FROM clipboard_history
+                 WHERE data_type = 'TEXT'
+                   AND (content_pinyin IS NULL OR content_initials IS NULL)",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in mapped {
+                rows.push(row?);
+            }
+        }
+
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        if !rows.is_empty() {
+            let tx = self.conn.unchecked_transaction()?;
+            for (id, content) in &rows {
+                match derive_pinyin(content) {
+                    Some((pinyin, initials)) => {
+                        tx.execute(
+                            "UPDATE clipboard_history
+                             SET content_pinyin = ?, content_initials = ?
+                             WHERE id = ?",
+                            params![pinyin, initials, id],
+                        )?;
+                        updated += 1;
+                    }
+                    // 不含 CJK 的行无需拼音，保持 NULL。
+                    None => skipped += 1,
+                }
+            }
+            tx.commit()?;
+        }
+
+        if updated > 0 {
+            self.rebuild_fts()?;
+            self.invalidate_fuzzy_cache();
+        }
+        Ok(BackfillReport { updated, skipped })
+    }
+
+    /// 按 id 批量取完整条目，按 timestamp 倒序（与 Electron 版一致）。
+    fn fetch_entries_by_ids(&self, ids: &[i64]) -> Result<Vec<HistoryEntry>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!("{SELECT_COLUMNS} WHERE id IN ({placeholders}) ORDER BY timestamp DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(ids.iter().copied().map(Value::Integer)),
+            map_entry,
+        )?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// 确保模糊候选缓存已加载（TEXT 行，按 timestamp 倒序）。
+    fn ensure_fuzzy_cache(&self) -> Result<(), DbError> {
+        if self.fuzzy_cache.borrow().is_some() {
+            return Ok(());
+        }
+        let candidates = self.load_fuzzy_candidates()?;
+        *self.fuzzy_cache.borrow_mut() = Some(candidates);
+        Ok(())
+    }
+
+    /// 读取全部 TEXT 候选并转小写，供模糊匹配复用。
+    fn load_fuzzy_candidates(&self) -> Result<Vec<FuzzyCandidate>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, content, COALESCE(content_pinyin, ''), is_favorite
+             FROM clipboard_history
+             WHERE data_type = 'TEXT'
+             ORDER BY timestamp DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let content: String = row.get(1)?;
+            let pinyin: String = row.get(2)?;
+            let is_favorite: i64 = row.get(3)?;
+            Ok(FuzzyCandidate {
+                id: row.get(0)?,
+                content: normalize_candidate(&content),
+                pinyin: normalize_candidate(&pinyin),
+                is_favorite: is_favorite != 0,
+            })
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        Ok(candidates)
+    }
+
+    /// 缓存已加载时，把新插入的 TEXT 条目放到最前面（timestamp 最新）。
+    fn cache_push(&self, id: i64, content: &str, pinyin: Option<&str>) {
+        let mut cache = self.fuzzy_cache.borrow_mut();
+        let Some(candidates) = cache.as_mut() else {
+            return;
+        };
+        candidates.insert(
+            0,
+            FuzzyCandidate {
+                id,
+                content: normalize_candidate(content),
+                pinyin: normalize_candidate(pinyin.unwrap_or_default()),
+                is_favorite: false,
+            },
+        );
+    }
+
+    /// 缓存已加载时，移除被删除的条目。
+    fn cache_remove(&self, id: i64) {
+        let mut cache = self.fuzzy_cache.borrow_mut();
+        if let Some(candidates) = cache.as_mut() {
+            candidates.retain(|candidate| candidate.id != id);
+        }
+    }
+
+    /// 缓存已加载时，同步收藏状态（影响 Favorites 筛选下的模糊结果）。
+    fn cache_set_favorite(&self, id: i64, is_favorite: bool) {
+        let mut cache = self.fuzzy_cache.borrow_mut();
+        if let Some(candidates) = cache.as_mut() {
+            if let Some(candidate) = candidates.iter_mut().find(|candidate| candidate.id == id) {
+                candidate.is_favorite = is_favorite;
+            }
+        }
+    }
+
+    /// 使模糊候选缓存失效（下次查询时重读）。
+    fn invalidate_fuzzy_cache(&self) {
+        *self.fuzzy_cache.borrow_mut() = None;
+    }
+
     /// 新增记录；按 hash 去重，重复时仅提升 timestamp 并返回原 id。
     ///
-    /// 本步不做拼音推导，`content_pinyin` / `content_initials` 先写 NULL。
+    /// 新插入的 `TEXT` 行会派生并写入 `content_pinyin` / `content_initials`；
+    /// 重复内容只提升时间戳，不改写拼音列；图片等其他类型保持 `NULL`。
     pub fn add_entry(
         &self,
         data_type: &str,
@@ -340,21 +568,46 @@ impl Db {
             return Ok(id);
         }
 
+        let pinyin = if data_type == "TEXT" {
+            derive_pinyin(content)
+        } else {
+            None
+        };
+        let (content_pinyin, content_initials) = match pinyin {
+            Some((pinyin, initials)) => (Some(pinyin), Some(initials)),
+            None => (None, None),
+        };
+
         self.conn.execute(
             r#"INSERT INTO clipboard_history
                  (data_type, content, preview, thumbnail_path, content_hash, content_pinyin, content_initials)
-               VALUES (?, ?, ?, ?, ?, NULL, NULL)"#,
-            params![data_type, content, preview, thumbnail_path, content_hash],
+               VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+            params![
+                data_type,
+                content,
+                preview,
+                thumbnail_path,
+                content_hash,
+                content_pinyin,
+                content_initials
+            ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        if data_type == "TEXT" {
+            self.cache_push(id, content, content_pinyin.as_deref());
+        }
+        Ok(id)
     }
 
     /// 切换收藏状态。
     pub fn toggle_favorite(&self, id: i64) -> Result<(), DbError> {
-        self.conn.execute(
-            "UPDATE clipboard_history SET is_favorite = NOT is_favorite WHERE id = ?",
+        let favorite: i64 = self.conn.query_row(
+            "UPDATE clipboard_history SET is_favorite = NOT is_favorite WHERE id = ?
+             RETURNING is_favorite",
             [id],
+            |row| row.get(0),
         )?;
+        self.cache_set_favorite(id, favorite != 0);
         Ok(())
     }
 
@@ -362,6 +615,7 @@ impl Db {
     pub fn delete_entry(&self, id: i64) -> Result<(), DbError> {
         self.conn
             .execute("DELETE FROM clipboard_history WHERE id = ?", [id])?;
+        self.cache_remove(id);
         Ok(())
     }
 

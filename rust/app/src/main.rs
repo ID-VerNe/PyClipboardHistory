@@ -34,6 +34,7 @@ const USAGE: &str = "\
 
   （无参数）         启动 GUI（历史列表、搜索、筛选、回贴）
   --probe            启动无头文本剪贴板探针
+  --backfill-pinyin  为含中文的旧文本条目一次性回填拼音搜索列（默认不执行）
   --db <path>        指定数据库路径（默认 ~/.pyclipboard-history/storage/clipboard.db）
   --interval-ms <n>  探针轮询间隔（毫秒，默认 200）
   --no-auto-hide     GUI 失焦与 Esc 均不隐藏（测试用；点击条目回贴仍会隐藏）
@@ -45,6 +46,7 @@ const USAGE: &str = "\
 /// 命令行参数。
 struct Options {
     probe: bool,
+    backfill_pinyin: bool,
     db_path: Option<PathBuf>,
     interval_ms: u64,
     no_auto_hide: bool,
@@ -53,6 +55,7 @@ struct Options {
 fn main() {
     let mut options = Options {
         probe: false,
+        backfill_pinyin: false,
         db_path: None,
         interval_ms: DEFAULT_INTERVAL_MS,
         no_auto_hide: false,
@@ -63,6 +66,7 @@ fn main() {
     while index < args.len() {
         match args[index].as_str() {
             "--probe" => options.probe = true,
+            "--backfill-pinyin" => options.backfill_pinyin = true,
             "--no-auto-hide" => options.no_auto_hide = true,
             "--db" => {
                 index += 1;
@@ -98,6 +102,10 @@ fn main() {
         index += 1;
     }
 
+    if options.backfill_pinyin {
+        run_backfill(&options);
+        return;
+    }
     if options.probe {
         run_probe(&options);
     } else {
@@ -204,6 +212,63 @@ fn hide_orphan_console_window() {
 
 #[cfg(not(windows))]
 fn hide_orphan_console_window() {}
+
+/// 一次性拼音回填：为含中文且拼音列为 NULL 的 TEXT 行补齐搜索列并重建 FTS。
+///
+/// 默认不自动执行；重复执行幂等，只有确实更新了行才重建索引。
+fn run_backfill(options: &Options) {
+    let path = match &options.db_path {
+        Some(path) => path.clone(),
+        None => match Db::default_path() {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("无法确定默认数据库路径: {err}");
+                process::exit(1);
+            }
+        },
+    };
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            eprintln!("无法创建数据库目录 {}: {err}", parent.display());
+            process::exit(1);
+        }
+    }
+
+    let db = match Db::open(&path) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("无法打开数据库 {}: {err}", path.display());
+            process::exit(1);
+        }
+    };
+
+    println!(
+        "PyClipboardHistory (Rust) 拼音回填 v{}",
+        pyclip_core::version()
+    );
+    println!("数据库: {}", path.display());
+
+    match db.backfill_pinyin() {
+        Ok(report) => {
+            println!(
+                "[backfill] 处理 {} 条，跳过 {} 条",
+                report.updated, report.skipped
+            );
+            if let Err(err) = db.checkpoint() {
+                eprintln!("[backfill] WAL checkpoint 失败（不影响结果）: {err}");
+            }
+            println!("[backfill] 完成");
+        }
+        Err(err) => {
+            eprintln!("[backfill] 执行失败，数据未提交: {err}");
+            process::exit(1);
+        }
+    }
+}
 
 /// 运行无头探针：打开数据库、启动监听并阻塞等待。
 fn run_probe(options: &Options) {

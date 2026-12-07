@@ -1,0 +1,258 @@
+//! 搜索增强：CJK 拼音派生与模糊兜底评分。
+//!
+//! 拼音派生对齐 Electron 版 `src/main/db.js` 的 `derivePinyinColumns`：
+//! 连续非中文片段视为一个 token（`nonZh:'consecutive'`），`ü` 统一写作 `v`。
+//!
+//! 模糊评分对齐 Electron 版 fuse.js 的 `threshold: 0.3`（`ignoreLocation`、
+//! 任意位置子串）：用「自由首尾的 Damerau-Levenshtein（OSA）」计算查询与
+//! 文本任意子串的最小编辑距离，归一化后不超过阈值即命中。
+
+use pinyin::ToPinyin;
+
+/// 模糊兜底的最小查询长度（对齐 Electron 版的 `trim().length >= 4`）。
+pub const MIN_FUZZY_QUERY_CHARS: usize = 4;
+
+/// 模糊兜底最多返回的条数（Electron 版 `searchFuzzy(query, 50)`）。
+pub const FUZZY_RESULT_LIMIT: i64 = 50;
+
+/// 模糊命中阈值，对齐 fuse.js 的 `threshold: 0.3`。
+pub const FUZZY_THRESHOLD: f64 = 0.3;
+
+/// 单个字段参与模糊扫描的最大字符数。
+///
+/// 极端长的剪贴板内容（实测库中存在 6MB 的单条文本）若整段做编辑距离计算，
+/// 单次兜底会阻塞查询线程 1s 以上；这里限制扫描前缀，覆盖绝大多数条目，
+/// 超出部分仍可被 SQL 子串搜索命中（见 PR 的已知限制）。
+const FUZZY_SCAN_CHARS: usize = 4_096;
+
+/// 判断文本是否包含 CJK 统一表意文字（U+4E00–U+9FFF，与 Electron 正则一致）。
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk)
+}
+
+/// 是否为 Electron 版认定的中文范围。
+fn is_cjk(ch: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+}
+
+/// 派生全拼与首字母两列；文本不含 CJK 时返回 `None`（两列写 `NULL`）。
+///
+/// 规则：
+/// - 连续 CJK 字符逐字取无调拼音作为独立音节；
+/// - 连续非 CJK 片段整体作为一个 token；
+/// - 全拼为所有 token 直接拼接，首字母取每个 token 首字符；
+/// - `ü` / `Ü` 归一化为 `v` / `V`（对齐 pinyin-pro 的 `v: true`）。
+pub fn derive_pinyin(content: &str) -> Option<(String, String)> {
+    if !contains_cjk(content) {
+        return None;
+    }
+
+    let mut full = String::with_capacity(content.len() * 2);
+    let mut initials = String::new();
+    let mut ascii_run = String::new();
+
+    for ch in content.chars() {
+        if !is_cjk(ch) {
+            ascii_run.push(ch);
+            continue;
+        }
+        // 中文之前的连续非中文片段先作为一个 token 收尾。
+        flush_run(&mut ascii_run, &mut full, &mut initials);
+        match ch.to_pinyin() {
+            Some(pinyin) => {
+                let plain = normalize_v(pinyin.plain());
+                full.push_str(&plain);
+                if let Some(first) = plain.chars().next() {
+                    initials.push(first);
+                }
+            }
+            // 极少数 CJK 字符没有读音数据：按原字符保留，避免丢字。
+            None => {
+                full.push(ch);
+                initials.push(ch);
+            }
+        }
+    }
+    flush_run(&mut ascii_run, &mut full, &mut initials);
+
+    Some((full, initials))
+}
+
+/// 把一个连续非中文片段作为单个 token 收尾。
+fn flush_run(run: &mut String, full: &mut String, initials: &mut String) {
+    if let Some(first) = run.chars().next() {
+        full.push_str(run);
+        initials.push(first);
+    }
+    run.clear();
+}
+
+/// 把拼音中的 `ü` 归一化为 `v`（与 Electron 版 pinyin-pro 的 `v: true` 对齐）。
+fn normalize_v(plain: &str) -> String {
+    if plain.contains(['ü', 'Ü']) {
+        plain.replace('ü', "v").replace('Ü', "V")
+    } else {
+        plain.to_owned()
+    }
+}
+
+/// 供模糊候选缓存使用：截断到扫描上限并转小写，避免为超长文本保留整份副本。
+pub(crate) fn normalize_candidate(text: &str) -> String {
+    text.chars()
+        .take(FUZZY_SCAN_CHARS)
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// 一次模糊查询的预计算状态，避免对每个候选重复处理查询串。
+#[derive(Debug, Clone)]
+pub struct FuzzyQuery {
+    chars: Vec<char>,
+    max_errors: usize,
+}
+
+impl FuzzyQuery {
+    /// 由已 `trim` 的查询构造；长度不足时返回 `None`。
+    pub fn new(query: &str) -> Option<Self> {
+        let chars: Vec<char> = query.to_lowercase().chars().collect();
+        if chars.len() < MIN_FUZZY_QUERY_CHARS {
+            return None;
+        }
+        let max_errors = (FUZZY_THRESHOLD * chars.len() as f64).floor() as usize;
+        Some(Self { chars, max_errors })
+    }
+
+    /// 计算与文本（应为小写）的归一化最小编辑距离；超过阈值返回 `None`。
+    pub fn score(&self, text: &str) -> Option<f64> {
+        let text: Vec<char> = text.chars().take(FUZZY_SCAN_CHARS).collect();
+        let m = self.chars.len();
+        if text.is_empty() {
+            return None;
+        }
+        // 文本过短时最小距离至少是 m - n。
+        if m > text.len() + self.max_errors {
+            return None;
+        }
+
+        let n = text.len();
+        // 三行滚动 DP：`im2` = D[i-2]、`im1` = D[i-1]、`cur` 复用缓冲区。
+        // 第 0 行全部置 0，允许匹配从文本任意位置开始（ignoreLocation）。
+        let mut im2 = vec![0usize; n + 1];
+        let mut im1 = vec![0usize; n + 1];
+        let mut cur = vec![0usize; n + 1];
+        let query = &self.chars;
+
+        for i in 1..=m {
+            cur[0] = i;
+            let mut row_min = usize::MAX;
+            for j in 1..=n {
+                let cost = usize::from(query[i - 1] != text[j - 1]);
+                let mut value = (im1[j] + 1).min(cur[j - 1] + 1).min(im1[j - 1] + cost);
+                // OSA transposition：相邻两个字符互换算 1 次编辑。
+                if i > 1 && j > 1 && query[i - 1] == text[j - 2] && query[i - 2] == text[j - 1] {
+                    value = value.min(im2[j - 2] + 1);
+                }
+                cur[j] = value;
+                row_min = row_min.min(value);
+            }
+            // 每多处理一个查询字符，最小距离不会下降；超过阈值即可提前放弃。
+            if row_min > self.max_errors {
+                return None;
+            }
+            std::mem::swap(&mut im2, &mut im1);
+            std::mem::swap(&mut im1, &mut cur);
+        }
+
+        // 最后一行允许在任意位置结束，取最小值即「文本任意子串」的最优距离。
+        let best = (0..=n).map(|j| im1[j]).min().unwrap_or(m);
+        if best > self.max_errors {
+            None
+        } else {
+            Some(best as f64 / m as f64)
+        }
+    }
+}
+
+/// 便捷版本：对单条文本做大小写不敏感的模糊评分。
+pub fn fuzzy_score(query: &str, text: &str) -> Option<f64> {
+    FuzzyQuery::new(query)?.score(&text.to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_chinese_full_pinyin_and_initials() {
+        assert_eq!(
+            derive_pinyin("你好世界"),
+            Some(("nihaoshijie".to_owned(), "nhsj".to_owned()))
+        );
+        assert_eq!(
+            derive_pinyin("绿色"),
+            Some(("lvse".to_owned(), "ls".to_owned()))
+        );
+    }
+
+    #[test]
+    fn derives_mixed_text_with_consecutive_non_chinese_token() {
+        assert_eq!(
+            derive_pinyin("hello你好"),
+            Some(("hellonihao".to_owned(), "hnh".to_owned()))
+        );
+        // 非中文片段含空格/标点时整体作为一个 token，首字母取首字符。
+        assert_eq!(
+            derive_pinyin("Hi there 世界"),
+            Some(("Hi there shijie".to_owned(), "Hsj".to_owned()))
+        );
+    }
+
+    #[test]
+    fn non_cjk_text_has_no_pinyin() {
+        assert_eq!(derive_pinyin("hello world"), None);
+        assert_eq!(derive_pinyin("12345"), None);
+        assert_eq!(derive_pinyin(""), None);
+    }
+
+    #[test]
+    fn cjk_range_matches_electron() {
+        assert!(contains_cjk("你好"));
+        assert!(!contains_cjk("héllo"));
+        // U+3007（〇）不在 U+4E00–U+9FFF 内，与 Electron 正则一致。
+        assert!(!contains_cjk("〇"));
+    }
+
+    #[test]
+    fn fuzzy_matches_expected_typos() {
+        // 两个必须命中的 typo 场景。
+        assert!(fuzzy_score("welocme", "welcome to the app").is_some());
+        assert!(fuzzy_score("nihoa", "nihao").is_some());
+
+        // 完全匹配得 0 分。
+        assert_eq!(fuzzy_score("nihao", "nihaoshijie"), Some(0.0));
+        // 大小写不敏感。
+        assert!(fuzzy_score("WELOCME", "Welcome").is_some());
+    }
+
+    #[test]
+    fn fuzzy_rejects_unrelated_and_short_queries() {
+        assert!(fuzzy_score("greenn", "welcome").is_none());
+        assert!(fuzzy_score("ls", "lvseshenghuo").is_none());
+        assert!(fuzzy_score("abc", "abcdef").is_none());
+        // 阈值边界：7 字符允许 2 次编辑，3 次编辑（0.4286）应拒绝。
+        assert!(fuzzy_score("welcome", "wxllxme").is_none());
+    }
+
+    #[test]
+    fn fuzzy_ignores_location() {
+        assert!(fuzzy_score("welcome", "say welcome here").is_some());
+        assert!(fuzzy_score("welcome", "xwelcomex").is_some());
+    }
+
+    #[test]
+    fn fuzzy_scans_huge_text_prefix_without_blowing_up() {
+        let mut huge = String::from("welocme");
+        huge.push_str(&"x".repeat(1_000_000));
+        assert!(fuzzy_score("welocme", &huge).is_some());
+    }
+}
