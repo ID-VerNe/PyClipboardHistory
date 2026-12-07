@@ -14,6 +14,7 @@ mod list;
 mod placement;
 mod platform;
 mod session;
+mod system;
 mod theme;
 mod thumbnails;
 
@@ -36,7 +37,10 @@ const USAGE: &str = "\
   --db <path>        指定数据库路径（默认 ~/.pyclipboard-history/storage/clipboard.db）
   --interval-ms <n>  探针轮询间隔（毫秒，默认 200）
   --no-auto-hide     GUI 失焦与 Esc 均不隐藏（测试用；点击条目回贴仍会隐藏）
-  -h, --help         显示帮助";
+  -h, --help         显示帮助
+
+环境变量:
+  PYCLIP_HOTKEY      全局快捷键，默认 ctrl+alt+v（仅测试/诊断用途，如 ctrl+alt+shift+v）";
 
 /// 命令行参数。
 struct Options {
@@ -104,7 +108,24 @@ fn main() {
 /// 启动原生 GUI。
 fn run_gui(options: &Options) {
     hide_orphan_console_window();
+    if let Some(ms) = platform::process_age_ms() {
+        println!("[startup] GUI 入口，进程启动后 {ms} ms");
+    }
     println!("PyClipboardHistory (Rust) GUI v{}", pyclip_core::version());
+
+    // 单实例：同一产品全局唯一（与 --db 无关）。第二实例通知首实例后以 0 退出。
+    let _instance_guard = match system::SingleInstanceGuard::acquire() {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            let signaled = system::signal_existing_instance();
+            println!("[instance] 已有实例在运行，已请求其唤起窗口: {signaled}；本进程退出");
+            return;
+        }
+        Err(err) => {
+            eprintln!("[instance] 单实例锁创建失败，继续启动: {err}");
+            None
+        }
+    };
 
     // 解析数据库路径；打开失败不退出，由 GUI 展示错误并提供重试。
     let db_path = match &options.db_path {

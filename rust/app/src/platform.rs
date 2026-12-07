@@ -278,6 +278,117 @@ fn io_error(err: windows::core::Error) -> std::io::Error {
     std::io::Error::other(err)
 }
 
+/// 把窗口放到光标附近（居中、收敛到工作区），保持置顶且不激活。
+///
+/// 供托盘、快捷键与第二实例唤起窗口时复用；尺寸沿用当前窗口矩形。
+#[cfg(windows)]
+pub fn position_near_cursor(hwnd: isize) -> std::io::Result<(i32, i32)> {
+    use std::mem::size_of;
+
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).map_err(io_error)?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).map_err(io_error)?;
+
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        };
+        let work_area = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            crate::placement::WorkArea::new(
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right - info.rcWork.left,
+                info.rcWork.bottom - info.rcWork.top,
+            )
+        } else {
+            crate::placement::WorkArea::new(0, 0, 1920, 1040)
+        };
+
+        let (x, y) = crate::placement::compute_initial_position(
+            (cursor.x, cursor.y),
+            (width, height),
+            work_area,
+        );
+
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .map_err(io_error)?;
+
+        Ok((x, y))
+    }
+}
+
+/// 查询窗口当前是否可见（显示/隐藏状态机的真值）。
+#[cfg(windows)]
+pub fn is_window_visible(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(HWND(hwnd as *mut core::ffi::c_void)).as_bool() }
+}
+
+/// 进程启动至今的毫秒数（用于冷启动测量）。
+#[cfg(windows)]
+pub fn process_age_ms() -> Option<u128> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    unsafe {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+
+        let created =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        // FILETIME 起点 1601-01-01；这里换算成 Unix 纪元后的 100ns 计数。
+        let epoch_offset = 116_444_736_000_000_000_u64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+            / 100
+            + u128::from(epoch_offset);
+        Some(now.saturating_sub(u128::from(created)) / 10_000)
+    }
+}
+
 /// 非 Windows 平台不提供原生窗口行为。
 #[cfg(not(windows))]
 pub fn apply_shell_behavior(_hwnd: isize) -> std::io::Result<WindowDiagnostics> {
@@ -295,4 +406,22 @@ pub fn ensure_window_flags(_hwnd: isize) -> std::io::Result<bool> {
 #[cfg(not(windows))]
 pub fn remove_taskbar_entry(_hwnd: isize) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn position_near_cursor(_hwnd: isize) -> std::io::Result<(i32, i32)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "窗口定位仅支持 Windows",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn is_window_visible(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn process_age_ms() -> Option<u128> {
+    None
 }

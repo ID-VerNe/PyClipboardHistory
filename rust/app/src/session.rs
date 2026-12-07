@@ -75,6 +75,10 @@ pub struct DbSession {
     worker: Option<JoinHandle<()>>,
     monitor: Option<ClipboardMonitor>,
     images: ImageStore,
+    /// 与查询线程共享的连接句柄，退出时用于 WAL checkpoint。
+    db: Arc<Mutex<Db>>,
+    /// 是否已完成清理，避免 Drop 重复执行。
+    shutdown_done: bool,
 }
 
 impl DbSession {
@@ -99,6 +103,7 @@ impl DbSession {
             Err(err) => eprintln!("[image] 一次性清理失败（下次启动重试）: {err}"),
         }
         let db = Arc::new(Mutex::new(db));
+        let session_db = Arc::clone(&db);
 
         let (request_tx, request_rx) = channel::<DbRequest>();
         let (event_tx, event_rx) = channel::<AppEvent>();
@@ -140,6 +145,8 @@ impl DbSession {
             worker: Some(worker),
             monitor: Some(monitor),
             images,
+            db: session_db,
+            shutdown_done: false,
         })
     }
 
@@ -161,18 +168,56 @@ impl DbSession {
     pub fn try_recv(&self) -> Option<AppEvent> {
         self.event_rx.try_recv().ok()
     }
+
+    /// 停止剪贴板监听线程（幂等）。
+    pub fn stop_monitor(&mut self) {
+        if let Some(mut monitor) = self.monitor.take() {
+            monitor.stop();
+            println!("[monitor] 已停止剪贴板监听");
+        }
+    }
+
+    /// 关闭查询线程并等待其退出（幂等）。
+    pub fn close(&mut self) {
+        self.request_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+            println!("[db] 数据库查询线程已退出");
+        }
+    }
+
+    /// 对数据库执行 WAL checkpoint（所有写入者停止后调用）。
+    pub fn checkpoint(&self) {
+        let guard = match self.db.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.checkpoint() {
+            Ok(()) => println!("[db] WAL checkpoint 完成"),
+            Err(err) => eprintln!("[db] WAL checkpoint 失败: {err}"),
+        }
+    }
+
+    /// 标记清理已完成，避免 Drop 重复 checkpoint。
+    pub fn mark_shutdown_done(&mut self) {
+        self.shutdown_done = true;
+    }
+
+    /// 按固定顺序清理：停监听 → 关查询线程 → checkpoint。
+    pub fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        self.stop_monitor();
+        self.close();
+        self.checkpoint();
+    }
 }
 
 impl Drop for DbSession {
     fn drop(&mut self) {
-        if let Some(mut monitor) = self.monitor.take() {
-            monitor.stop();
-        }
-        // 先关闭请求通道，让查询线程退出循环，再等待其结束。
-        self.request_tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.shutdown();
     }
 }
 
