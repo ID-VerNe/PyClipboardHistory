@@ -1,15 +1,19 @@
 //! PyClipboardHistory 的桌面应用入口。
 //!
 //! 运行模式：
-//! - 默认：启动 eframe/egui 原生 GUI 外壳（Step 4：演示数据 + 窗口/IME PoC）；
+//! - 默认：启动 eframe/egui 原生 GUI（历史列表、搜索、筛选、回贴）；
 //! - `--probe`：无头文本剪贴板探针，轮询剪贴板并把捕获写入数据库。
 //!
 //! 两种模式都接受 `--db <path>`。
 
 mod app;
+mod debounce;
 mod fonts;
+mod format;
+mod list;
 mod placement;
 mod platform;
+mod session;
 mod theme;
 
 use std::path::PathBuf;
@@ -26,11 +30,11 @@ const DEFAULT_INTERVAL_MS: u64 = 200;
 const USAGE: &str = "\
 用法: pyclip-app [选项]
 
-  （无参数）         启动 GUI 外壳（演示数据，不读写数据库）
+  （无参数）         启动 GUI（历史列表、搜索、筛选、回贴）
   --probe            启动无头文本剪贴板探针
   --db <path>        指定数据库路径（默认 ~/.pyclipboard-history/storage/clipboard.db）
   --interval-ms <n>  探针轮询间隔（毫秒，默认 200）
-  --no-auto-hide     GUI 失焦与 Esc 均不隐藏（PoC / 自动化测试用）
+  --no-auto-hide     GUI 失焦与 Esc 均不隐藏（测试用；点击条目回贴仍会隐藏）
   -h, --help         显示帮助";
 
 /// 命令行参数。
@@ -96,19 +100,25 @@ fn main() {
     }
 }
 
-/// 启动原生 GUI 外壳。
+/// 启动原生 GUI。
 fn run_gui(options: &Options) {
     hide_orphan_console_window();
-    println!(
-        "PyClipboardHistory (Rust) GUI 外壳 v{}",
-        pyclip_core::version()
-    );
-    match &options.db_path {
-        Some(path) => println!(
-            "[db] 已接收 --db: {}（Step 4 GUI 暂不读写）",
-            path.display()
-        ),
-        None => println!("[db] 未指定 --db（Step 4 GUI 暂不读写）"),
+    println!("PyClipboardHistory (Rust) GUI v{}", pyclip_core::version());
+
+    // 解析数据库路径；打开失败不退出，由 GUI 展示错误并提供重试。
+    let db_path = match &options.db_path {
+        Some(path) => Some(path.clone()),
+        None => match Db::default_path() {
+            Ok(path) => Some(path),
+            Err(err) => {
+                eprintln!("无法确定默认数据库路径: {err}");
+                None
+            }
+        },
+    };
+    match &db_path {
+        Some(path) => println!("[db] 使用数据库: {}", path.display()),
+        None => println!("[db] 未找到可用数据库路径，GUI 将显示错误提示"),
     }
     println!(
         "[mode] 失焦自动隐藏: {}",
@@ -140,7 +150,7 @@ fn run_gui(options: &Options) {
     let result = eframe::run_native(
         "PyClipboardHistory",
         native_options,
-        Box::new(move |cc| Ok(Box::new(app::PyClipApp::new(cc, no_auto_hide)))),
+        Box::new(move |cc| Ok(Box::new(app::PyClipApp::new(cc, no_auto_hide, db_path)))),
     );
 
     if let Err(err) = result {

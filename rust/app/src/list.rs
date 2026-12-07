@@ -1,0 +1,420 @@
+//! 历史列表的纯状态机：分页、筛选、增量插入与本地变更。
+//!
+//! 不依赖 egui 与真实数据库，便于单测覆盖分页边界、捕获匹配与收藏/删除语义。
+
+use std::collections::HashSet;
+
+use pyclip_core::{HistoryEntry, HistoryFilter, TextCapture};
+
+/// 每页条数（与 Electron 版一致）。
+pub const PAGE_SIZE: i64 = 50;
+/// 单次会话最多保留的条目数（与 Electron 版一致，避免无限增长）。
+pub const MAX_ITEMS: usize = 500;
+
+/// UI 筛选胶囊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Text,
+    Image,
+    Favorites,
+}
+
+impl Filter {
+    /// 按界面顺序排列的全部筛选。
+    pub const ALL: [Filter; 4] = [Filter::All, Filter::Text, Filter::Image, Filter::Favorites];
+
+    /// 中文界面文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "全部",
+            Filter::Text => "文本",
+            Filter::Image => "图片",
+            Filter::Favorites => "收藏",
+        }
+    }
+
+    /// 映射到 core 的查询筛选。
+    pub fn history_filter(self) -> HistoryFilter {
+        match self {
+            Filter::All => HistoryFilter::All,
+            Filter::Text => HistoryFilter::Text,
+            Filter::Image => HistoryFilter::Image,
+            Filter::Favorites => HistoryFilter::Favorites,
+        }
+    }
+}
+
+/// 行内操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    /// 点击整行：写回剪贴板并隐藏窗口。
+    Paste(i64),
+    /// 切换收藏。
+    ToggleFavorite(i64),
+    /// 删除记录。
+    Delete(i64),
+}
+
+/// 列表分页与查询状态。
+#[derive(Debug, Default)]
+pub struct ListState {
+    /// 查询代次；每次重置自增，用于丢弃过期响应。
+    pub generation: u64,
+    pub filter: Filter,
+    /// 已生效（防抖后）的搜索词，空串表示普通列表。
+    pub query: String,
+    pub entries: Vec<HistoryEntry>,
+    pub has_more: bool,
+    pub loading_first: bool,
+    pub loading_more: bool,
+    /// 首屏查询错误（列表为空时展示错误页，非空时展示横幅）。
+    pub error: Option<String>,
+    /// 加载更多错误；存在时暂停自动加载，等待用户重试。
+    pub more_error: Option<String>,
+}
+
+impl ListState {
+    /// 新建空状态。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 开始一次首屏查询：generation 自增并重置分页状态。
+    pub fn begin_first(&mut self) -> (u64, HistoryFilter, Option<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.loading_first = true;
+        self.loading_more = false;
+        self.has_more = false;
+        self.error = None;
+        self.more_error = None;
+        let query = non_empty(&self.query);
+        (self.generation, self.filter.history_filter(), query)
+    }
+
+    /// 开始加载下一页；不满足条件时返回 `None`。
+    pub fn begin_more(&mut self) -> Option<(u64, HistoryFilter, Option<String>, usize)> {
+        if !self.has_more
+            || self.loading_first
+            || self.loading_more
+            || self.more_error.is_some()
+            || self.entries.len() >= MAX_ITEMS
+        {
+            return None;
+        }
+        self.loading_more = true;
+        Some((
+            self.generation,
+            self.filter.history_filter(),
+            non_empty(&self.query),
+            self.entries.len(),
+        ))
+    }
+
+    /// 应用首屏响应；generation 不匹配时忽略。
+    pub fn apply_first(&mut self, generation: u64, entries: Vec<HistoryEntry>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.has_more = reached_page_limit(entries.len());
+        self.entries = entries;
+        self.loading_first = false;
+        self.loading_more = false;
+        self.error = None;
+        true
+    }
+
+    /// 应用下一页响应（按 id 去重）；generation 不匹配时忽略。
+    pub fn apply_more(&mut self, generation: u64, _offset: usize, page: Vec<HistoryEntry>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let page_len = page.len();
+        let mut seen: HashSet<i64> = self.entries.iter().map(|entry| entry.id).collect();
+        for entry in page {
+            if seen.insert(entry.id) {
+                self.entries.push(entry);
+            }
+        }
+        self.entries.truncate(MAX_ITEMS);
+        self.has_more = reached_page_limit(page_len) && self.entries.len() < MAX_ITEMS;
+        self.loading_more = false;
+        true
+    }
+
+    /// 首屏查询失败。
+    pub fn fail_first(&mut self, generation: u64, message: String) {
+        if generation != self.generation {
+            return;
+        }
+        self.loading_first = false;
+        self.error = Some(message);
+    }
+
+    /// 加载更多失败：标记错误并暂停自动加载，等待用户重试。
+    pub fn fail_more(&mut self, generation: u64, message: String) {
+        if generation != self.generation {
+            return;
+        }
+        self.loading_more = false;
+        self.more_error = Some(message);
+    }
+
+    /// 清除“加载更多”错误，允许重试。
+    pub fn retry_more(&mut self) {
+        self.more_error = None;
+    }
+
+    /// 本地更新收藏状态；收藏筛选下取消收藏会立即移出列表。
+    pub fn set_favorite(&mut self, id: i64, value: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.is_favorite = value;
+        }
+        if !value && self.filter == Filter::Favorites {
+            self.entries.retain(|entry| entry.id != id);
+        }
+    }
+
+    /// 本地移除一条记录。
+    pub fn remove_entry(&mut self, id: i64) {
+        self.entries.retain(|entry| entry.id != id);
+    }
+
+    /// 把条目移到顶部（同 id 先移除），并截断到上限。
+    pub fn upsert_entry(&mut self, entry: HistoryEntry) {
+        let id = entry.id;
+        self.entries.retain(|existing| existing.id != id);
+        self.entries.insert(0, entry);
+        self.entries.truncate(MAX_ITEMS);
+    }
+
+    /// 处理一次文本捕获；匹配当前筛选/搜索时增量插到顶部并返回 `true`。
+    pub fn on_capture(&mut self, capture: &TextCapture) -> bool {
+        if !capture_matches(self.filter, &self.query, capture) {
+            return false;
+        }
+        self.upsert_entry(HistoryEntry {
+            id: capture.id,
+            timestamp: capture.timestamp.clone(),
+            data_type: "TEXT".to_owned(),
+            content: capture.content.clone(),
+            preview: Some(capture.preview.clone()),
+            thumbnail_path: None,
+            is_favorite: capture.is_favorite,
+        });
+        true
+    }
+}
+
+/// 当前筛选/搜索是否接受这条新捕获。
+///
+/// Step 5 的 SQL 搜索覆盖 content/preview/pinyin 四列；新捕获条目的 pinyin 列为
+/// `NULL`，因此对 content/preview 做大小写不敏感子串判断与实际查询结果一致。
+pub fn capture_matches(filter: Filter, committed_query: &str, capture: &TextCapture) -> bool {
+    let type_matches = match filter {
+        Filter::All | Filter::Text => true,
+        Filter::Image => false,
+        Filter::Favorites => capture.is_favorite,
+    };
+    if !type_matches {
+        return false;
+    }
+
+    let needle = committed_query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    capture.content.to_lowercase().contains(&needle)
+        || capture.preview.to_lowercase().contains(&needle)
+}
+
+fn non_empty(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn reached_page_limit(page_len: usize) -> bool {
+    page_len as i64 == PAGE_SIZE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: i64) -> HistoryEntry {
+        HistoryEntry {
+            id,
+            timestamp: format!("2026-12-07 10:{id:02}:00"),
+            data_type: "TEXT".to_owned(),
+            content: format!("content-{id}"),
+            preview: Some(format!("preview-{id}")),
+            thumbnail_path: None,
+            is_favorite: false,
+        }
+    }
+
+    fn capture(id: i64, text: &str, favorite: bool) -> TextCapture {
+        TextCapture {
+            id,
+            timestamp: "2026-12-07 10:00:00".to_owned(),
+            preview: text.to_owned(),
+            content_len: text.chars().count(),
+            content: text.to_owned(),
+            is_favorite: favorite,
+        }
+    }
+
+    fn page(count: usize) -> Vec<HistoryEntry> {
+        (1..=count as i64).map(entry).collect()
+    }
+
+    #[test]
+    fn filter_maps_to_core_history_filter() {
+        assert_eq!(Filter::All.history_filter(), HistoryFilter::All);
+        assert_eq!(Filter::Text.history_filter(), HistoryFilter::Text);
+        assert_eq!(Filter::Image.history_filter(), HistoryFilter::Image);
+        assert_eq!(Filter::Favorites.history_filter(), HistoryFilter::Favorites);
+    }
+
+    #[test]
+    fn first_page_sets_has_more_only_for_full_page() {
+        let mut state = ListState::new();
+        let (generation, _, query) = state.begin_first();
+        assert!(query.is_none());
+        assert!(state.loading_first);
+        assert!(state.apply_first(generation, page(PAGE_SIZE as usize)));
+        assert!(state.has_more);
+        assert!(!state.loading_first);
+
+        let (generation, _, _) = state.begin_first();
+        assert!(state.apply_first(generation, page(PAGE_SIZE as usize - 1)));
+        assert!(!state.has_more);
+    }
+
+    #[test]
+    fn caps_entries_at_max_items() {
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, page(MAX_ITEMS));
+
+        assert!(!state.has_more);
+        assert!(state.begin_more().is_none());
+        assert_eq!(state.entries.len(), MAX_ITEMS);
+    }
+
+    #[test]
+    fn more_page_deduplicates_by_id() {
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, page(2));
+        state.has_more = true;
+
+        let (_generation, _, _, offset) = state.begin_more().expect("允许加载更多");
+        assert_eq!(offset, 2);
+        assert!(state.apply_more(generation, offset, vec![entry(2), entry(3)]));
+        let ids: Vec<i64> = state.entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn stale_generation_is_ignored() {
+        let mut state = ListState::new();
+        let (old_generation, _, _) = state.begin_first();
+        let (new_generation, _, _) = state.begin_first();
+        assert_ne!(old_generation, new_generation);
+
+        assert!(!state.apply_first(old_generation, page(1)));
+        assert!(state.entries.is_empty());
+        assert!(state.apply_first(new_generation, page(3)));
+        assert_eq!(state.entries.len(), 3);
+    }
+
+    #[test]
+    fn begin_more_is_blocked_while_loading_or_after_error() {
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, page(PAGE_SIZE as usize));
+        state.has_more = true;
+
+        state.loading_first = true;
+        assert!(state.begin_more().is_none());
+        state.loading_first = false;
+
+        state.more_error = Some("失败".to_owned());
+        assert!(state.begin_more().is_none());
+        state.retry_more();
+        assert!(state.begin_more().is_some());
+    }
+
+    #[test]
+    fn capture_matching_obeys_filter_and_query() {
+        let text = capture(1, "Hello 世界", false);
+        assert!(capture_matches(Filter::All, "", &text));
+        assert!(capture_matches(Filter::Text, "", &text));
+        assert!(!capture_matches(Filter::Image, "", &text));
+        assert!(!capture_matches(Filter::Favorites, "", &text));
+        assert!(capture_matches(Filter::All, "hello", &text));
+        assert!(capture_matches(Filter::All, "世界", &text));
+        assert!(!capture_matches(Filter::All, "不存在", &text));
+
+        let favorite = capture(2, "收藏过的文本", true);
+        assert!(capture_matches(Filter::Favorites, "", &favorite));
+        assert!(capture_matches(Filter::Favorites, "收藏", &favorite));
+    }
+
+    #[test]
+    fn on_capture_upserts_to_top_and_replaces_same_id() {
+        let mut state = ListState::new();
+        state.entries = vec![entry(1), entry(2)];
+
+        assert!(state.on_capture(&capture(2, "updated", false)));
+        let ids: Vec<i64> = state.entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, vec![2, 1]);
+        assert_eq!(state.entries[0].content, "updated");
+        assert_eq!(state.entries.len(), 2);
+    }
+
+    #[test]
+    fn on_capture_skips_non_matching_filter() {
+        let mut state = ListState::new();
+        state.filter = Filter::Image;
+        assert!(!state.on_capture(&capture(1, "文本", false)));
+        assert!(state.entries.is_empty());
+
+        state.filter = Filter::All;
+        state.query = "needle".to_owned();
+        assert!(!state.on_capture(&capture(2, "unrelated", false)));
+        assert!(state.on_capture(&capture(3, "a needle here", false)));
+    }
+
+    #[test]
+    fn unfavoriting_in_favorites_filter_removes_entry() {
+        let mut state = ListState::new();
+        state.filter = Filter::Favorites;
+        let mut favorite = entry(1);
+        favorite.is_favorite = true;
+        state.entries = vec![favorite];
+
+        state.set_favorite(1, false);
+        assert!(state.entries.is_empty());
+
+        state.filter = Filter::All;
+        state.entries = vec![entry(2)];
+        state.set_favorite(2, true);
+        assert!(state.entries[0].is_favorite);
+    }
+
+    #[test]
+    fn remove_entry_deletes_by_id() {
+        let mut state = ListState::new();
+        state.entries = vec![entry(1), entry(2)];
+        state.remove_entry(1);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].id, 2);
+    }
+}

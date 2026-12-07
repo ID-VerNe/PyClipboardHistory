@@ -29,6 +29,10 @@ pub struct TextCapture {
     pub preview: String,
     /// 文本字符数。
     pub content_len: usize,
+    /// 完整文本内容；供 GUI 构造 `HistoryEntry` 并在点击时写回剪贴板。
+    pub content: String,
+    /// 该记录当前的收藏状态（重复内容可能早已被收藏）。
+    pub is_favorite: bool,
 }
 
 /// 监听器启动错误。
@@ -171,6 +175,8 @@ fn persist(db: &Arc<Mutex<Db>>, text: &str, hash: &str, preview: &str) -> Option
             timestamp: entry.timestamp,
             preview: preview.to_string(),
             content_len: text.chars().count(),
+            content: text.to_string(),
+            is_favorite: entry.is_favorite,
         }),
         Ok((_id, None)) => None,
         Err(err) => {
