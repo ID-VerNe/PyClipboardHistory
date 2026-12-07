@@ -17,6 +17,7 @@ use crate::format::TimestampFormatter;
 use crate::list::{Filter, ListState, RowAction};
 use crate::platform;
 use crate::session::{AppEvent, DbRequest, DbSession};
+use crate::system::{self, SystemAction};
 use crate::theme;
 use crate::thumbnails::{ThumbnailCache, ThumbnailState};
 
@@ -112,6 +113,12 @@ pub struct PyClipApp {
     flags_reapplied: bool,
     scroll_to_top: bool,
     notice: Option<Notice>,
+    /// 托盘、全局快捷键与单实例集成。
+    system: Option<system::SystemIntegration>,
+    shutdown_done: bool,
+    startup_frame_logged: bool,
+    startup_paint_logged: bool,
+    startup_visible_logged: bool,
 }
 
 impl PyClipApp {
@@ -159,6 +166,11 @@ impl PyClipApp {
             flags_reapplied: false,
             scroll_to_top: true,
             notice: None,
+            system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
+            shutdown_done: false,
+            startup_frame_logged: false,
+            startup_paint_logged: false,
+            startup_visible_logged: false,
         };
         app.try_open_db(&cc.egui_ctx);
         app
@@ -341,6 +353,105 @@ impl PyClipApp {
             text: text.into(),
             until: Instant::now() + Duration::from_secs(4),
         });
+    }
+
+    /// 冷启动测量：记录首帧与窗口可见时的进程启动耗时。
+    fn log_startup(&mut self, hwnd: isize) {
+        if !self.startup_frame_logged {
+            self.startup_frame_logged = true;
+            if let Some(ms) = platform::process_age_ms() {
+                println!("[startup] 首帧 logic 完成，进程启动后 {ms} ms");
+            }
+        }
+        if !self.startup_visible_logged && platform::is_window_visible(hwnd) {
+            self.startup_visible_logged = true;
+            if let Some(ms) = platform::process_age_ms() {
+                println!("[startup] 窗口已可见，进程启动后 {ms} ms");
+            }
+        }
+    }
+
+    /// 处理托盘、全局快捷键与第二实例事件。
+    fn poll_system(&mut self, ctx: &egui::Context) {
+        let (activation, was_visible, was_focused) = {
+            let Some(system) = self.system.as_ref() else {
+                return;
+            };
+            let events = system.drain_events();
+            if events.is_empty() {
+                return;
+            }
+            let was_visible = system.is_window_visible();
+            let was_focused = ctx.input(|input| input.focused);
+            let mut visible = was_visible;
+            for event in events {
+                match system::plan_action(event, visible) {
+                    SystemAction::ShowWindow => {
+                        system.show_window(event.label());
+                        visible = true;
+                    }
+                    SystemAction::HideWindow => {
+                        system.hide_window(event.label());
+                        visible = false;
+                    }
+                    SystemAction::RequestClose => system.request_quit(event.label()),
+                }
+            }
+            (system.take_activation(), was_visible, was_focused)
+        };
+
+        // 窗口本来可见且聚焦时不会产生焦点切换，需要在这里主动重置；
+        // 隐藏 → 显示的焦点切换由 `follow_focus_and_theme` 处理，避免重复刷新。
+        if activation && was_visible && was_focused {
+            self.on_window_shown();
+        }
+    }
+
+    /// 按固定顺序执行退出清理（幂等）。
+    fn shutdown(&mut self, reason: &str) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        println!("[system] 开始退出清理（{reason}）");
+        for step in system::shutdown_plan() {
+            match step {
+                system::ShutdownStep::StopMonitor => {
+                    if let Some(session) = &mut self.session {
+                        session.stop_monitor();
+                    }
+                }
+                system::ShutdownStep::CloseSession => {
+                    if let Some(session) = &mut self.session {
+                        session.close();
+                    }
+                }
+                system::ShutdownStep::CheckpointDb => {
+                    if let Some(session) = &mut self.session {
+                        session.checkpoint();
+                        session.mark_shutdown_done();
+                    }
+                }
+                system::ShutdownStep::UnregisterHotkey => {
+                    if let Some(system) = &mut self.system {
+                        system.unregister_hotkey();
+                    }
+                }
+                system::ShutdownStep::RemoveTray => {
+                    if let Some(system) = &mut self.system {
+                        system.remove_tray();
+                    }
+                }
+                system::ShutdownStep::DestroyActivator => {
+                    if let Some(system) = &mut self.system {
+                        system.destroy_activator();
+                    }
+                }
+            }
+        }
+        self.session = None;
+        self.thumbnails = None;
+        println!("[system] 退出清理完成");
     }
 
     fn expire_notice(&mut self, ctx: &egui::Context) {
@@ -560,9 +671,18 @@ impl PyClipApp {
                 .strong()
                 .color(palette.text),
         );
+        let (hotkey, registered) = match self.system.as_ref() {
+            Some(system) => (system.hotkey_label(), system.hotkey_registered()),
+            None => (system::DEFAULT_HOTKEY, false),
+        };
+        let hotkey_text = if registered {
+            format!("{hotkey} 开关窗口")
+        } else {
+            format!("{hotkey} 注册失败")
+        };
         let subtitle = match &self.font_name {
-            Some(font) => format!("Rust 原生 GUI · 点击条目贴回 · 字体 {font}"),
-            None => "Rust 原生 GUI · 点击条目贴回".to_owned(),
+            Some(font) => format!("Rust 原生 GUI · {hotkey_text} · 字体 {font}"),
+            None => format!("Rust 原生 GUI · {hotkey_text}"),
         };
         ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
     }
@@ -777,7 +897,12 @@ impl PyClipApp {
 impl eframe::App for PyClipApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.configure_window_once(frame);
-        if let Some(hwnd) = window_hwnd(frame) {
+        let hwnd = window_hwnd(frame);
+        if let Some(hwnd) = hwnd {
+            if let Some(system) = &self.system {
+                system.set_main_hwnd(hwnd);
+            }
+            self.log_startup(hwnd);
             match platform::ensure_window_flags(hwnd) {
                 Ok(true) if self.window_configured && !self.flags_reapplied => {
                     self.flags_reapplied = true;
@@ -789,6 +914,7 @@ impl eframe::App for PyClipApp {
                 Err(err) => eprintln!("[window] 校正窗口样式失败: {err}"),
             }
         }
+        self.poll_system(ctx);
         self.follow_focus_and_theme(ctx);
         self.handle_input(ctx);
         self.track_ime(ctx);
@@ -806,6 +932,12 @@ impl eframe::App for PyClipApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.startup_paint_logged {
+            self.startup_paint_logged = true;
+            if let Some(ms) = platform::process_age_ms() {
+                println!("[startup] 首帧已渲染，进程启动后 {ms} ms");
+            }
+        }
         let palette = Palette::for_theme(self.theme);
 
         egui::CentralPanel::default()
@@ -824,6 +956,16 @@ impl eframe::App for PyClipApp {
                         self.render_body(ui, &palette, &ctx);
                     });
             });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown("窗口关闭");
+    }
+}
+
+impl Drop for PyClipApp {
+    fn drop(&mut self) {
+        self.shutdown("Drop 兜底");
     }
 }
 
