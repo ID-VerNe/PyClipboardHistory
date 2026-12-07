@@ -3,6 +3,10 @@
 //! 托盘、全局快捷键与单实例激活窗口目前只在 Windows 上实现；其他平台保持
 //! 可编译，GUI 与数据层功能不受影响。
 
+// 非 Windows 下这些句柄永远不会被构造（`install_*` 直接返回 Err），
+// 但类型仍被 `SystemIntegration` 引用；显式豁免 dead_code 以保证跨平台 clippy 全绿。
+#![allow(dead_code)]
+
 use std::sync::{Arc, Weak};
 
 use global_hotkey::hotkey::HotKey;

@@ -28,6 +28,11 @@ pub const WINDOW_HEIGHT: f32 = 800.0;
 const ROW_HEIGHT: f32 = 68.0;
 /// 距列表底部剩余行数达到该值时预取下一页。
 const PREFETCH_ROWS: usize = 5;
+/// 程序化显示窗口后的自动隐藏抑制期。
+///
+/// egui 在同一帧读到的是隐藏时的旧焦点状态，且 winit 的 Focus 命令要下一两帧
+/// 才生效；显示后短暂抑制可避免窗口被立即再次隐藏。
+const AUTO_HIDE_SUPPRESS_AFTER_SHOW: Duration = Duration::from_millis(300);
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 
@@ -109,6 +114,8 @@ pub struct PyClipApp {
     was_focused: bool,
     /// 至少获得过一次焦点后才允许失焦隐藏，也用于区分“首次显示”与“重新显示”。
     ever_focused: bool,
+    /// 在此之前不允许失焦自动隐藏（程序化显示后的抑制期）。
+    suppress_auto_hide_until: Option<Instant>,
     window_configured: bool,
     flags_reapplied: bool,
     scroll_to_top: bool,
@@ -162,6 +169,7 @@ impl PyClipApp {
             pending_focus: true,
             was_focused: false,
             ever_focused: false,
+            suppress_auto_hide_until: None,
             window_configured: false,
             flags_reapplied: false,
             scroll_to_top: true,
@@ -372,23 +380,28 @@ impl PyClipApp {
     }
 
     /// 处理托盘、全局快捷键与第二实例事件。
-    fn poll_system(&mut self, ctx: &egui::Context) {
-        let (activation, was_visible, was_focused) = {
+    ///
+    /// 返回本帧是否执行了“显示窗口”。调用方用它在同一帧排除自动隐藏，
+    /// 否则会紧接着下发 `Visible(false)` 抵消刚发出的显示命令。
+    fn poll_system(&mut self, ctx: &egui::Context) -> bool {
+        let (activation, was_visible, was_focused, shown) = {
             let Some(system) = self.system.as_ref() else {
-                return;
+                return false;
             };
             let events = system.drain_events();
             if events.is_empty() {
-                return;
+                return false;
             }
             let was_visible = system.is_window_visible();
             let was_focused = ctx.input(|input| input.focused);
             let mut visible = was_visible;
+            let mut shown = false;
             for event in events {
                 match system::plan_action(event, visible) {
                     SystemAction::ShowWindow => {
                         system.show_window(event.label());
                         visible = true;
+                        shown = true;
                     }
                     SystemAction::HideWindow => {
                         system.hide_window(event.label());
@@ -397,7 +410,7 @@ impl PyClipApp {
                     SystemAction::RequestClose => system.request_quit(event.label()),
                 }
             }
-            (system.take_activation(), was_visible, was_focused)
+            (system.take_activation(), was_visible, was_focused, shown)
         };
 
         // 窗口本来可见且聚焦时不会产生焦点切换，需要在这里主动重置；
@@ -405,6 +418,10 @@ impl PyClipApp {
         if activation && was_visible && was_focused {
             self.on_window_shown();
         }
+        if shown {
+            self.suppress_auto_hide_until = Some(Instant::now() + AUTO_HIDE_SUPPRESS_AFTER_SHOW);
+        }
+        shown
     }
 
     /// 按固定顺序执行退出清理（幂等）。
@@ -914,7 +931,7 @@ impl eframe::App for PyClipApp {
                 Err(err) => eprintln!("[window] 校正窗口样式失败: {err}"),
             }
         }
-        self.poll_system(ctx);
+        let shown_this_frame = self.poll_system(ctx);
         self.follow_focus_and_theme(ctx);
         self.handle_input(ctx);
         self.track_ime(ctx);
@@ -925,7 +942,16 @@ impl eframe::App for PyClipApp {
             thumbnails.poll(ctx);
         }
 
-        if self.auto_hide && self.ever_focused && !ctx.input(|input| input.focused) {
+        let focused = ctx.input(|input| input.focused);
+        if self.ever_focused
+            && should_auto_hide(
+                self.auto_hide,
+                focused,
+                shown_this_frame,
+                Instant::now(),
+                self.suppress_auto_hide_until,
+            )
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
     }
@@ -1284,6 +1310,26 @@ fn escape_hides_window(auto_hide: bool, escape_pressed: bool) -> bool {
     auto_hide && escape_pressed
 }
 
+/// 判断当前帧是否应因失焦自动隐藏窗口。
+///
+/// 规则：
+/// - `--no-auto-hide` 永不自动隐藏；
+/// - 窗口已聚焦时不隐藏；
+/// - 本帧刚执行了程序化显示时，焦点状态尚是旧值，必须排除；
+/// - 程序化显示后的抑制期内同样不隐藏，等待 winit 的 Focus 生效。
+fn should_auto_hide(
+    auto_hide: bool,
+    focused: bool,
+    shown_this_frame: bool,
+    now: Instant,
+    suppress_until: Option<Instant>,
+) -> bool {
+    if !auto_hide || focused || shown_this_frame {
+        return false;
+    }
+    !matches!(suppress_until, Some(until) if now < until)
+}
+
 #[cfg(windows)]
 fn window_hwnd(frame: &eframe::Frame) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1302,12 +1348,72 @@ fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_hides_window;
+    use super::{escape_hides_window, should_auto_hide};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn escape_hides_only_in_auto_hide_mode() {
         assert!(escape_hides_window(true, true));
         assert!(!escape_hides_window(false, true));
         assert!(!escape_hides_window(true, false));
+    }
+
+    #[test]
+    fn stays_visible_after_programmatic_show() {
+        let now = Instant::now();
+        let suppress_until = now + Duration::from_millis(300);
+
+        // 显示命令与本帧同帧下发：焦点仍是隐藏时的旧值 false，也不能隐藏。
+        assert!(!should_auto_hide(
+            true,
+            false,
+            true,
+            now,
+            Some(suppress_until)
+        ));
+        // 抑制期内焦点尚未稳定：保持可见。
+        assert!(!should_auto_hide(
+            true,
+            false,
+            false,
+            now + Duration::from_millis(150),
+            Some(suppress_until)
+        ));
+        // 焦点最终生效后自然不隐藏。
+        assert!(!should_auto_hide(
+            true,
+            true,
+            false,
+            now + Duration::from_millis(400),
+            Some(suppress_until)
+        ));
+    }
+
+    #[test]
+    fn hides_after_real_focus_loss() {
+        let now = Instant::now();
+        // 抑制期已过，用户点击了其他应用：真实失焦仍然隐藏。
+        assert!(should_auto_hide(
+            true,
+            false,
+            false,
+            now + Duration::from_millis(400),
+            Some(now + Duration::from_millis(300))
+        ));
+        // 没有任何抑制期时，失焦立即隐藏。
+        assert!(should_auto_hide(true, false, false, now, None));
+    }
+
+    #[test]
+    fn never_auto_hides_without_auto_hide() {
+        let now = Instant::now();
+        assert!(!should_auto_hide(false, false, false, now, None));
+        assert!(!should_auto_hide(
+            false,
+            false,
+            false,
+            now + Duration::from_secs(10),
+            Some(now)
+        ));
     }
 }
