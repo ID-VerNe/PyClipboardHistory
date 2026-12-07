@@ -1,9 +1,16 @@
 //! PyClipboardHistory 的桌面应用入口。
 //!
-//! 当前提供两种运行模式：
-//! - 默认：打印核心库版本（脚手架阶段，GUI 尚未实现）；
-//! - `--probe`：无头文本剪贴板探针，轮询剪贴板并把捕获写入数据库，
-//!   用于在不启动 GUI 的情况下验证监听链路。
+//! 运行模式：
+//! - 默认：启动 eframe/egui 原生 GUI 外壳（Step 4：演示数据 + 窗口/IME PoC）；
+//! - `--probe`：无头文本剪贴板探针，轮询剪贴板并把捕获写入数据库。
+//!
+//! 两种模式都接受 `--db <path>`。
+
+mod app;
+mod fonts;
+mod placement;
+mod platform;
+mod theme;
 
 use std::path::PathBuf;
 use std::process;
@@ -17,31 +24,37 @@ use pyclip_core::{ClipboardMonitor, Db};
 const DEFAULT_INTERVAL_MS: u64 = 200;
 
 const USAGE: &str = "\
-用法: pyclip-app [--probe] [--db <path>] [--interval-ms <n>]
+用法: pyclip-app [选项]
 
+  （无参数）         启动 GUI 外壳（演示数据，不读写数据库）
   --probe            启动无头文本剪贴板探针
   --db <path>        指定数据库路径（默认 ~/.pyclipboard-history/storage/clipboard.db）
-  --interval-ms <n>  轮询间隔（毫秒，默认 200）
+  --interval-ms <n>  探针轮询间隔（毫秒，默认 200）
+  --no-auto-hide     GUI 失焦与 Esc 均不隐藏（PoC / 自动化测试用）
   -h, --help         显示帮助";
 
-/// 探针参数。
-struct ProbeOptions {
+/// 命令行参数。
+struct Options {
+    probe: bool,
     db_path: Option<PathBuf>,
     interval_ms: u64,
+    no_auto_hide: bool,
 }
 
 fn main() {
-    let mut probe = false;
-    let mut options = ProbeOptions {
+    let mut options = Options {
+        probe: false,
         db_path: None,
         interval_ms: DEFAULT_INTERVAL_MS,
+        no_auto_hide: false,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            "--probe" => probe = true,
+            "--probe" => options.probe = true,
+            "--no-auto-hide" => options.no_auto_hide = true,
             "--db" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
@@ -76,20 +89,94 @@ fn main() {
         index += 1;
     }
 
-    if !probe {
-        println!("PyClipboardHistory (Rust) v{}", pyclip_core::version());
-        println!("脚手架阶段：GUI 尚未实现，详见 issue #2。");
-        println!("提示：使用 --probe 运行无头文本剪贴板探针。");
-        return;
+    if options.probe {
+        run_probe(&options);
+    } else {
+        run_gui(&options);
     }
-
-    run_probe(options);
 }
 
+/// 启动原生 GUI 外壳。
+fn run_gui(options: &Options) {
+    hide_orphan_console_window();
+    println!(
+        "PyClipboardHistory (Rust) GUI 外壳 v{}",
+        pyclip_core::version()
+    );
+    match &options.db_path {
+        Some(path) => println!(
+            "[db] 已接收 --db: {}（Step 4 GUI 暂不读写）",
+            path.display()
+        ),
+        None => println!("[db] 未指定 --db（Step 4 GUI 暂不读写）"),
+    }
+    println!(
+        "[mode] 失焦自动隐藏: {}",
+        if options.no_auto_hide {
+            "关闭"
+        } else {
+            "开启"
+        }
+    );
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("PyClipboardHistory")
+        .with_inner_size([app::WINDOW_WIDTH, app::WINDOW_HEIGHT])
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_active(true)
+        .with_visible(true);
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        centered: false,
+        ..Default::default()
+    };
+
+    let no_auto_hide = options.no_auto_hide;
+    let result = eframe::run_native(
+        "PyClipboardHistory",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(app::PyClipApp::new(cc, no_auto_hide)))),
+    );
+
+    if let Err(err) = result {
+        eprintln!("GUI 启动失败: {err}");
+        process::exit(1);
+    }
+}
+
+/// GUI 模式下隐藏随进程新建的孤立控制台窗口，避免它占用任务栏按钮。
+///
+/// 从终端启动时控制台仍附着着 shell（进程数 > 1），保留终端窗口；双击或由
+/// 程序单独拉起时控制台只有本进程，隐藏其窗口即可移除多余的任务栏条目，
+/// 日志仍写入原来的标准输出句柄。
+#[cfg(windows)]
+fn hide_orphan_console_window() {
+    use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    unsafe {
+        let mut pids = [0u32; 8];
+        if GetConsoleProcessList(&mut pids) == 1 {
+            let hwnd = GetConsoleWindow();
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_orphan_console_window() {}
+
 /// 运行无头探针：打开数据库、启动监听并阻塞等待。
-fn run_probe(options: ProbeOptions) {
-    let path = match options.db_path {
-        Some(path) => path,
+fn run_probe(options: &Options) {
+    let path = match &options.db_path {
+        Some(path) => path.clone(),
         None => match Db::default_path() {
             Ok(path) => path,
             Err(err) => {
