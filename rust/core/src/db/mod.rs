@@ -81,11 +81,16 @@ const SEARCH_SUBQUERY: &str = r#"(
 /// 历史列表查询的公共 SELECT 列。
 const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite FROM clipboard_history";
 
+/// IMAGE 记录的路径对：`(content, thumbnail_path)`。
+pub type ImagePathPair = (Option<String>, Option<String>);
+
 /// SQLite 数据层封装。
 ///
 /// 内部持有单个 `rusqlite::Connection`，与 Electron 版 better-sqlite3 的单连接语义一致。
 pub struct Db {
     conn: Connection,
+    /// 数据库文件路径；图片目录与一次性清理标记均从它派生。
+    path: PathBuf,
 }
 
 impl Db {
@@ -109,16 +114,22 @@ impl Db {
 
     /// 打开（不存在则创建）指定路径的数据库，并初始化 PRAGMA 与 schema。
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
-        let conn = Connection::open(path)?;
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open(&path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", -20_000i64)?;
         conn.pragma_update(None, "mmap_size", 67_108_864i64)?;
 
-        let db = Self { conn };
+        let db = Self { conn, path };
         db.init()?;
         Ok(db)
+    }
+
+    /// 数据库文件路径。
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// 初始化基表、索引、列兼容、FTS 与健康自检。
@@ -352,6 +363,37 @@ impl Db {
         self.conn
             .execute("DELETE FROM clipboard_history WHERE id = ?", [id])?;
         Ok(())
+    }
+
+    /// 提升记录时间戳到当前时间（重复内容再次复制时使用）。
+    pub fn bump_timestamp(&self, id: i64) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE clipboard_history SET timestamp = CURRENT_TIMESTAMP WHERE id = ?",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// 一次性清理：把遗留的 `preview_base64` 置空以回收空间。
+    ///
+    /// FTS 触发器只覆盖 INSERT/DELETE，且该列不在索引中，因此无需重建索引。
+    pub fn clear_preview_base64(&self) -> Result<(), DbError> {
+        self.conn
+            .execute("UPDATE clipboard_history SET preview_base64 = NULL", [])?;
+        Ok(())
+    }
+
+    /// 返回所有 IMAGE 记录的 `(content, thumbnail_path)`，供孤儿文件清理比对。
+    pub fn image_paths(&self) -> Result<Vec<ImagePathPair>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT content, thumbnail_path FROM clipboard_history WHERE data_type = 'IMAGE'",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(row?);
+        }
+        Ok(paths)
     }
 
     /// 将 WAL 帧折回主库（PASSIVE，不阻塞写入）。

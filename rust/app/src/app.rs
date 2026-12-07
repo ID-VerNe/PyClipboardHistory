@@ -5,11 +5,11 @@
 //! - 剪贴板捕获通过 mpsc + `request_repaint` 增量刷新列表；
 //! - 列表使用 `ScrollArea::show_rows` 虚拟化，仅渲染可视行。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, FontId, Margin, RichText, Stroke, Vec2};
-use pyclip_core::HistoryEntry;
+use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Stroke, Vec2, pos2};
+use pyclip_core::{CaptureEvent, HistoryEntry};
 
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
 use crate::fonts;
@@ -18,6 +18,7 @@ use crate::list::{Filter, ListState, RowAction};
 use crate::platform;
 use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::theme;
+use crate::thumbnails::{ThumbnailCache, ThumbnailState};
 
 pub const WINDOW_WIDTH: f32 = 420.0;
 pub const WINDOW_HEIGHT: f32 = 800.0;
@@ -90,6 +91,7 @@ struct Notice {
 pub struct PyClipApp {
     db_path: Option<PathBuf>,
     session: Option<DbSession>,
+    thumbnails: Option<ThumbnailCache>,
     db_open_error: Option<String>,
     list: ListState,
     /// 搜索框实时文本；防抖后才写入 `list.query`。
@@ -139,6 +141,7 @@ impl PyClipApp {
         let mut app = Self {
             db_path,
             session: None,
+            thumbnails: None,
             db_open_error: None,
             list: ListState::new(),
             query: String::new(),
@@ -165,6 +168,7 @@ impl PyClipApp {
     fn try_open_db(&mut self, ctx: &egui::Context) {
         // 先释放旧会话（停止监听与查询线程），再重新打开。
         self.session = None;
+        self.thumbnails = None;
         self.db_open_error = None;
 
         let Some(path) = self.db_path.clone() else {
@@ -177,6 +181,10 @@ impl PyClipApp {
         match DbSession::open(&path, ctx) {
             Ok(session) => {
                 println!("[db] 已打开数据库: {}", path.display());
+                self.thumbnails = Some(ThumbnailCache::new(
+                    session.image_store().clone(),
+                    ctx.clone(),
+                ));
                 self.session = Some(session);
                 self.list = ListState::new();
                 self.query.clear();
@@ -298,11 +306,15 @@ impl PyClipApp {
                     self.reload_first(false);
                 }
             },
-            AppEvent::Captured(capture) => {
-                if self.list.on_capture(&capture) {
-                    println!("[list] 捕获 #{} 已增量插入列表", capture.id);
+            AppEvent::Captured(event) => {
+                let (id, kind) = match &event {
+                    CaptureEvent::Text(capture) => (capture.id, "文本"),
+                    CaptureEvent::Image(capture) => (capture.id, "图片"),
+                };
+                if self.list.on_capture(&event) {
+                    println!("[list] 捕获{kind} #{id} 已增量插入列表");
                 } else {
-                    println!("[list] 捕获 #{} 不匹配当前筛选/搜索，忽略", capture.id);
+                    println!("[list] 捕获{kind} #{id} 不匹配当前筛选/搜索，忽略");
                 }
             }
         }
@@ -465,7 +477,7 @@ impl PyClipApp {
                     return;
                 };
                 if entry.data_type == "IMAGE" {
-                    self.set_notice("图片回贴将在 Step 6 支持");
+                    self.paste_image(ctx, &entry);
                     return;
                 }
                 match arboard::Clipboard::new()
@@ -510,6 +522,34 @@ impl PyClipApp {
                     self.reload_first(false);
                 }
             }
+        }
+    }
+
+    /// 图片回贴：路径必须位于当前数据库的 images 目录内，读取原图后写入剪贴板。
+    fn paste_image(&mut self, ctx: &egui::Context, entry: &HistoryEntry) {
+        let Some(session) = self.session.as_ref() else {
+            self.set_notice("数据库尚未打开，无法回贴图片");
+            return;
+        };
+        let store = session.image_store();
+        let path = Path::new(&entry.content);
+        match store.decode_original_rgba(path) {
+            Ok((width, height, rgba)) => {
+                let image = arboard::ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: std::borrow::Cow::Owned(rgba),
+                };
+                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(image))
+                {
+                    Ok(()) => {
+                        println!("[paste] 已写回图片并隐藏窗口: #{}", entry.id);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    Err(err) => self.set_notice(format!("写入剪贴板图片失败：{err}")),
+                }
+            }
+            Err(err) => self.set_notice(format!("读取原图失败：{err}")),
         }
     }
 
@@ -674,11 +714,19 @@ impl PyClipApp {
 
         {
             let entries = &self.list.entries;
+            let mut thumbnails = self.thumbnails.as_mut();
             scroll.show_rows(ui, ROW_HEIGHT, total, |ui, range| {
                 let end = range.end;
                 for index in range {
                     if let Some(entry) = entries.get(index) {
-                        render_row(ui, palette, entry, &formatter, &mut actions);
+                        render_row(
+                            ui,
+                            palette,
+                            entry,
+                            &formatter,
+                            &mut actions,
+                            thumbnails.as_deref_mut(),
+                        );
                     }
                 }
                 if end + PREFETCH_ROWS >= total {
@@ -747,6 +795,9 @@ impl eframe::App for PyClipApp {
         self.poll_events();
         self.poll_search(ctx);
         self.expire_notice(ctx);
+        if let Some(thumbnails) = &mut self.thumbnails {
+            thumbnails.poll(ctx);
+        }
 
         if self.auto_hide && self.ever_focused && !ctx.input(|input| input.focused) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -782,6 +833,7 @@ fn render_row(
     entry: &HistoryEntry,
     formatter: &TimestampFormatter,
     actions: &mut Vec<RowAction>,
+    thumbnails: Option<&mut ThumbnailCache>,
 ) {
     let desired = Vec2::new(ui.available_width(), ROW_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
@@ -813,56 +865,128 @@ fn render_row(
     child.set_width(inner.width());
 
     child.horizontal(|ui| {
-        ui.label(
-            RichText::new(type_label(&entry.data_type))
-                .size(10.0)
-                .strong()
-                .color(palette.accent),
-        );
-        if entry.is_favorite {
-            ui.label(RichText::new("已收藏").size(10.0).color(palette.favorite));
+        if entry.data_type == "IMAGE" {
+            render_thumbnail(ui, palette, entry.thumbnail_path.as_deref(), thumbnails);
+            ui.add_space(6.0);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if action_button(ui, "删除", palette, palette.danger).clicked() {
-                actions.push(RowAction::Delete(entry.id));
-            }
-            let (label, color) = if entry.is_favorite {
-                ("★", palette.favorite)
-            } else {
-                ("☆", palette.muted)
-            };
-            let fav =
-                action_button(ui, label, palette, color).on_hover_text(if entry.is_favorite {
-                    "取消收藏"
-                } else {
-                    "收藏"
+
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(type_label(&entry.data_type))
+                        .size(10.0)
+                        .strong()
+                        .color(palette.accent),
+                );
+                if entry.is_favorite {
+                    ui.label(RichText::new("已收藏").size(10.0).color(palette.favorite));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, "删除", palette, palette.danger).clicked() {
+                        actions.push(RowAction::Delete(entry.id));
+                    }
+                    let (label, color) = if entry.is_favorite {
+                        ("★", palette.favorite)
+                    } else {
+                        ("☆", palette.muted)
+                    };
+                    let fav = action_button(ui, label, palette, color).on_hover_text(
+                        if entry.is_favorite {
+                            "取消收藏"
+                        } else {
+                            "收藏"
+                        },
+                    );
+                    if fav.clicked() {
+                        actions.push(RowAction::ToggleFavorite(entry.id));
+                    }
+                    ui.label(
+                        RichText::new(formatter.format(&entry.timestamp))
+                            .size(10.0)
+                            .color(palette.muted),
+                    );
                 });
-            if fav.clicked() {
-                actions.push(RowAction::ToggleFavorite(entry.id));
-            }
-            ui.label(
-                RichText::new(formatter.format(&entry.timestamp))
-                    .size(10.0)
-                    .color(palette.muted),
+            });
+
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(preview_text(entry))
+                        .size(13.0)
+                        .color(palette.text),
+                )
+                .truncate(),
             );
         });
     });
-
-    child.add_space(4.0);
-    child.add(
-        egui::Label::new(
-            RichText::new(preview_text(entry))
-                .size(13.0)
-                .color(palette.text),
-        )
-        .truncate(),
-    );
 
     if response.clicked() {
         actions.push(RowAction::Paste(entry.id));
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+/// 绘制 44×44 缩略图；未就绪或失败时显示占位样式。
+fn render_thumbnail(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    path: Option<&str>,
+    thumbnails: Option<&mut ThumbnailCache>,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.painter().rect_filled(rect, 8.0, palette.field);
+    ui.painter().rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(1.0, palette.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let state = match (path, thumbnails) {
+        (Some(path), Some(cache)) => cache.get(path),
+        _ => ThumbnailState::Failed,
+    };
+    match state {
+        ThumbnailState::Ready(texture) => {
+            let [texture_width, texture_height] = texture.resolution();
+            if texture_width == 0 || texture_height == 0 {
+                return;
+            }
+            let scale =
+                (rect.width() / texture_width as f32).min(rect.height() / texture_height as f32);
+            let draw_size = Vec2::new(texture_width as f32 * scale, texture_height as f32 * scale);
+            let draw_rect = Rect::from_center_size(rect.center(), draw_size);
+            ui.painter().image(
+                texture.id(),
+                draw_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        ThumbnailState::Loading => {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "…",
+                FontId::proportional(12.0),
+                palette.muted,
+            );
+        }
+        ThumbnailState::Failed => {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "图片",
+                FontId::proportional(9.0),
+                palette.muted,
+            );
+        }
     }
 }
 
@@ -893,7 +1017,7 @@ fn type_label(data_type: &str) -> &str {
 /// 行内预览：单行显示，换行/制表符折叠为空格，最多 240 个字符。
 fn preview_text(entry: &HistoryEntry) -> String {
     if entry.data_type == "IMAGE" {
-        return "图片条目 · 缩略图将在 Step 6 接入".to_owned();
+        return "图片 · 点击贴回原图".to_owned();
     }
     let raw = entry
         .preview
@@ -919,7 +1043,7 @@ fn empty_message(filter: Filter, query: &str) -> (&'static str, &'static str) {
     match filter {
         Filter::All => ("暂无剪贴板记录", "复制任意文本后，这里会自动出现记录。"),
         Filter::Text => ("暂无文本记录", "复制的文本会显示在这里。"),
-        Filter::Image => ("暂无图片记录", "图片捕获将在 Step 6 接入。"),
+        Filter::Image => ("暂无图片记录", "复制图片后，这里会自动出现缩略图。"),
         Filter::Favorites => ("暂无收藏", "点击条目上的星标即可收藏。"),
     }
 }

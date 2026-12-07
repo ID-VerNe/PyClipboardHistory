@@ -1,11 +1,32 @@
 //! 剪贴板读取抽象与平台实现。
 //!
 //! `ClipboardReader` 让监听器与具体平台解耦，测试可注入 fake reader。
+//! 图片捕获通过 `read_capture` 实现；只关心文本的调用方继续使用 `read`。
 
-/// 剪贴板文本读取器：每个 tick 调用一次 `read`。
+/// 一次剪贴板读取的内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapturePayload {
+    /// 文本内容。
+    Text(String),
+    /// 图片像素（RGBA8）与尺寸。
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+/// 剪贴板读取器：每个 tick 调用一次。
 pub trait ClipboardReader {
     /// 读取当前剪贴板文本；本 tick 无新内容时返回 `None`。
     fn read(&mut self) -> Option<String>;
+
+    /// 读取当前剪贴板内容，图片优先。
+    ///
+    /// 默认实现退化为文本读取，保证仅实现 `read` 的测试 reader 继续可用。
+    fn read_capture(&mut self) -> Option<CapturePayload> {
+        self.read().map(CapturePayload::Text)
+    }
 }
 
 #[cfg(windows)]

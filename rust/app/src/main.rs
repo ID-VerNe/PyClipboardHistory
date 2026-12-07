@@ -15,6 +15,7 @@ mod placement;
 mod platform;
 mod session;
 mod theme;
+mod thumbnails;
 
 use std::path::PathBuf;
 use std::process;

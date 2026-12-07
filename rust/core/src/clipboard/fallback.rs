@@ -5,7 +5,7 @@
 
 use arboard::Clipboard;
 
-use super::ClipboardReader;
+use super::{CapturePayload, ClipboardReader};
 
 /// 基于 arboard 的轮询读取器。
 pub struct ArboardReader {
@@ -61,6 +61,31 @@ impl ClipboardReader for ArboardReader {
                     self.last_error = Some(message);
                 }
                 None
+            }
+        }
+    }
+
+    fn read_capture(&mut self) -> Option<CapturePayload> {
+        // 非 Windows 平台没有廉价的序号 API，每个 tick 先尝试图片再退化为文本。
+        let image = {
+            let clipboard = self.clipboard()?;
+            clipboard.get_image()
+        };
+        match image {
+            Ok(image) if !image.bytes.is_empty() => Some(CapturePayload::Image {
+                width: image.width as u32,
+                height: image.height as u32,
+                rgba: image.bytes.into_owned(),
+            }),
+            Ok(_) => self.read().map(CapturePayload::Text),
+            Err(arboard::Error::ContentNotAvailable) => self.read().map(CapturePayload::Text),
+            Err(err) => {
+                let message = err.to_string();
+                if self.last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("pyclip: 读取剪贴板图片失败: {message}");
+                    self.last_error = Some(message);
+                }
+                self.read().map(CapturePayload::Text)
             }
         }
     }
