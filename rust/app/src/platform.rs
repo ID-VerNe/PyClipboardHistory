@@ -1,0 +1,222 @@
+//! Win32 原生窗口行为：扩展样式、置顶、按鼠标位置落位。
+//!
+//! egui 的 `ViewportBuilder` 只能表达一部分窗口属性；任务栏样式与像素级定位
+//! 需要在窗口创建后用 user32 补齐。
+
+/// 原生窗口诊断信息，用于日志与 PR 中的实测记录。
+#[derive(Debug, Clone, Copy)]
+pub struct WindowDiagnostics {
+    /// 最终窗口矩形：`(x, y, width, height)`，物理像素。
+    pub rect: (i32, i32, i32, i32),
+    /// 扩展样式 `GWL_EXSTYLE`。
+    pub ex_style: u32,
+    /// 窗口样式 `GWL_STYLE`。
+    pub style: u32,
+    /// 鼠标位置：`(x, y)`，物理像素。
+    pub cursor: (i32, i32),
+    /// 当前显示器工作区：`(x, y, width, height)`，物理像素。
+    pub work_area: (i32, i32, i32, i32),
+    /// 算法计算出的左上角。
+    pub placed: (i32, i32),
+    /// 窗口所在显示器的 DPI（96 表示 100%）。
+    pub dpi: u32,
+}
+
+const WS_EX_TOPMOST_BIT: u32 = 0x0000_0008;
+const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+const WS_CAPTION_BITS: u32 = 0x00C0_0000;
+
+impl WindowDiagnostics {
+    pub fn has_topmost(&self) -> bool {
+        self.ex_style & WS_EX_TOPMOST_BIT != 0
+    }
+
+    pub fn has_toolwindow(&self) -> bool {
+        self.ex_style & WS_EX_TOOLWINDOW_BIT != 0
+    }
+
+    pub fn has_caption(&self) -> bool {
+        self.style & WS_CAPTION_BITS != 0
+    }
+}
+
+/// 强制 `WS_EX_TOPMOST` / `WS_EX_TOOLWINDOW`，并把窗口定位到鼠标附近的工作区内。
+#[cfg(windows)]
+pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
+    use std::mem::size_of;
+
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+        HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+        WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let enforced = ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        if enforced != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, enforced as isize);
+        }
+
+        // 无边框窗口：确保不残留标题栏样式（WS_CAPTION = WS_BORDER | WS_DLGFRAME）。
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let style_without_caption = style & !(WS_CAPTION.0);
+        if style_without_caption != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style_without_caption as isize);
+        }
+
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        .map_err(io_error)?;
+
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).map_err(io_error)?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).map_err(io_error)?;
+
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        };
+
+        let work_area = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            (
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right - info.rcWork.left,
+                info.rcWork.bottom - info.rcWork.top,
+            )
+        } else {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+
+        let (x, y) = crate::placement::compute_initial_position(
+            (cursor.x, cursor.y),
+            (width, height),
+            crate::placement::WorkArea::new(work_area.0, work_area.1, work_area.2, work_area.3),
+        );
+
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .map_err(io_error)?;
+
+        let mut final_rect = RECT::default();
+        GetWindowRect(hwnd, &mut final_rect).map_err(io_error)?;
+
+        Ok(WindowDiagnostics {
+            rect: (
+                final_rect.left,
+                final_rect.top,
+                final_rect.right - final_rect.left,
+                final_rect.bottom - final_rect.top,
+            ),
+            ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+            cursor: (cursor.x, cursor.y),
+            work_area,
+            placed: (x, y),
+            dpi: GetDpiForWindow(hwnd),
+        })
+    }
+}
+
+/// 每帧校正窗口样式：winit 在窗口事件（显示、主题切换等）后会重设样式，
+/// 导致 `WS_EX_TOOLWINDOW` / 无 `WS_CAPTION` 的设定被还原，这里做幂等补丁。
+///
+/// 返回是否发生了实际修改。
+#[cfg(windows)]
+pub fn ensure_window_flags(hwnd: isize) -> std::io::Result<bool> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST,
+    };
+
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+
+    unsafe {
+        let mut changed = false;
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let wanted_ex = ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        if wanted_ex != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted_ex as isize);
+            changed = true;
+        }
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let wanted_style = style & !WS_CAPTION.0;
+        if wanted_style != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, wanted_style as isize);
+            changed = true;
+        }
+
+        if changed {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .map_err(io_error)?;
+        }
+
+        Ok(changed)
+    }
+}
+
+#[cfg(windows)]
+fn io_error(err: windows::core::Error) -> std::io::Error {
+    std::io::Error::other(err)
+}
+
+/// 非 Windows 平台不提供原生窗口行为。
+#[cfg(not(windows))]
+pub fn apply_shell_behavior(_hwnd: isize) -> std::io::Result<WindowDiagnostics> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "原生窗口行为仅支持 Windows",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn ensure_window_flags(_hwnd: isize) -> std::io::Result<bool> {
+    Ok(false)
+}
