@@ -14,8 +14,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pyclip_core::{
-    CaptureEvent, ClipboardMonitor, Db, HistoryEntry, HistoryFilter, ImageStore,
-    run_one_shot_cleanup,
+    CaptureEvent, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntry, HistoryFilter,
+    ImageStore, run_one_shot_cleanup,
 };
 
 use crate::list::PAGE_SIZE;
@@ -37,6 +37,12 @@ pub enum DbRequest {
         query: Option<String>,
         offset: usize,
     },
+    /// 首屏 SQL 结果过少时的模糊兜底（仅第一页）。
+    FuzzyFallback {
+        generation: u64,
+        filter: HistoryFilter,
+        query: String,
+    },
     ToggleFavorite {
         id: i64,
     },
@@ -55,6 +61,11 @@ pub enum AppEvent {
     MorePage {
         generation: u64,
         offset: usize,
+        result: Result<Vec<HistoryEntry>, String>,
+    },
+    /// 模糊兜底结果；`generation` 用于丢弃过期响应。
+    FuzzyResults {
+        generation: u64,
         result: Result<Vec<HistoryEntry>, String>,
     },
     FavoriteToggled {
@@ -251,6 +262,16 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                 .get_history(filter, query.as_deref(), PAGE_SIZE, offset as i64)
                 .map_err(|err| err.to_string()),
         },
+        DbRequest::FuzzyFallback {
+            generation,
+            filter,
+            query,
+        } => AppEvent::FuzzyResults {
+            generation,
+            result: guard
+                .fuzzy_search(&query, filter, FUZZY_RESULT_LIMIT)
+                .map_err(|err| err.to_string()),
+        },
         DbRequest::ToggleFavorite { id } => AppEvent::FavoriteToggled {
             id,
             result: guard
@@ -322,6 +343,30 @@ mod tests {
                 assert_eq!(result.expect("查询成功").len(), 3);
             }
             other => panic!("期望 FirstPage，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fuzzy_fallback_returns_typo_matches() {
+        let (_dir, db, images) = temp_db();
+        let id = seed(&db, "welcome to the app", "h-welcome");
+
+        let event = handle_request(
+            &db,
+            &images,
+            DbRequest::FuzzyFallback {
+                generation: 3,
+                filter: HistoryFilter::All,
+                query: "welocme".to_owned(),
+            },
+        );
+        match event {
+            AppEvent::FuzzyResults { generation, result } => {
+                assert_eq!(generation, 3);
+                let entries = result.expect("模糊查询成功");
+                assert!(entries.iter().any(|entry| entry.id == id));
+            }
+            other => panic!("期望 FuzzyResults，实际 {other:?}"),
         }
     }
 

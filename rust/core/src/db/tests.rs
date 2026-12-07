@@ -293,7 +293,7 @@ fn add_entry_dedup_and_bump_timestamp() {
         "重复插入应提升时间戳"
     );
 
-    // 本步不推导拼音，两列写 NULL。
+    // 无 CJK 的文本不派生拼音，两列保持 NULL。
     let pinyin: Option<String> = db
         .conn
         .query_row(
@@ -382,6 +382,365 @@ fn fts_self_heals_when_index_is_corrupt() {
         .get_history(HistoryFilter::All, Some("item"), 10, 0)
         .unwrap();
     assert_eq!(results.len(), 5);
+}
+
+#[test]
+fn add_entry_derives_pinyin_for_text_only() {
+    let (_dir, db) = temp_db();
+
+    let id = db
+        .add_entry("TEXT", "你好世界", "h-cn", Some("你好世界"), None)
+        .unwrap();
+    let (pinyin, initials): (Option<String>, Option<String>) = db
+        .conn
+        .query_row(
+            "SELECT content_pinyin, content_initials FROM clipboard_history WHERE id = ?",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pinyin.as_deref(), Some("nihaoshijie"));
+    assert_eq!(initials.as_deref(), Some("nhsj"));
+
+    // 绿色 → lvse / ls（ü 归一化为 v）。
+    let green = db.add_entry("TEXT", "绿色", "h-green", None, None).unwrap();
+    let (pinyin, initials): (Option<String>, Option<String>) = db
+        .conn
+        .query_row(
+            "SELECT content_pinyin, content_initials FROM clipboard_history WHERE id = ?",
+            [green],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pinyin.as_deref(), Some("lvse"));
+    assert_eq!(initials.as_deref(), Some("ls"));
+
+    // 中英混合：非中文连续片段作为一个 token。
+    let mixed = db
+        .add_entry("TEXT", "hello你好", "h-mixed", None, None)
+        .unwrap();
+    let (pinyin, initials): (Option<String>, Option<String>) = db
+        .conn
+        .query_row(
+            "SELECT content_pinyin, content_initials FROM clipboard_history WHERE id = ?",
+            [mixed],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pinyin.as_deref(), Some("hellonihao"));
+    assert_eq!(initials.as_deref(), Some("hnh"));
+
+    // 无 CJK 与图片行保持 NULL。
+    for (data_type, content, hash) in [
+        ("TEXT", "plain ascii", "h-ascii"),
+        ("IMAGE", "images/pic.png", "h-img"),
+    ] {
+        let id = db.add_entry(data_type, content, hash, None, None).unwrap();
+        let pinyin: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT content_pinyin FROM clipboard_history WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(pinyin.is_none(), "{data_type} 行不应派生拼音");
+    }
+
+    // 重复内容只提升时间戳，不改写拼音。
+    db.conn
+        .execute(
+            "UPDATE clipboard_history SET content_pinyin = 'sentinel', content_initials = 's' WHERE id = ?",
+            [id],
+        )
+        .unwrap();
+    let again = db
+        .add_entry("TEXT", "你好世界", "h-cn", Some("你好世界"), None)
+        .unwrap();
+    assert_eq!(again, id);
+    let pinyin: Option<String> = db
+        .conn
+        .query_row(
+            "SELECT content_pinyin FROM clipboard_history WHERE id = ?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pinyin.as_deref(), Some("sentinel"), "重复条目不回写拼音");
+}
+
+#[test]
+fn pinyin_columns_are_searchable() {
+    let (_dir, db) = temp_db();
+    db.add_entry("TEXT", "你好世界", "h-cn", None, None)
+        .unwrap();
+    db.add_entry("TEXT", "绿色生活", "h-green", None, None)
+        .unwrap();
+
+    // 全拼子串。
+    let by_full = db
+        .get_history(HistoryFilter::All, Some("nihaoshi"), 10, 0)
+        .unwrap();
+    assert_eq!(by_full.len(), 1);
+    assert_eq!(by_full[0].content, "你好世界");
+
+    // 首字母。
+    let by_initials = db
+        .get_history(HistoryFilter::All, Some("nhsj"), 10, 0)
+        .unwrap();
+    assert_eq!(by_initials.len(), 1);
+
+    // v 归一化后的全拼。
+    let by_v = db
+        .get_history(HistoryFilter::All, Some("lvse"), 10, 0)
+        .unwrap();
+    assert_eq!(by_v.len(), 1);
+    assert_eq!(by_v[0].content, "绿色生活");
+}
+
+#[test]
+fn fuzzy_search_matches_typos_and_respects_filter() {
+    let (_dir, db) = temp_db();
+    let welcome = db
+        .add_entry("TEXT", "welcome to the app", "h-welcome", None, None)
+        .unwrap();
+    let nihao = db.add_entry("TEXT", "你好", "h-nihao", None, None).unwrap();
+    let fav = db
+        .add_entry("TEXT", "welcome favorite", "h-fav", None, None)
+        .unwrap();
+    db.toggle_favorite(fav).unwrap();
+    let image = db
+        .add_entry("IMAGE", "images/x.png", "h-img", Some("[Image]"), None)
+        .unwrap();
+
+    // 两个 typo 场景必须命中。
+    let welcome_hits = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    let ids: Vec<i64> = welcome_hits.iter().map(|entry| entry.id).collect();
+    assert!(ids.contains(&welcome), "welocme 应命中 welcome");
+    assert!(ids.contains(&fav));
+    assert!(!ids.contains(&image), "图片行不参与模糊搜索");
+
+    let nihao_hits = db.fuzzy_search("nihoa", HistoryFilter::All, 50).unwrap();
+    assert!(nihao_hits.iter().any(|entry| entry.id == nihao));
+
+    // 收藏筛选只并入收藏项。
+    let fav_hits = db
+        .fuzzy_search("welocme", HistoryFilter::Favorites, 50)
+        .unwrap();
+    assert!(fav_hits.iter().all(|entry| entry.is_favorite));
+    assert!(fav_hits.iter().any(|entry| entry.id == fav));
+    assert!(!fav_hits.iter().any(|entry| entry.id == welcome));
+
+    // IMAGE 筛选不触发。
+    assert!(
+        db.fuzzy_search("welocme", HistoryFilter::Image, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 查询过短或无匹配时返回空。
+    assert!(
+        db.fuzzy_search("wel", HistoryFilter::All, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.fuzzy_search("zzzzzz", HistoryFilter::All, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // limit 生效。
+    assert!(
+        db.fuzzy_search("welocme", HistoryFilter::All, 1)
+            .unwrap()
+            .len()
+            <= 1
+    );
+}
+
+#[test]
+fn fuzzy_cache_invalidated_on_insert_and_delete() {
+    let (_dir, db) = temp_db();
+    db.add_entry("TEXT", "welcome first", "h-first", None, None)
+        .unwrap();
+    // 先触发一次缓存填充。
+    assert!(
+        db.fuzzy_search("welocme", HistoryFilter::All, 50)
+            .unwrap()
+            .len()
+            == 1
+    );
+
+    let second = db
+        .add_entry("TEXT", "welcome second", "h-second", None, None)
+        .unwrap();
+    let hits = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    assert!(
+        hits.iter().any(|entry| entry.id == second),
+        "新插入应立即可见"
+    );
+
+    db.delete_entry(second).unwrap();
+    let hits = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    assert!(
+        !hits.iter().any(|entry| entry.id == second),
+        "删除应立即可见"
+    );
+}
+
+#[test]
+fn fuzzy_cache_tracks_favorite_toggle() {
+    let (_dir, db) = temp_db();
+    let id = db
+        .add_entry("TEXT", "welcome to the app", "h-fav-cache", None, None)
+        .unwrap();
+    // 先触发缓存填充。
+    assert!(
+        db.fuzzy_search("welocme", HistoryFilter::Favorites, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    db.toggle_favorite(id).unwrap();
+    let hits = db
+        .fuzzy_search("welocme", HistoryFilter::Favorites, 50)
+        .unwrap();
+    assert_eq!(hits.len(), 1, "收藏后缓存应立即反映");
+    assert_eq!(hits[0].id, id);
+
+    db.toggle_favorite(id).unwrap();
+    assert!(
+        db.fuzzy_search("welocme", HistoryFilter::Favorites, 50)
+            .unwrap()
+            .is_empty(),
+        "取消收藏后也应立即反映"
+    );
+}
+
+#[test]
+fn backfill_pinyin_updates_columns_and_fts_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clipboard.db");
+    let db = Db::open(&path).unwrap();
+
+    // 直接插入绕过派生逻辑，模拟老库的 NULL 拼音行。
+    let cn = insert_raw(
+        &db,
+        "2023-01-01 00:00:00",
+        "TEXT",
+        "你好世界",
+        None,
+        None,
+        "h-cn",
+        0,
+    );
+    let green = insert_raw(
+        &db,
+        "2023-01-02 00:00:00",
+        "TEXT",
+        "绿色",
+        None,
+        None,
+        "h-green",
+        0,
+    );
+    let ascii = insert_raw(
+        &db,
+        "2023-01-03 00:00:00",
+        "TEXT",
+        "plain ascii",
+        None,
+        None,
+        "h-ascii",
+        0,
+    );
+    let image = insert_raw(
+        &db,
+        "2023-01-04 00:00:00",
+        "IMAGE",
+        "images/x.png",
+        Some("[Image]"),
+        None,
+        "h-img",
+        0,
+    );
+
+    let report = db.backfill_pinyin().unwrap();
+    assert_eq!(report.updated, 2);
+    assert_eq!(report.skipped, 1, "无 CJK 的 TEXT 行计入跳过");
+
+    let (pinyin, initials): (Option<String>, Option<String>) = db
+        .conn
+        .query_row(
+            "SELECT content_pinyin, content_initials FROM clipboard_history WHERE id = ?",
+            [cn],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pinyin.as_deref(), Some("nihaoshijie"));
+    assert_eq!(initials.as_deref(), Some("nhsj"));
+
+    let pinyin: Option<String> = db
+        .conn
+        .query_row(
+            "SELECT content_pinyin FROM clipboard_history WHERE id = ?",
+            [ascii],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pinyin.is_none(), "无 CJK 行不变");
+
+    let pinyin: Option<String> = db
+        .conn
+        .query_row(
+            "SELECT content_pinyin FROM clipboard_history WHERE id = ?",
+            [image],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pinyin.is_none(), "图片行不变");
+
+    // 回填后 FTS 拼音索引应立即可查（drop+recreate 已重建）。
+    let by_pinyin = db
+        .get_history(HistoryFilter::All, Some("lvse"), 10, 0)
+        .unwrap();
+    assert_eq!(by_pinyin.len(), 1);
+    assert_eq!(by_pinyin[0].id, green);
+
+    // 二次执行幂等：没有新的可更新行。
+    let report = db.backfill_pinyin().unwrap();
+    assert_eq!(report.updated, 0);
+    assert_eq!(report.skipped, 1);
+}
+
+#[test]
+fn fuzzy_search_10k_candidates_perf() {
+    let (_dir, db) = temp_db();
+    {
+        let tx = db.conn.unchecked_transaction().unwrap();
+        for i in 0..10_000 {
+            tx.execute(
+                "INSERT INTO clipboard_history (timestamp, data_type, content, content_hash)
+                 VALUES ('2023-01-01 00:00:00', 'TEXT', ?, ?)",
+                params![
+                    format!("第{i}条聊天记录：你好世界 welcome message"),
+                    format!("h-{i}")
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let start = std::time::Instant::now();
+    let hits = db.fuzzy_search("welcom", HistoryFilter::All, 50).unwrap();
+    let elapsed = start.elapsed();
+    eprintln!(
+        "1 万条 TEXT 候选模糊查询耗时: {elapsed:?}（命中 {} 条）",
+        hits.len()
+    );
+    assert!(!hits.is_empty());
 }
 
 #[test]

@@ -4,12 +4,14 @@
 
 use std::collections::HashSet;
 
-use pyclip_core::{CaptureEvent, HistoryEntry, HistoryFilter};
+use pyclip_core::{CaptureEvent, HistoryEntry, HistoryFilter, MIN_FUZZY_QUERY_CHARS};
 
 /// 每页条数（与 Electron 版一致）。
 pub const PAGE_SIZE: i64 = 50;
 /// 单次会话最多保留的条目数（与 Electron 版一致，避免无限增长）。
 pub const MAX_ITEMS: usize = 500;
+/// SQL 子串结果少于此值时才启用模糊兜底（对齐 Electron 的 `< 5`）。
+pub const FUZZY_TRIGGER_MAX_RESULTS: usize = 5;
 
 /// UI 筛选胶囊。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -152,6 +154,30 @@ impl ListState {
         self.error = Some(message);
     }
 
+    /// 合并模糊兜底结果：按 id 去重追加，并重算 `has_more`。
+    ///
+    /// generation 不匹配（过期响应）或没有新条目时返回 `false`。
+    pub fn merge_fuzzy(&mut self, generation: u64, fuzzy: Vec<HistoryEntry>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let mut seen: HashSet<i64> = self.entries.iter().map(|entry| entry.id).collect();
+        let mut added = 0;
+        for entry in fuzzy {
+            if seen.insert(entry.id) {
+                self.entries.push(entry);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return false;
+        }
+        self.entries.truncate(MAX_ITEMS);
+        // 与 Electron 一致：合并后达到一页才允许继续加载更多。
+        self.has_more = self.entries.len() >= PAGE_SIZE as usize;
+        true
+    }
+
     /// 加载更多失败：标记错误并暂停自动加载，等待用户重试。
     pub fn fail_more(&mut self, generation: u64, message: String) {
         if generation != self.generation {
@@ -236,8 +262,9 @@ impl ListState {
 
 /// 当前筛选/搜索是否接受这条新捕获。
 ///
-/// Step 5 的 SQL 搜索覆盖 content/preview/pinyin 四列；新捕获条目的 pinyin 列为
-/// `NULL`，因此对 content/preview 做大小写不敏感子串判断与实际查询结果一致。
+/// 增量插入不参与模糊兜底；SQL 搜索覆盖 content/preview/pinyin 四列，新捕获
+/// 条目虽已带拼音列，但这里只做 content/preview 的大小写不敏感子串判断，
+/// 与主查询在常见输入下保持一致。
 pub fn capture_matches(
     filter: Filter,
     committed_query: &str,
@@ -274,6 +301,20 @@ fn non_empty(query: &str) -> Option<String> {
 
 fn reached_page_limit(page_len: usize) -> bool {
     page_len as i64 == PAGE_SIZE
+}
+
+/// 是否应在首屏结果之后触发模糊兜底（纯函数，便于单测）。
+///
+/// 条件对齐 Electron：仅第一页、查询 trim 后长度 ≥ 4、SQL 结果 < 5。
+/// 另外尊重当前筛选：IMAGE 永不触发（Rust 版有意修正 Electron 混入文本的怪癖）。
+pub fn should_trigger_fuzzy(filter: Filter, query: &str, sql_len: usize) -> bool {
+    if filter == Filter::Image {
+        return false;
+    }
+    if query.trim().chars().count() < MIN_FUZZY_QUERY_CHARS {
+        return false;
+    }
+    sql_len < FUZZY_TRIGGER_MAX_RESULTS
 }
 
 #[cfg(test)]
@@ -564,5 +605,47 @@ mod tests {
         state.remove_entry(1);
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.entries[0].id, 2);
+    }
+
+    #[test]
+    fn fuzzy_trigger_requires_page_query_and_few_sql_results() {
+        // 第一页、长度 ≥ 4、SQL < 5 才触发。
+        assert!(should_trigger_fuzzy(Filter::All, "welocme", 0));
+        assert!(should_trigger_fuzzy(Filter::Text, "nihoa", 4));
+        // SQL 结果达到 5 条不触发。
+        assert!(!should_trigger_fuzzy(Filter::All, "welocme", 5));
+        // 查询过短不触发（含 trim 后长度）。
+        assert!(!should_trigger_fuzzy(Filter::All, "wel", 0));
+        assert!(!should_trigger_fuzzy(Filter::All, "  abc  ", 0));
+        // IMAGE 筛选永不触发；收藏筛选允许（仅并入收藏项由 core 处理）。
+        assert!(!should_trigger_fuzzy(Filter::Image, "welocme", 0));
+        assert!(should_trigger_fuzzy(Filter::Favorites, "welocme", 0));
+        // 空查询不触发。
+        assert!(!should_trigger_fuzzy(Filter::All, "", 0));
+    }
+
+    #[test]
+    fn merge_fuzzy_dedupes_ignores_stale_and_recomputes_has_more() {
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, vec![entry(1), entry(2)]);
+        // 合并：id 2 已存在，只追加 3、4。
+        assert!(state.merge_fuzzy(generation, vec![entry(2), entry(3), entry(4)]));
+        let ids: Vec<i64> = state.entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert!(!state.has_more, "不足一页不应开启加载更多");
+
+        // 过期 generation 的响应被丢弃。
+        assert!(!state.merge_fuzzy(generation + 1, vec![entry(5)]));
+        assert_eq!(state.entries.len(), 4);
+
+        // 合并到一页后允许继续加载。
+        let (generation, _, _) = state.begin_first();
+        let page: Vec<HistoryEntry> = (1..=5).map(entry).collect();
+        state.apply_first(generation, page);
+        let extra: Vec<HistoryEntry> = (6..=PAGE_SIZE).map(entry).collect();
+        assert!(state.merge_fuzzy(generation, extra));
+        assert!(state.has_more);
+        assert_eq!(state.entries.len(), PAGE_SIZE as usize);
     }
 }
