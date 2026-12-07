@@ -9,3 +9,11 @@ rust-version.workspace = true
 [lib]
 name = "pyclip_core"
 path = "src/lib.rs"
+
+[dependencies]
+dirs = "7.0.0"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
