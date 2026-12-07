@@ -204,7 +204,7 @@ impl PyClipApp {
         match platform::apply_shell_behavior(hwnd) {
             Ok(diag) => {
                 println!(
-                    "[window] rect={}x{} at ({}, {}) · 鼠标=({}, {}) · 工作区=({}, {}, {}x{}) · 计算左上角=({}, {}) · DPI={} · WS_EX_TOPMOST={} · WS_EX_TOOLWINDOW={} · WS_CAPTION={}",
+                    "[window] rect={}x{} at ({}, {}) · 鼠标=({}, {}) · 工作区=({}, {}, {}x{}) · 计算左上角=({}, {}) · DPI={} · ex_style=0x{:08X} · WS_EX_TOPMOST={} · WS_EX_TOOLWINDOW={} · WS_EX_APPWINDOW={} · WS_CAPTION={} · 已移出任务栏={}",
                     diag.rect.2,
                     diag.rect.3,
                     diag.rect.0,
@@ -218,9 +218,12 @@ impl PyClipApp {
                     diag.placed.0,
                     diag.placed.1,
                     diag.dpi,
+                    diag.ex_style,
                     diag.has_topmost(),
                     diag.has_toolwindow(),
+                    diag.has_appwindow(),
                     diag.has_caption(),
+                    diag.taskbar_removed,
                 );
                 self.window_configured = true;
             }
@@ -245,7 +248,10 @@ impl PyClipApp {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        let escape_pressed =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        // Esc 只在自动隐藏模式下隐藏窗口；`--no-auto-hide` 用于调试/常驻可见，不应被 Esc 关闭。
+        if escape_hides_window(self.auto_hide, escape_pressed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
@@ -497,6 +503,13 @@ fn empty_state(ui: &mut egui::Ui, palette: &Palette) {
         });
 }
 
+/// 判断 Esc 是否应隐藏窗口：仅当自动隐藏开启时生效。
+///
+/// `--no-auto-hide` 用于调试/常驻可见，此时 Esc 既不隐藏也不退出。
+fn escape_hides_window(auto_hide: bool, escape_pressed: bool) -> bool {
+    auto_hide && escape_pressed
+}
+
 #[cfg(windows)]
 fn window_hwnd(frame: &eframe::Frame) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -511,4 +524,16 @@ fn window_hwnd(frame: &eframe::Frame) -> Option<isize> {
 #[cfg(not(windows))]
 fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_hides_window;
+
+    #[test]
+    fn escape_hides_only_in_auto_hide_mode() {
+        assert!(escape_hides_window(true, true));
+        assert!(!escape_hides_window(false, true));
+        assert!(!escape_hides_window(true, false));
+    }
 }

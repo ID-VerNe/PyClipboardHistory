@@ -30,7 +30,7 @@ const USAGE: &str = "\
   --probe            启动无头文本剪贴板探针
   --db <path>        指定数据库路径（默认 ~/.pyclipboard-history/storage/clipboard.db）
   --interval-ms <n>  探针轮询间隔（毫秒，默认 200）
-  --no-auto-hide     GUI 失焦时不自动隐藏（PoC / 自动化测试用）
+  --no-auto-hide     GUI 失焦与 Esc 均不隐藏（PoC / 自动化测试用）
   -h, --help         显示帮助";
 
 /// 命令行参数。
@@ -98,6 +98,7 @@ fn main() {
 
 /// 启动原生 GUI 外壳。
 fn run_gui(options: &Options) {
+    hide_orphan_console_window();
     println!(
         "PyClipboardHistory (Rust) GUI 外壳 v{}",
         pyclip_core::version()
@@ -147,6 +148,30 @@ fn run_gui(options: &Options) {
         process::exit(1);
     }
 }
+
+/// GUI 模式下隐藏随进程新建的孤立控制台窗口，避免它占用任务栏按钮。
+///
+/// 从终端启动时控制台仍附着着 shell（进程数 > 1），保留终端窗口；双击或由
+/// 程序单独拉起时控制台只有本进程，隐藏其窗口即可移除多余的任务栏条目，
+/// 日志仍写入原来的标准输出句柄。
+#[cfg(windows)]
+fn hide_orphan_console_window() {
+    use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    unsafe {
+        let mut pids = [0u32; 8];
+        if GetConsoleProcessList(&mut pids) == 1 {
+            let hwnd = GetConsoleWindow();
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_orphan_console_window() {}
 
 /// 运行无头探针：打开数据库、启动监听并阻塞等待。
 fn run_probe(options: &Options) {

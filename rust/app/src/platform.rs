@@ -20,10 +20,13 @@ pub struct WindowDiagnostics {
     pub placed: (i32, i32),
     /// 窗口所在显示器的 DPI（96 表示 100%）。
     pub dpi: u32,
+    /// 是否已通过 `ITaskbarList::DeleteTab` 请求从任务栏移除。
+    pub taskbar_removed: bool,
 }
 
 const WS_EX_TOPMOST_BIT: u32 = 0x0000_0008;
 const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+const WS_EX_APPWINDOW_BIT: u32 = 0x0004_0000;
 const WS_CAPTION_BITS: u32 = 0x00C0_0000;
 
 impl WindowDiagnostics {
@@ -33,6 +36,10 @@ impl WindowDiagnostics {
 
     pub fn has_toolwindow(&self) -> bool {
         self.ex_style & WS_EX_TOOLWINDOW_BIT != 0
+    }
+
+    pub fn has_appwindow(&self) -> bool {
+        self.ex_style & WS_EX_APPWINDOW_BIT != 0
     }
 
     pub fn has_caption(&self) -> bool {
@@ -54,14 +61,15 @@ pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
         GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
         HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-        WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     let hwnd = HWND(hwnd as *mut core::ffi::c_void);
 
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let enforced = ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        // 工具窗口 + 置顶，并清掉 winit 设置的 WS_EX_APPWINDOW，避免被任务栏接纳。
+        let enforced = (ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) & !WS_EX_APPWINDOW.0;
         if enforced != ex_style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, enforced as isize);
         }
@@ -136,6 +144,15 @@ pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
         let mut final_rect = RECT::default();
         GetWindowRect(hwnd, &mut final_rect).map_err(io_error)?;
 
+        // 仅清理样式位不足以撤下资源管理器已创建的任务栏按钮，必须显式 DeleteTab。
+        let taskbar_removed = match remove_taskbar_entry(hwnd.0 as isize) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("[window] 从任务栏移除窗口失败: {err}");
+                false
+            }
+        };
+
         Ok(WindowDiagnostics {
             rect: (
                 final_rect.left,
@@ -149,6 +166,7 @@ pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
             work_area,
             placed: (x, y),
             dpi: GetDpiForWindow(hwnd),
+            taskbar_removed,
         })
     }
 }
@@ -162,8 +180,8 @@ pub fn ensure_window_flags(hwnd: isize) -> std::io::Result<bool> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     let hwnd = HWND(hwnd as *mut core::ffi::c_void);
@@ -172,7 +190,8 @@ pub fn ensure_window_flags(hwnd: isize) -> std::io::Result<bool> {
         let mut changed = false;
 
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let wanted_ex = ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        // winit 可能重新加回 WS_EX_APPWINDOW，这里一并清除。
+        let wanted_ex = (ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) & !WS_EX_APPWINDOW.0;
         if wanted_ex != ex_style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted_ex as isize);
             changed = true;
@@ -196,9 +215,61 @@ pub fn ensure_window_flags(hwnd: isize) -> std::io::Result<bool> {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             )
             .map_err(io_error)?;
+
+            // 样式被重置后任务栏可能需要重新移除。
+            if let Err(err) = remove_taskbar_entry(hwnd.0 as isize) {
+                eprintln!("[window] 重新应用后从任务栏移除窗口失败: {err}");
+            }
         }
 
         Ok(changed)
+    }
+}
+
+/// `CoInitializeEx` 在 COM 已按其他套间模式初始化时返回的错误码，非致命。
+#[cfg(windows)]
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+/// 通过 `ITaskbarList::DeleteTab` 把窗口从任务栏移除。
+///
+/// 实测仅清除 `WS_EX_APPWINDOW` 不足以让资源管理器撤下已经创建的任务栏按钮，
+/// 必须在窗口显示后由本进程显式调用 `DeleteTab`。COM 初始化或接口调用失败
+/// 只返回错误供调用方记录，不 panic。
+#[cfg(windows)]
+pub fn remove_taskbar_entry(hwnd: isize) -> std::io::Result<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let initialized = hr.is_ok();
+        // RPC_E_CHANGED_MODE 表示 COM 已被其他套间初始化，仍可继续创建对象。
+        if !initialized && hr.0 != RPC_E_CHANGED_MODE {
+            return Err(std::io::Error::other(format!(
+                "CoInitializeEx 失败 (0x{:08X})",
+                hr.0
+            )));
+        }
+
+        let result = CoCreateInstance::<_, ITaskbarList>(
+            &TaskbarList,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )
+        .and_then(|taskbar: ITaskbarList| {
+            taskbar.HrInit()?;
+            taskbar.DeleteTab(HWND(hwnd as *mut core::ffi::c_void))
+        });
+
+        if initialized {
+            CoUninitialize();
+        }
+
+        result.map_err(io_error)
     }
 }
 
@@ -219,4 +290,9 @@ pub fn apply_shell_behavior(_hwnd: isize) -> std::io::Result<WindowDiagnostics> 
 #[cfg(not(windows))]
 pub fn ensure_window_flags(_hwnd: isize) -> std::io::Result<bool> {
     Ok(false)
+}
+
+#[cfg(not(windows))]
+pub fn remove_taskbar_entry(_hwnd: isize) -> std::io::Result<()> {
+    Ok(())
 }
