@@ -1,0 +1,14 @@
+[package]
+name = "pyclip-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pyclip-app"
+path = "src/main.rs"
+
+[dependencies]
+pyclip-core.workspace = true

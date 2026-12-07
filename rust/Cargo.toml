@@ -1,0 +1,14 @@
+[workspace]
+members = ["core", "app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ID-VerNe/PyClipboardHistory"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# 内部 crate：核心逻辑库，供 GUI 外壳复用
+pyclip-core = { path = "core" }

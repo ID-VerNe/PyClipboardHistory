@@ -9,3 +9,7 @@ clipboard.db
 
 # glue-engineer deep analysis artifacts
 .glue/
+
+# Rust 原生重写的构建产物与临时 worktree
+rust/target/
+.tmp/
