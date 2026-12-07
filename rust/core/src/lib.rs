@@ -4,17 +4,19 @@
 //! 后续将承载数据库、剪贴板捕获、图片处理与搜索等模块；
 //! GUI 外壳由 `pyclip-app` 负责，便于核心逻辑独立测试与复用。
 //!
-//! 当前已完成 Step 2 的 SQLite 数据层（`db` 模块）与 Step 3 的文本剪贴板监听
-//! （`clipboard` 模块）；图片捕获与 GUI 待后续步骤。
+//! 当前已完成 Step 2 的 SQLite 数据层（`db` 模块）、Step 3 的文本剪贴板监听
+//! 与 Step 6 的图片管线（`image` 模块）。
 
 pub mod clipboard;
 pub mod db;
+pub mod image;
 
 pub use clipboard::{
-    ClipboardMonitor, ClipboardReader, DEFAULT_INTERVAL, MonitorError, TextCapture, default_reader,
-    text_hash, text_preview,
+    CaptureEvent, CapturePayload, ClipboardMonitor, ClipboardReader, DEFAULT_INTERVAL,
+    ImageCapture, MonitorError, TextCapture, default_reader, text_hash, text_preview,
 };
 pub use db::{Db, DbError, HistoryEntry, HistoryFilter};
+pub use image::{CleanupReport, ImageError, ImageStore, OPTIMIZED_MARKER, run_one_shot_cleanup};
 
 /// 返回核心库的版本号。
 pub fn version() -> &'static str {

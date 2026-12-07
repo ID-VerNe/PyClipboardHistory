@@ -1,0 +1,135 @@
+//! 图片目录与文件操作：目录派生、命名、路径校验与解码。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::ImageError;
+
+/// 图片存储目录；由数据库路径派生，默认库即 Electron 的 `storage/images`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageStore {
+    images_dir: PathBuf,
+    thumbs_dir: PathBuf,
+}
+
+impl ImageStore {
+    /// 从数据库文件路径派生图片目录：`db_parent/images` 与 `db_parent/images/thumbnails`。
+    pub fn from_db_path(db_path: &Path) -> Self {
+        let data_dir = db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let images_dir = data_dir.join("images");
+        let thumbs_dir = images_dir.join("thumbnails");
+        Self {
+            images_dir,
+            thumbs_dir,
+        }
+    }
+
+    /// 数据目录（数据库所在目录，一次性清理标记也放在这里）。
+    pub fn data_dir(&self) -> &Path {
+        self.images_dir
+            .parent()
+            .unwrap_or(self.images_dir.as_path())
+    }
+
+    /// 原图目录。
+    pub fn images_dir(&self) -> &Path {
+        &self.images_dir
+    }
+
+    /// 缩略图目录。
+    pub fn thumbnails_dir(&self) -> &Path {
+        &self.thumbs_dir
+    }
+
+    /// 创建原图与缩略图目录。
+    pub fn ensure_dirs(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.thumbs_dir)
+    }
+
+    /// 生成一对不覆盖已有文件的路径；同一毫秒冲突时毫秒数递增。
+    pub fn next_paths(&self) -> io::Result<(PathBuf, PathBuf)> {
+        let mut millis = now_millis();
+        loop {
+            let png = self.images_dir.join(format!("img_{millis}.png"));
+            let thumb = self.thumbs_dir.join(format!("thumb_{millis}.webp"));
+            if !png.exists() && !thumb.exists() {
+                return Ok((png, thumb));
+            }
+            millis = millis.wrapping_add(1);
+        }
+    }
+
+    /// 路径是否位于原图目录内（canonicalize 后比较，拦截 `..` 与符号链接穿越）。
+    pub fn is_within_images(&self, path: &Path) -> bool {
+        let Ok(root) = self.images_dir.canonicalize() else {
+            return false;
+        };
+        let Ok(target) = path.canonicalize() else {
+            return false;
+        };
+        target.starts_with(root)
+    }
+
+    /// 校验路径后读取原图字节。
+    pub fn read_original(&self, path: &Path) -> Result<Vec<u8>, ImageError> {
+        if !self.is_within_images(path) {
+            return Err(ImageError::OutsideImages(path.to_path_buf()));
+        }
+        Ok(fs::read(path)?)
+    }
+
+    /// 校验路径后解码原图 PNG 为 RGBA，用于写回剪贴板。
+    pub fn decode_original_rgba(&self, path: &Path) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        let bytes = self.read_original(path)?;
+        decode(&bytes, image::ImageFormat::Png)
+    }
+
+    /// 校验路径后解码 WebP 缩略图为 RGBA，用于列表渲染。
+    pub fn decode_thumbnail_rgba(&self, path: &Path) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        if !self.is_within_images(path) {
+            return Err(ImageError::OutsideImages(path.to_path_buf()));
+        }
+        let bytes = fs::read(path)?;
+        decode(&bytes, image::ImageFormat::WebP)
+    }
+
+    /// 删除单个文件：仅允许 images 目录内的路径，失败容忍。
+    pub fn remove_file(&self, path: &Path) -> bool {
+        if !self.is_within_images(path) {
+            return false;
+        }
+        fs::remove_file(path).is_ok()
+    }
+
+    /// 删除一条 IMAGE 记录关联的原图与缩略图；失败容忍。
+    pub fn remove_entry_files(&self, content: Option<&str>, thumbnail: Option<&str>) {
+        for candidate in [content, thumbnail].into_iter().flatten() {
+            let path = Path::new(candidate);
+            if self.is_within_images(path) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// 解码指定格式图片为 RGBA。
+fn decode(bytes: &[u8], format: image::ImageFormat) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    let image = image::load_from_memory_with_format(bytes, format)
+        .map_err(|err| ImageError::Decode(err.to_string()))?
+        .to_rgba8();
+    Ok((image.width(), image.height(), image.into_raw()))
+}
+
+/// 当前 Unix 毫秒时间戳；系统时钟早于纪元时退化为 0。
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}

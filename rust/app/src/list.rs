@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use pyclip_core::{HistoryEntry, HistoryFilter, TextCapture};
+use pyclip_core::{CaptureEvent, HistoryEntry, HistoryFilter};
 
 /// 每页条数（与 Electron 版一致）。
 pub const PAGE_SIZE: i64 = 50;
@@ -189,19 +189,46 @@ impl ListState {
         self.entries.truncate(MAX_ITEMS);
     }
 
-    /// 处理一次文本捕获；匹配当前筛选/搜索时增量插到顶部并返回 `true`。
-    pub fn on_capture(&mut self, capture: &TextCapture) -> bool {
-        if !capture_matches(self.filter, &self.query, capture) {
+    /// 处理一次捕获（文本或图片）；匹配当前筛选/搜索时增量插到顶部并返回 `true`。
+    pub fn on_capture(&mut self, event: &CaptureEvent) -> bool {
+        let (data_type, content, preview, thumbnail, is_favorite) = match event {
+            CaptureEvent::Text(capture) => (
+                "TEXT",
+                capture.content.as_str(),
+                capture.preview.as_str(),
+                None,
+                capture.is_favorite,
+            ),
+            CaptureEvent::Image(capture) => (
+                "IMAGE",
+                capture.content.as_str(),
+                capture.preview.as_str(),
+                capture.thumbnail_path.clone(),
+                capture.is_favorite,
+            ),
+        };
+        if !capture_matches(
+            self.filter,
+            &self.query,
+            data_type,
+            content,
+            preview,
+            is_favorite,
+        ) {
             return false;
         }
+        let (id, timestamp) = match event {
+            CaptureEvent::Text(capture) => (capture.id, capture.timestamp.as_str()),
+            CaptureEvent::Image(capture) => (capture.id, capture.timestamp.as_str()),
+        };
         self.upsert_entry(HistoryEntry {
-            id: capture.id,
-            timestamp: capture.timestamp.clone(),
-            data_type: "TEXT".to_owned(),
-            content: capture.content.clone(),
-            preview: Some(capture.preview.clone()),
-            thumbnail_path: None,
-            is_favorite: capture.is_favorite,
+            id,
+            timestamp: timestamp.to_owned(),
+            data_type: data_type.to_owned(),
+            content: content.to_owned(),
+            preview: Some(preview.to_owned()),
+            thumbnail_path: thumbnail,
+            is_favorite,
         });
         true
     }
@@ -211,11 +238,19 @@ impl ListState {
 ///
 /// Step 5 的 SQL 搜索覆盖 content/preview/pinyin 四列；新捕获条目的 pinyin 列为
 /// `NULL`，因此对 content/preview 做大小写不敏感子串判断与实际查询结果一致。
-pub fn capture_matches(filter: Filter, committed_query: &str, capture: &TextCapture) -> bool {
+pub fn capture_matches(
+    filter: Filter,
+    committed_query: &str,
+    data_type: &str,
+    content: &str,
+    preview: &str,
+    is_favorite: bool,
+) -> bool {
     let type_matches = match filter {
-        Filter::All | Filter::Text => true,
-        Filter::Image => false,
-        Filter::Favorites => capture.is_favorite,
+        Filter::All => true,
+        Filter::Text => data_type == "TEXT",
+        Filter::Image => data_type == "IMAGE",
+        Filter::Favorites => is_favorite,
     };
     if !type_matches {
         return false;
@@ -225,8 +260,7 @@ pub fn capture_matches(filter: Filter, committed_query: &str, capture: &TextCapt
     if needle.is_empty() {
         return true;
     }
-    capture.content.to_lowercase().contains(&needle)
-        || capture.preview.to_lowercase().contains(&needle)
+    content.to_lowercase().contains(&needle) || preview.to_lowercase().contains(&needle)
 }
 
 fn non_empty(query: &str) -> Option<String> {
@@ -245,6 +279,7 @@ fn reached_page_limit(page_len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyclip_core::{ImageCapture, TextCapture};
 
     fn entry(id: i64) -> HistoryEntry {
         HistoryEntry {
@@ -258,15 +293,29 @@ mod tests {
         }
     }
 
-    fn capture(id: i64, text: &str, favorite: bool) -> TextCapture {
-        TextCapture {
+    fn text_capture(id: i64, text: &str, favorite: bool) -> CaptureEvent {
+        CaptureEvent::Text(TextCapture {
             id,
             timestamp: "2026-12-07 10:00:00".to_owned(),
             preview: text.to_owned(),
             content_len: text.chars().count(),
             content: text.to_owned(),
             is_favorite: favorite,
-        }
+        })
+    }
+
+    fn image_capture(id: i64, path: &str, favorite: bool) -> CaptureEvent {
+        CaptureEvent::Image(ImageCapture {
+            id,
+            timestamp: "2026-12-07 10:00:00".to_owned(),
+            preview: "[Image]".to_owned(),
+            content: path.to_owned(),
+            thumbnail_path: Some(format!("{path}.thumb.webp")),
+            width: 10,
+            height: 10,
+            is_favorite: favorite,
+            duplicate: false,
+        })
     }
 
     fn page(count: usize) -> Vec<HistoryEntry> {
@@ -353,18 +402,96 @@ mod tests {
 
     #[test]
     fn capture_matching_obeys_filter_and_query() {
-        let text = capture(1, "Hello 世界", false);
-        assert!(capture_matches(Filter::All, "", &text));
-        assert!(capture_matches(Filter::Text, "", &text));
-        assert!(!capture_matches(Filter::Image, "", &text));
-        assert!(!capture_matches(Filter::Favorites, "", &text));
-        assert!(capture_matches(Filter::All, "hello", &text));
-        assert!(capture_matches(Filter::All, "世界", &text));
-        assert!(!capture_matches(Filter::All, "不存在", &text));
+        assert!(capture_matches(
+            Filter::All,
+            "",
+            "TEXT",
+            "Hello 世界",
+            "Hello 世界",
+            false
+        ));
+        assert!(capture_matches(
+            Filter::Text,
+            "",
+            "TEXT",
+            "Hello 世界",
+            "Hello 世界",
+            false
+        ));
+        assert!(!capture_matches(
+            Filter::Image,
+            "",
+            "TEXT",
+            "Hello 世界",
+            "Hello 世界",
+            false
+        ));
+        assert!(!capture_matches(
+            Filter::Favorites,
+            "",
+            "TEXT",
+            "Hello 世界",
+            "Hello 世界",
+            false
+        ));
+        assert!(capture_matches(
+            Filter::All,
+            "hello",
+            "TEXT",
+            "Hello 世界",
+            "Hello 世界",
+            false
+        ));
+        assert!(capture_matches(
+            Filter::All,
+            "世界",
+            "TEXT",
+            "Hello 世界",
+            "Hello 世界",
+            false
+        ));
+        assert!(!capture_matches(
+            Filter::All,
+            "不存在",
+            "TEXT",
+            "Hello 世界",
+            "Hello 世界",
+            false
+        ));
 
-        let favorite = capture(2, "收藏过的文本", true);
-        assert!(capture_matches(Filter::Favorites, "", &favorite));
-        assert!(capture_matches(Filter::Favorites, "收藏", &favorite));
+        assert!(capture_matches(
+            Filter::Image,
+            "",
+            "IMAGE",
+            "/img.png",
+            "[Image]",
+            false
+        ));
+        assert!(!capture_matches(
+            Filter::Text,
+            "",
+            "IMAGE",
+            "/img.png",
+            "[Image]",
+            false
+        ));
+        assert!(capture_matches(
+            Filter::Favorites,
+            "",
+            "IMAGE",
+            "/img.png",
+            "[Image]",
+            true
+        ));
+
+        assert!(capture_matches(
+            Filter::Favorites,
+            "收藏",
+            "TEXT",
+            "收藏过的文本",
+            "收藏过的文本",
+            true
+        ));
     }
 
     #[test]
@@ -372,7 +499,7 @@ mod tests {
         let mut state = ListState::new();
         state.entries = vec![entry(1), entry(2)];
 
-        assert!(state.on_capture(&capture(2, "updated", false)));
+        assert!(state.on_capture(&text_capture(2, "updated", false)));
         let ids: Vec<i64> = state.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, vec![2, 1]);
         assert_eq!(state.entries[0].content, "updated");
@@ -383,13 +510,34 @@ mod tests {
     fn on_capture_skips_non_matching_filter() {
         let mut state = ListState::new();
         state.filter = Filter::Image;
-        assert!(!state.on_capture(&capture(1, "文本", false)));
+        assert!(!state.on_capture(&text_capture(1, "文本", false)));
         assert!(state.entries.is_empty());
 
         state.filter = Filter::All;
         state.query = "needle".to_owned();
-        assert!(!state.on_capture(&capture(2, "unrelated", false)));
-        assert!(state.on_capture(&capture(3, "a needle here", false)));
+        assert!(!state.on_capture(&text_capture(2, "unrelated", false)));
+        assert!(state.on_capture(&text_capture(3, "a needle here", false)));
+    }
+
+    #[test]
+    fn on_image_capture_sets_thumbnail_and_type() {
+        let mut state = ListState::new();
+        assert!(state.on_capture(&image_capture(9, "/tmp/images/img_1.png", false)));
+        assert_eq!(state.entries.len(), 1);
+        let entry = &state.entries[0];
+        assert_eq!(entry.data_type, "IMAGE");
+        assert_eq!(entry.preview.as_deref(), Some("[Image]"));
+        assert_eq!(entry.content, "/tmp/images/img_1.png");
+        assert_eq!(
+            entry.thumbnail_path.as_deref(),
+            Some("/tmp/images/img_1.png.thumb.webp")
+        );
+
+        state.filter = Filter::Text;
+        assert!(!state.on_capture(&image_capture(10, "/tmp/images/img_2.png", false)));
+
+        state.filter = Filter::Image;
+        assert!(state.on_capture(&image_capture(10, "/tmp/images/img_2.png", false)));
     }
 
     #[test]

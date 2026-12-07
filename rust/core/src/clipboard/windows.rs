@@ -6,7 +6,7 @@
 use arboard::Clipboard;
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
-use super::ClipboardReader;
+use super::{CapturePayload, ClipboardReader};
 
 /// 判断是否需要读取剪贴板：序号变化（或首次读取）才读取。
 ///
@@ -55,6 +55,44 @@ impl Default for WindowsClipboardReader {
 
 impl ClipboardReader for WindowsClipboardReader {
     fn read(&mut self) -> Option<String> {
+        let sequence = self.changed_sequence()?;
+        self.try_read_text(sequence)
+    }
+
+    fn read_capture(&mut self) -> Option<CapturePayload> {
+        let sequence = self.changed_sequence()?;
+
+        // 图片优先：arboard 在 Windows 会依次尝试 CF_PNG、CF_DIBV5；
+        // 实测仅提供 CF_DIB 的剪贴板会被系统合成为 DIBV5，无需额外解析。
+        let image = {
+            let clipboard = self.clipboard()?;
+            clipboard.get_image()
+        };
+
+        match image {
+            Ok(image) if !image.bytes.is_empty() => Some(CapturePayload::Image {
+                width: image.width as u32,
+                height: image.height as u32,
+                rgba: image.bytes.into_owned(),
+            }),
+            Ok(_) => self.try_read_text(sequence).map(CapturePayload::Text),
+            Err(err) => {
+                // 纯文本剪贴板读取图片必然失败，属正常情况，不刷日志。
+                if !matches!(err, arboard::Error::ContentNotAvailable)
+                    && self.last_error_sequence != Some(sequence)
+                {
+                    self.last_error_sequence = Some(sequence);
+                    eprintln!("pyclip: 读取剪贴板图片失败（序号 {sequence}）: {err}");
+                }
+                self.try_read_text(sequence).map(CapturePayload::Text)
+            }
+        }
+    }
+}
+
+impl WindowsClipboardReader {
+    /// 序号变化时返回当前序号；首次读取或序号未变返回 `None`。
+    fn changed_sequence(&mut self) -> Option<u32> {
         // SAFETY: 该函数无参数、不涉及指针，仅查询当前窗口站的剪贴板序号。
         let current = unsafe { GetClipboardSequenceNumber() };
         if !should_read(self.last_sequence, current) {
@@ -62,7 +100,11 @@ impl ClipboardReader for WindowsClipboardReader {
         }
         // 先记账再读取：即使本次读取失败，同一序号也不会被反复重试。
         self.last_sequence = Some(current);
+        Some(current)
+    }
 
+    /// 读取文本；空文本返回 `None`。
+    fn try_read_text(&mut self, sequence: u32) -> Option<String> {
         let result = {
             let clipboard = self.clipboard()?;
             clipboard.get_text()
@@ -73,9 +115,9 @@ impl ClipboardReader for WindowsClipboardReader {
             Ok(_) => None,
             Err(err) => {
                 // 同一序号只记录一次，避免每个 tick 刷屏。
-                if self.last_error_sequence != Some(current) {
-                    self.last_error_sequence = Some(current);
-                    eprintln!("pyclip: 读取剪贴板文本失败（序号 {current}）: {err}");
+                if self.last_error_sequence != Some(sequence) {
+                    self.last_error_sequence = Some(sequence);
+                    eprintln!("pyclip: 读取剪贴板文本失败（序号 {sequence}）: {err}");
                 }
                 None
             }

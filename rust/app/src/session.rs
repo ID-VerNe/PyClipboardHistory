@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use pyclip_core::{ClipboardMonitor, Db, HistoryEntry, HistoryFilter, TextCapture};
+use pyclip_core::{
+    CaptureEvent, ClipboardMonitor, Db, HistoryEntry, HistoryFilter, ImageStore,
+    run_one_shot_cleanup,
+};
 
 use crate::list::PAGE_SIZE;
 
@@ -62,7 +65,7 @@ pub enum AppEvent {
         id: i64,
         result: Result<(), String>,
     },
-    Captured(TextCapture),
+    Captured(CaptureEvent),
 }
 
 /// 一次打开的数据库会话；Drop 时停止监听并等待查询线程退出。
@@ -71,6 +74,7 @@ pub struct DbSession {
     event_rx: Receiver<AppEvent>,
     worker: Option<JoinHandle<()>>,
     monitor: Option<ClipboardMonitor>,
+    images: ImageStore,
 }
 
 impl DbSession {
@@ -84,19 +88,30 @@ impl DbSession {
         }
 
         let db = Db::open(path).map_err(|err| err.to_string())?;
+        // 图片目录从数据库路径派生；一次性孤儿清理失败只记录日志，不阻塞启动。
+        let images = ImageStore::from_db_path(path);
+        match run_one_shot_cleanup(&db, &images) {
+            Ok(report) if !report.skipped => println!(
+                "[image] 一次性清理完成：删除 {} 个孤儿文件",
+                report.orphans_removed
+            ),
+            Ok(_) => {}
+            Err(err) => eprintln!("[image] 一次性清理失败（下次启动重试）: {err}"),
+        }
         let db = Arc::new(Mutex::new(db));
 
         let (request_tx, request_rx) = channel::<DbRequest>();
         let (event_tx, event_rx) = channel::<AppEvent>();
 
         let worker_db = Arc::clone(&db);
+        let worker_images = images.clone();
         let worker_events = event_tx.clone();
         let worker_ctx = ctx.clone();
         let worker = thread::Builder::new()
             .name("pyclip-db-queries".to_owned())
             .spawn(move || {
                 while let Ok(request) = request_rx.recv() {
-                    let event = handle_request(&worker_db, request);
+                    let event = handle_request(&worker_db, &worker_images, request);
                     if worker_events.send(event).is_err() {
                         break;
                     }
@@ -108,9 +123,10 @@ impl DbSession {
         let monitor_db = Arc::clone(&db);
         let monitor_events = event_tx.clone();
         let monitor_ctx = ctx.clone();
-        let mut monitor = ClipboardMonitor::new(monitor_db, MONITOR_INTERVAL);
-        if let Err(err) = monitor.start_with_handler(move |capture| {
-            let _ = monitor_events.send(AppEvent::Captured(capture));
+        let mut monitor =
+            ClipboardMonitor::new(monitor_db, MONITOR_INTERVAL).with_images(images.clone());
+        if let Err(err) = monitor.start_with_events(move |event| {
+            let _ = monitor_events.send(AppEvent::Captured(event));
             monitor_ctx.request_repaint();
         }) {
             drop(request_tx);
@@ -123,7 +139,13 @@ impl DbSession {
             event_rx,
             worker: Some(worker),
             monitor: Some(monitor),
+            images,
         })
+    }
+
+    /// 图片目录（供 GUI 回贴时校验与读取原图）。
+    pub fn image_store(&self) -> &ImageStore {
+        &self.images
     }
 
     /// 提交一个请求；会话关闭后返回错误。
@@ -155,7 +177,7 @@ impl Drop for DbSession {
 }
 
 /// 在查询线程内执行一次请求。
-fn handle_request(db: &Arc<Mutex<Db>>, request: DbRequest) -> AppEvent {
+fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) -> AppEvent {
     let guard = match db.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -194,7 +216,19 @@ fn handle_request(db: &Arc<Mutex<Db>>, request: DbRequest) -> AppEvent {
         },
         DbRequest::Delete { id } => AppEvent::Deleted {
             id,
-            result: guard.delete_entry(id).map_err(|err| err.to_string()),
+            result: (|| {
+                let entry = guard.get_by_id(id).map_err(|err| err.to_string())?;
+                if let Some(entry) = entry {
+                    if entry.data_type == "IMAGE" {
+                        // 与 Electron 一致：先删原图与缩略图（失败容忍），再删 DB 行。
+                        images.remove_entry_files(
+                            Some(&entry.content),
+                            entry.thumbnail_path.as_deref(),
+                        );
+                    }
+                }
+                guard.delete_entry(id).map_err(|err| err.to_string())
+            })(),
         },
     }
 }
@@ -202,13 +236,15 @@ fn handle_request(db: &Arc<Mutex<Db>>, request: DbRequest) -> AppEvent {
 #[cfg(test)]
 mod tests {
     use super::{AppEvent, DbRequest, handle_request};
-    use pyclip_core::{Db, HistoryFilter};
+    use pyclip_core::{Db, HistoryFilter, ImageStore};
     use std::sync::{Arc, Mutex};
 
-    fn temp_db() -> (tempfile::TempDir, Arc<Mutex<Db>>) {
+    fn temp_db() -> (tempfile::TempDir, Arc<Mutex<Db>>, ImageStore) {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let db = Db::open(dir.path().join("clipboard.db")).expect("打开数据库失败");
-        (dir, Arc::new(Mutex::new(db)))
+        let path = dir.path().join("clipboard.db");
+        let db = Db::open(&path).expect("打开数据库失败");
+        let images = ImageStore::from_db_path(&path);
+        (dir, Arc::new(Mutex::new(db)), images)
     }
 
     fn seed(db: &Arc<Mutex<Db>>, text: &str, hash: &str) -> i64 {
@@ -220,13 +256,14 @@ mod tests {
 
     #[test]
     fn first_page_reads_seeded_rows() {
-        let (_dir, db) = temp_db();
+        let (_dir, db, images) = temp_db();
         seed(&db, "one", "h1");
         seed(&db, "two", "h2");
         seed(&db, "three", "h3");
 
         let event = handle_request(
             &db,
+            &images,
             DbRequest::LoadFirst {
                 generation: 7,
                 filter: HistoryFilter::All,
@@ -245,10 +282,10 @@ mod tests {
 
     #[test]
     fn toggle_and_delete_round_trip() {
-        let (_dir, db) = temp_db();
+        let (_dir, db, images) = temp_db();
         let id = seed(&db, "hello", "h1");
 
-        let toggled = handle_request(&db, DbRequest::ToggleFavorite { id });
+        let toggled = handle_request(&db, &images, DbRequest::ToggleFavorite { id });
         match toggled {
             AppEvent::FavoriteToggled { id: got, result } => {
                 assert_eq!(got, id);
@@ -257,11 +294,32 @@ mod tests {
             other => panic!("期望 FavoriteToggled，实际 {other:?}"),
         }
 
-        let deleted = handle_request(&db, DbRequest::Delete { id });
+        let deleted = handle_request(&db, &images, DbRequest::Delete { id });
         match deleted {
             AppEvent::Deleted { result, .. } => result.expect("删除成功"),
             other => panic!("期望 Deleted，实际 {other:?}"),
         }
         assert!(db.lock().unwrap().get_by_id(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_image_removes_files_and_row() {
+        let (_dir, db, images) = temp_db();
+        let rgba = vec![255u8; 4 * 4 * 4];
+        let capture = pyclip_core::image::process_image(&db.lock().unwrap(), &images, 4, 4, &rgba)
+            .expect("图片处理应成功");
+        let content = capture.content.clone();
+        let thumbnail = capture.thumbnail_path.clone().unwrap();
+        assert!(std::path::Path::new(&content).exists());
+        assert!(std::path::Path::new(&thumbnail).exists());
+
+        let event = handle_request(&db, &images, DbRequest::Delete { id: capture.id });
+        match event {
+            AppEvent::Deleted { result, .. } => result.expect("删除成功"),
+            other => panic!("期望 Deleted，实际 {other:?}"),
+        }
+        assert!(!std::path::Path::new(&content).exists(), "原图应删除");
+        assert!(!std::path::Path::new(&thumbnail).exists(), "缩略图应删除");
+        assert!(db.lock().unwrap().get_by_id(capture.id).unwrap().is_none());
     }
 }

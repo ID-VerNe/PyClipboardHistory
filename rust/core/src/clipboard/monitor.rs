@@ -1,9 +1,12 @@
 //! 后台轮询监听器。
 //!
-//! 线程模型：`start` 派生一个后台线程，按 `interval` 轮询 reader；
+//! 线程模型：`start` 派生一个捕获线程，按 `interval` 轮询 reader；
+//! 启用图片时再派生一个图片工作线程，负责编码/写盘/入库，捕获线程只做
+//! 尺寸快路径与任务投递，两者通过 mpsc 通信。
 //! `stop` 置位停止标志并 `join`，保证停止后不再产生事件。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -11,9 +14,10 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::db::Db;
+use crate::image::{ImageError, ImageStore, finalize_image, prepare_image};
 
-use super::reader::{ClipboardReader, default_reader};
-use super::{text_hash, text_preview};
+use super::reader::{CapturePayload, ClipboardReader, default_reader};
+use super::{CaptureEvent, text_hash, text_preview};
 
 /// 默认轮询间隔。
 pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(200);
@@ -46,56 +50,101 @@ pub enum MonitorError {
     Spawn(#[from] std::io::Error),
 }
 
-/// 文本剪贴板监听器。
+/// 捕获线程投递给图片工作线程的任务。
+struct ImageJob {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// 图片工作线程回传给捕获线程的结果。
+type ImageOutcome = Result<crate::image::ImageCapture, ImageError>;
+
+/// 剪贴板监听器。
 ///
-/// 通过 `Arc<Mutex<Db>>` 与数据库共享连接；每次写入的锁持有时间仅覆盖
-/// `add_entry` 与随后的 `get_by_id`。
+/// 通过 `Arc<Mutex<Db>>` 与数据库共享连接；写入锁只覆盖数据库操作，
+/// 重量级的图片编码在锁外完成。
 pub struct ClipboardMonitor {
     db: Arc<Mutex<Db>>,
     interval: Duration,
     stop: Arc<AtomicBool>,
+    images: Option<ImageStore>,
     handle: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl ClipboardMonitor {
-    /// 创建监听器，`interval` 为轮询间隔。
+    /// 创建监听器，`interval` 为轮询间隔；默认只监听文本。
     pub fn new(db: Arc<Mutex<Db>>, interval: Duration) -> Self {
         Self {
             db,
             interval,
             stop: Arc::new(AtomicBool::new(false)),
+            images: None,
             handle: None,
+            worker: None,
         }
     }
 
-    /// 使用当前平台默认读取器启动，忽略捕获结果。
-    pub fn start(&mut self) -> Result<(), MonitorError> {
-        self.start_with_handler(|_| {})
+    /// 启用图片捕获，目录从数据库路径派生后传入。
+    pub fn with_images(mut self, images: ImageStore) -> Self {
+        self.images = Some(images);
+        self
     }
 
-    /// 使用当前平台默认读取器启动，每次写入成功后回调。
+    /// 使用当前平台默认读取器启动，仅回调文本捕获；图片事件被丢弃。
     pub fn start_with_handler<F>(&mut self, on_capture: F) -> Result<(), MonitorError>
     where
         F: Fn(TextCapture) + Send + 'static,
     {
-        self.spawn(default_reader, on_capture)
+        self.spawn(
+            default_reader,
+            move |event| {
+                if let CaptureEvent::Text(capture) = event {
+                    on_capture(capture);
+                }
+            },
+            false,
+        )
     }
 
-    /// 使用自定义读取器启动（测试或特殊平台使用），每次写入成功后回调。
+    /// 使用当前平台默认读取器启动，回调文本与图片捕获（需先 `with_images`）。
+    pub fn start_with_events<F>(&mut self, on_capture: F) -> Result<(), MonitorError>
+    where
+        F: Fn(CaptureEvent) + Send + 'static,
+    {
+        let capture_images = self.images.is_some();
+        self.spawn(default_reader, on_capture, capture_images)
+    }
+
+    /// 使用自定义读取器启动（测试或特殊平台使用），仅回调文本捕获。
     pub fn start_with_reader<R, F>(&mut self, reader: R, on_capture: F) -> Result<(), MonitorError>
     where
         R: ClipboardReader + Send + 'static,
         F: Fn(TextCapture) + Send + 'static,
     {
-        self.spawn(move || reader, on_capture)
+        self.spawn(
+            move || reader,
+            move |event| {
+                if let CaptureEvent::Text(capture) = event {
+                    on_capture(capture);
+                }
+            },
+            false,
+        )
     }
 
-    /// 派生后台线程的公共实现。
-    fn spawn<R, M, F>(&mut self, make_reader: M, on_capture: F) -> Result<(), MonitorError>
+    /// 派生捕获线程（以及可选的图片工作线程）的公共实现。
+    fn spawn<R, M, F>(
+        &mut self,
+        make_reader: M,
+        on_capture: F,
+        capture_images: bool,
+    ) -> Result<(), MonitorError>
     where
         R: ClipboardReader + 'static,
         M: FnOnce() -> R + Send + 'static,
-        F: Fn(TextCapture) + Send + 'static,
+        F: Fn(CaptureEvent) + Send + 'static,
     {
         if self.handle.is_some() {
             return Err(MonitorError::AlreadyRunning);
@@ -106,25 +155,85 @@ impl ClipboardMonitor {
         let db = Arc::clone(&self.db);
         let interval = self.interval;
 
+        // 只有真正的图片工作线程才会持有这对通道。
+        let (job_tx, job_rx) = if capture_images && self.images.is_some() {
+            let (tx, rx) = mpsc::channel::<ImageJob>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (outcome_tx, outcome_rx) = mpsc::channel::<ImageOutcome>();
+
+        if let (Some(images), Some(job_rx)) = (self.images.clone(), job_rx) {
+            let worker_db = Arc::clone(&db);
+            let worker = thread::Builder::new()
+                .name("pyclip-image-worker".to_string())
+                .spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        // 编码/写盘在锁外完成，只有入库阶段短暂持有数据库锁。
+                        let outcome = prepare_image(&images, job.width, job.height, &job.rgba)
+                            .and_then(|prepared| {
+                                let guard = worker_db
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                finalize_image(&guard, prepared)
+                            });
+                        if let Err(err) = &outcome {
+                            eprintln!("pyclip: 图片处理失败: {err}");
+                        }
+                        if outcome_tx.send(outcome).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            self.worker = Some(worker);
+        }
+
         let handle = thread::Builder::new()
             .name("pyclip-clipboard".to_string())
             .spawn(move || {
                 // reader 在监听线程内构造，避免把平台句柄跨线程移动。
                 let mut reader = make_reader();
                 let mut last_hash: Option<String> = None;
+                let mut last_image: Option<(u32, u32, usize)> = None;
 
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(text) = reader.read().filter(|text| !text.is_empty()) {
-                        let hash = text_hash(&text);
-                        // 内存快速跳过：与上次相同则完全跳过，不写库、不提升 timestamp。
-                        if last_hash.as_deref() != Some(hash.as_str()) {
-                            last_hash = Some(hash.clone());
-                            let preview = text_preview(&text);
-                            if let Some(capture) = persist(&db, &text, &hash, &preview) {
-                                on_capture(capture);
-                            }
+                    // 先排空图片工作线程的结果，回调统一在捕获线程执行。
+                    while let Ok(outcome) = outcome_rx.try_recv() {
+                        if let Ok(capture) = outcome {
+                            on_capture(CaptureEvent::Image(capture));
                         }
                     }
+
+                    if capture_images {
+                        match reader.read_capture() {
+                            Some(CapturePayload::Image {
+                                width,
+                                height,
+                                rgba,
+                            }) => {
+                                let signature = (width, height, rgba.len());
+                                // 与 Electron 一致的快路径：尺寸+字节长度相同则跳过。
+                                if last_image != Some(signature) {
+                                    last_image = Some(signature);
+                                    if let Some(tx) = &job_tx {
+                                        let _ = tx.send(ImageJob {
+                                            width,
+                                            height,
+                                            rgba,
+                                        });
+                                    }
+                                }
+                            }
+                            Some(CapturePayload::Text(text)) => {
+                                handle_text(&db, &on_capture, &mut last_hash, text);
+                            }
+                            None => {}
+                        }
+                    } else if let Some(text) = reader.read().filter(|text| !text.is_empty()) {
+                        handle_text(&db, &on_capture, &mut last_hash, text);
+                    }
+
                     thread::sleep(interval);
                 }
             })?;
@@ -139,6 +248,12 @@ impl ClipboardMonitor {
         if let Some(handle) = self.handle.take() {
             if handle.join().is_err() {
                 eprintln!("pyclip: 剪贴板监听线程异常退出");
+            }
+        }
+        // 捕获线程退出后 job_tx 被释放，工作线程随之结束。
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                eprintln!("pyclip: 图片工作线程异常退出");
             }
         }
     }
@@ -160,8 +275,29 @@ impl Drop for ClipboardMonitor {
     }
 }
 
-/// 写入数据库并读取回写记录；锁在回调之前释放。
-fn persist(db: &Arc<Mutex<Db>>, text: &str, hash: &str, preview: &str) -> Option<TextCapture> {
+/// 文本路径：内存快速跳过 → 写库 → 回调。
+fn handle_text<F>(db: &Arc<Mutex<Db>>, on_capture: &F, last_hash: &mut Option<String>, text: String)
+where
+    F: Fn(CaptureEvent),
+{
+    if text.is_empty() {
+        return;
+    }
+    let hash = text_hash(&text);
+    // 内存快速跳过：与上次相同则完全跳过，不写库、不提升 timestamp。
+    if last_hash.as_deref() == Some(hash.as_str()) {
+        return;
+    }
+    *last_hash = Some(hash.clone());
+
+    let preview = text_preview(&text);
+    if let Some(capture) = persist_text(db, &text, &hash, &preview) {
+        on_capture(CaptureEvent::Text(capture));
+    }
+}
+
+/// 写入文本记录并读取回写记录；锁在回调之前释放。
+fn persist_text(db: &Arc<Mutex<Db>>, text: &str, hash: &str, preview: &str) -> Option<TextCapture> {
     let outcome = {
         let guard = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
