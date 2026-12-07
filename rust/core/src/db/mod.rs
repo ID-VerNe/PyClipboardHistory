@@ -89,12 +89,22 @@ pub struct Db {
 }
 
 impl Db {
+    /// 返回默认数据库路径 `~/.pyclipboard-history/storage/clipboard.db`（不创建目录）。
+    pub fn default_path() -> Result<PathBuf, DbError> {
+        let home = dirs::home_dir().ok_or(DbError::HomeDirNotFound)?;
+        Ok(home
+            .join(".pyclipboard-history")
+            .join("storage")
+            .join("clipboard.db"))
+    }
+
     /// 打开默认数据库 `~/.pyclipboard-history/storage/clipboard.db`，自动创建目录。
     pub fn open_default() -> Result<Self, DbError> {
-        let home = dirs::home_dir().ok_or(DbError::HomeDirNotFound)?;
-        let data_dir: PathBuf = home.join(".pyclipboard-history").join("storage");
-        std::fs::create_dir_all(&data_dir)?;
-        Self::open(data_dir.join("clipboard.db"))
+        let path = Self::default_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::open(path)
     }
 
     /// 打开（不存在则创建）指定路径的数据库，并初始化 PRAGMA 与 schema。

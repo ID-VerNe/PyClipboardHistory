@@ -11,9 +11,15 @@ name = "pyclip_core"
 path = "src/lib.rs"
 
 [dependencies]
+arboard = "3.7.0"
 dirs = "7.0.0"
+hex = "0.4.3"
+md-5 = "0.11.0"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = ["Win32_System_DataExchange"] }

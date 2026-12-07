@@ -1,0 +1,67 @@
+//! 非 Windows 平台的轮询实现：每次直接尝试用 arboard 读取文本。
+//!
+//! 该平台没有等价的廉价序号 API，因此每个 tick 都尝试读取；
+//! 重复内容由监听器内存中的 `last_hash` 与数据库层共同去重。
+
+use arboard::Clipboard;
+
+use super::ClipboardReader;
+
+/// 基于 arboard 的轮询读取器。
+pub struct ArboardReader {
+    clipboard: Option<Clipboard>,
+    last_error: Option<String>,
+}
+
+impl ArboardReader {
+    /// 创建读取器；`arboard::Clipboard` 延迟到首次读取时初始化。
+    pub fn new() -> Self {
+        Self {
+            clipboard: None,
+            last_error: None,
+        }
+    }
+
+    /// 懒加载 `arboard::Clipboard`，失败时记录错误并返回 `None`。
+    fn clipboard(&mut self) -> Option<&mut Clipboard> {
+        if self.clipboard.is_none() {
+            match Clipboard::new() {
+                Ok(clipboard) => self.clipboard = Some(clipboard),
+                Err(err) => {
+                    eprintln!("pyclip: 初始化剪贴板读取器失败: {err}");
+                    return None;
+                }
+            }
+        }
+        self.clipboard.as_mut()
+    }
+}
+
+impl Default for ArboardReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardReader for ArboardReader {
+    fn read(&mut self) -> Option<String> {
+        let result = {
+            let clipboard = self.clipboard()?;
+            clipboard.get_text()
+        };
+
+        match result {
+            Ok(text) if !text.is_empty() => Some(text),
+            Ok(_) => None,
+            Err(err) => {
+                // 相同错误只记录一次，避免每个 tick 刷屏。
+                let message = err.to_string();
+                if self.last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("pyclip: 读取剪贴板文本失败: {message}");
+                    self.last_error = Some(message);
+                }
+                None
+            }
+        }
+    }
+}
