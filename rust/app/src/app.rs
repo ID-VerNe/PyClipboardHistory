@@ -1,96 +1,33 @@
-//! GUI 外壳：窗口行为、中文界面与 IME PoC。
+//! GUI 主界面：历史列表、搜索、筛选与核心交互。
 //!
-//! Step 4 只验证窗口外壳与中文输入链路，列表使用演示数据，不读写数据库。
+//! Step 5 首次接入真实数据库与剪贴板监听：
+//! - 查询在线程池外通过 `DbSession` 异步执行，UI 不阻塞；
+//! - 剪贴板捕获通过 mpsc + `request_repaint` 增量刷新列表；
+//! - 列表使用 `ScrollArea::show_rows` 虚拟化，仅渲染可视行。
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontId, Margin, RichText, Stroke, Vec2};
+use pyclip_core::HistoryEntry;
 
+use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
 use crate::fonts;
+use crate::format::TimestampFormatter;
+use crate::list::{Filter, ListState, RowAction};
 use crate::platform;
+use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::theme;
 
 pub const WINDOW_WIDTH: f32 = 420.0;
 pub const WINDOW_HEIGHT: f32 = 800.0;
 
+/// 单行卡片高度（不含 egui 自动插入的行间距）。
+const ROW_HEIGHT: f32 = 68.0;
+/// 距列表底部剩余行数达到该值时预取下一页。
+const PREFETCH_ROWS: usize = 5;
+
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Filter {
-    All,
-    Text,
-    Image,
-    Favorites,
-}
-
-const FILTERS: &[(Filter, &str)] = &[
-    (Filter::All, "All"),
-    (Filter::Text, "TEXT"),
-    (Filter::Image, "IMAGE"),
-    (Filter::Favorites, "Favorites"),
-];
-
-struct DemoEntry {
-    kind: Filter,
-    badge: &'static str,
-    content: &'static str,
-    meta: &'static str,
-    favorite: bool,
-}
-
-const DEMO_ENTRIES: &[DemoEntry] = &[
-    DemoEntry {
-        kind: Filter::Text,
-        badge: "文本",
-        content: "今天下午三点在 3 号会议室开产品评审会，记得带上原型稿和需求清单。",
-        meta: "2 分钟前",
-        favorite: false,
-    },
-    DemoEntry {
-        kind: Filter::Text,
-        badge: "文本",
-        content: "SELECT id, content, created_at FROM history WHERE favorite = 1 ORDER BY created_at DESC;",
-        meta: "5 分钟前",
-        favorite: true,
-    },
-    DemoEntry {
-        kind: Filter::Image,
-        badge: "图片",
-        content: "截图 1920×1080 · 1.2 MB · 已写入演示缓存",
-        meta: "18 分钟前",
-        favorite: false,
-    },
-    DemoEntry {
-        kind: Filter::Text,
-        badge: "文本",
-        content: "https://github.com/ID-VerNe/PyClipboardHistory",
-        meta: "32 分钟前",
-        favorite: false,
-    },
-    DemoEntry {
-        kind: Filter::Text,
-        badge: "文本",
-        content: "会议纪要：Step 4 只做窗口外壳与 IME PoC，不接数据库、不做列表逻辑。",
-        meta: "1 小时前",
-        favorite: true,
-    },
-];
-
-impl DemoEntry {
-    fn matches_filter(&self, filter: Filter) -> bool {
-        match filter {
-            Filter::All => true,
-            Filter::Text => self.kind == Filter::Text,
-            Filter::Image => self.kind == Filter::Image,
-            Filter::Favorites => self.favorite,
-        }
-    }
-
-    fn matches_query(&self, needle: &str) -> bool {
-        needle.is_empty()
-            || self.content.to_lowercase().contains(needle)
-            || self.meta.to_lowercase().contains(needle)
-            || self.badge.to_lowercase().contains(needle)
-    }
-}
 
 /// 主题相关的配色，尽量贴近 Electron 版的暗色卡片风格。
 struct Palette {
@@ -102,6 +39,8 @@ struct Palette {
     muted: Color32,
     accent: Color32,
     on_accent: Color32,
+    favorite: Color32,
+    danger: Color32,
     warning_bg: Color32,
     warning_text: Color32,
 }
@@ -118,6 +57,8 @@ impl Palette {
                 muted: Color32::from_rgb(148, 148, 160),
                 accent: ACCENT,
                 on_accent: Color32::WHITE,
+                favorite: Color32::from_rgb(245, 190, 80),
+                danger: Color32::from_rgb(240, 120, 130),
                 warning_bg: Color32::from_rgb(70, 32, 36),
                 warning_text: Color32::from_rgb(255, 190, 190),
             },
@@ -130,6 +71,8 @@ impl Palette {
                 muted: Color32::from_rgb(112, 112, 124),
                 accent: ACCENT,
                 on_accent: Color32::WHITE,
+                favorite: Color32::from_rgb(214, 142, 20),
+                danger: Color32::from_rgb(200, 52, 64),
                 warning_bg: Color32::from_rgb(253, 232, 232),
                 warning_text: Color32::from_rgb(160, 32, 32),
             },
@@ -137,10 +80,23 @@ impl Palette {
     }
 }
 
+/// 一条短暂提示（4 秒后自动消失）。
+struct Notice {
+    text: String,
+    until: Instant,
+}
+
+/// GUI 应用状态。
 pub struct PyClipApp {
+    db_path: Option<PathBuf>,
+    session: Option<DbSession>,
+    db_open_error: Option<String>,
+    list: ListState,
+    /// 搜索框实时文本；防抖后才写入 `list.query`。
     query: String,
-    filter: Filter,
-    /// 默认失焦隐藏；`--no-auto-hide` 时关闭。
+    debounce: QueryDebounce,
+    ime_composing: bool,
+    ime_commit_frame: bool,
     auto_hide: bool,
     theme: egui::Theme,
     font_name: Option<String>,
@@ -148,16 +104,20 @@ pub struct PyClipApp {
     /// 等待窗口真正获得焦点后再聚焦搜索框。
     pending_focus: bool,
     was_focused: bool,
-    /// 至少获得过一次焦点后才允许失焦隐藏，避免启动瞬间误隐藏。
+    /// 至少获得过一次焦点后才允许失焦隐藏，也用于区分“首次显示”与“重新显示”。
     ever_focused: bool,
     window_configured: bool,
     flags_reapplied: bool,
-    ime_events: u32,
-    ime_reported: bool,
+    scroll_to_top: bool,
+    notice: Option<Notice>,
 }
 
 impl PyClipApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, no_auto_hide: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        no_auto_hide: bool,
+        db_path: Option<PathBuf>,
+    ) -> Self {
         let font = fonts::install(&cc.egui_ctx);
         let theme = theme::read_system_theme();
         cc.egui_ctx.set_theme(theme);
@@ -176,9 +136,15 @@ impl PyClipApp {
         }
         println!("[theme] 系统主题: {}", theme::theme_name(theme));
 
-        Self {
+        let mut app = Self {
+            db_path,
+            session: None,
+            db_open_error: None,
+            list: ListState::new(),
             query: String::new(),
-            filter: Filter::All,
+            debounce: QueryDebounce::new(DEFAULT_DEBOUNCE),
+            ime_composing: false,
+            ime_commit_frame: false,
             auto_hide: !no_auto_hide,
             theme,
             font_name: font.loaded.as_deref().map(fonts::display_name),
@@ -188,8 +154,192 @@ impl PyClipApp {
             ever_focused: false,
             window_configured: false,
             flags_reapplied: false,
-            ime_events: 0,
-            ime_reported: false,
+            scroll_to_top: true,
+            notice: None,
+        };
+        app.try_open_db(&cc.egui_ctx);
+        app
+    }
+
+    /// 打开（或重新打开）数据库并启动后台会话。
+    fn try_open_db(&mut self, ctx: &egui::Context) {
+        // 先释放旧会话（停止监听与查询线程），再重新打开。
+        self.session = None;
+        self.db_open_error = None;
+
+        let Some(path) = self.db_path.clone() else {
+            let message = "无法确定默认数据库路径（找不到用户主目录）".to_owned();
+            eprintln!("[db] {message}");
+            self.db_open_error = Some(message);
+            return;
+        };
+
+        match DbSession::open(&path, ctx) {
+            Ok(session) => {
+                println!("[db] 已打开数据库: {}", path.display());
+                self.session = Some(session);
+                self.list = ListState::new();
+                self.query.clear();
+                self.debounce.reset();
+                self.reload_first(true);
+            }
+            Err(err) => {
+                eprintln!("[db] 打开数据库失败 {}: {err}", path.display());
+                self.db_open_error = Some(format!("无法打开数据库\n{}\n{err}", path.display()));
+            }
+        }
+    }
+
+    /// 重置分页并查询第一页（使用已生效的筛选与搜索词）。
+    fn reload_first(&mut self, clear_entries: bool) {
+        if clear_entries {
+            self.list.entries.clear();
+        }
+        let (generation, filter, query) = self.list.begin_first();
+        self.scroll_to_top = true;
+
+        let Some(session) = self.session.as_ref() else {
+            self.list
+                .fail_first(generation, "数据库尚未打开".to_owned());
+            return;
+        };
+        let result = session.send(DbRequest::LoadFirst {
+            generation,
+            filter,
+            query,
+        });
+        if let Err(err) = result {
+            self.list.fail_first(generation, err);
+        } else {
+            println!(
+                "[list] 查询第一页: 筛选={:?} 搜索={:?} generation={generation}",
+                self.list.filter, self.list.query
+            );
+        }
+    }
+
+    /// 加载下一页。
+    fn load_more(&mut self) {
+        let Some((generation, filter, query, offset)) = self.list.begin_more() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
+            self.list.fail_more(generation, "数据库尚未打开".to_owned());
+            return;
+        };
+        let result = session.send(DbRequest::LoadMore {
+            generation,
+            filter,
+            query,
+            offset,
+        });
+        if let Err(err) = result {
+            self.list.fail_more(generation, err);
+        } else {
+            println!("[list] 加载更多: offset={offset} generation={generation}");
+        }
+    }
+
+    /// 排空后台事件。
+    fn poll_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(session) = self.session.as_ref() {
+            while let Some(event) = session.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            self.handle_event(event);
+        }
+    }
+
+    fn handle_event(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::FirstPage { generation, result } => match result {
+                Ok(entries) => {
+                    let count = entries.len();
+                    if self.list.apply_first(generation, entries) {
+                        println!(
+                            "[list] 首屏返回 {count} 条（has_more={}，generation={generation}）",
+                            self.list.has_more
+                        );
+                    }
+                }
+                Err(message) => self.list.fail_first(generation, message),
+            },
+            AppEvent::MorePage {
+                generation,
+                offset,
+                result,
+            } => match result {
+                Ok(entries) => {
+                    let count = entries.len();
+                    if self.list.apply_more(generation, offset, entries) {
+                        println!(
+                            "[list] 追加 {count} 条（共 {} 条，has_more={}，generation={generation}）",
+                            self.list.entries.len(),
+                            self.list.has_more
+                        );
+                    }
+                }
+                Err(message) => self.list.fail_more(generation, message),
+            },
+            AppEvent::FavoriteToggled { id, result } => match result {
+                Ok(value) => self.list.set_favorite(id, value),
+                Err(message) => {
+                    self.set_notice(format!("收藏操作失败：{message}"));
+                    self.reload_first(false);
+                }
+            },
+            AppEvent::Deleted { id, result } => match result {
+                Ok(()) => self.list.remove_entry(id),
+                Err(message) => {
+                    self.set_notice(format!("删除失败：{message}"));
+                    self.reload_first(false);
+                }
+            },
+            AppEvent::Captured(capture) => {
+                if self.list.on_capture(&capture) {
+                    println!("[list] 捕获 #{} 已增量插入列表", capture.id);
+                } else {
+                    println!("[list] 捕获 #{} 不匹配当前筛选/搜索，忽略", capture.id);
+                }
+            }
+        }
+    }
+
+    /// 窗口重新获得焦点：重置搜索/筛选并刷新第一页。
+    ///
+    /// egui 0.38 没有独立的“窗口已显示”事件，用焦点 false→true 近似；
+    /// Step 7 接入托盘/快捷键后，真实的重新唤起也会触发同一逻辑。
+    fn on_window_shown(&mut self) {
+        self.query.clear();
+        self.debounce.reset();
+        self.list.filter = Filter::All;
+        self.list.query.clear();
+        self.scroll_to_top = true;
+        self.pending_focus = true;
+        self.notice = None;
+        self.reload_first(false);
+        println!("[list] 窗口重新显示：已重置搜索/筛选并刷新第一页");
+    }
+
+    fn set_notice(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            until: Instant::now() + Duration::from_secs(4),
+        });
+    }
+
+    fn expire_notice(&mut self, ctx: &egui::Context) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= notice.until {
+            self.notice = None;
+        } else {
+            ctx.request_repaint_after(notice.until.saturating_duration_since(now));
         }
     }
 
@@ -233,10 +383,12 @@ impl PyClipApp {
 
     fn follow_focus_and_theme(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|input| input.focused);
-        if focused {
-            self.ever_focused = true;
-        }
         if focused && !self.was_focused {
+            if self.ever_focused {
+                self.on_window_shown();
+            }
+            self.ever_focused = true;
+
             let theme = theme::read_system_theme();
             if theme != self.theme {
                 self.theme = theme;
@@ -257,19 +409,320 @@ impl PyClipApp {
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.pending_focus = true;
         }
-
-        let ime_events = ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .filter(|event| matches!(event, egui::Event::Ime(_)))
-                .count()
-        });
-        self.ime_events += ime_events as u32;
     }
 
-    fn ime_active(&self, ctx: &egui::Context) -> bool {
-        ctx.output(|output| output.ime.is_some())
+    /// 维护 IME 组合状态：Preedit 非空表示组合中，Commit/空 Preedit 表示结束。
+    fn track_ime(&mut self, ctx: &egui::Context) {
+        let mut preedit_active: Option<bool> = None;
+        let mut committed = false;
+        ctx.input(|input| {
+            for event in &input.events {
+                if let egui::Event::Ime(ime) = event {
+                    match ime {
+                        egui::ImeEvent::Preedit { text, .. } => {
+                            preedit_active = Some(!text.is_empty());
+                        }
+                        egui::ImeEvent::Commit(_) => {
+                            preedit_active = Some(false);
+                            committed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        if let Some(active) = preedit_active {
+            self.ime_composing = active;
+        }
+        self.ime_commit_frame = committed;
+    }
+
+    /// 轮询防抖：到期且不在 IME 组合中时以最新文本重查第一页。
+    fn poll_search(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let ime_busy = self.ime_composing || self.ime_commit_frame;
+        if let Some(text) = self.debounce.poll(now, ime_busy) {
+            println!("[search] 防抖触发查询: {text:?}");
+            self.list.query = text;
+            self.reload_first(true);
+            return;
+        }
+        if self.debounce.has_pending() && !ime_busy {
+            ctx.request_repaint_after(self.debounce.remaining(now));
+        }
+    }
+
+    fn handle_row_action(&mut self, ctx: &egui::Context, action: RowAction) {
+        match action {
+            RowAction::Paste(id) => {
+                let Some(entry) = self
+                    .list
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .cloned()
+                else {
+                    return;
+                };
+                if entry.data_type == "IMAGE" {
+                    self.set_notice("图片回贴将在 Step 6 支持");
+                    return;
+                }
+                match arboard::Clipboard::new()
+                    .and_then(|mut clipboard| clipboard.set_text(entry.content.clone()))
+                {
+                    Ok(()) => {
+                        println!("[paste] 已写回剪贴板并隐藏窗口: #{}", entry.id);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    Err(err) => self.set_notice(format!("写入剪贴板失败：{err}")),
+                }
+            }
+            RowAction::ToggleFavorite(id) => {
+                let Some(current) = self
+                    .list
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| entry.is_favorite)
+                else {
+                    return;
+                };
+                // 乐观更新，数据库结果回写后以服务端状态为准。
+                self.list.set_favorite(id, !current);
+                let result = match self.session.as_ref() {
+                    Some(session) => session.send(DbRequest::ToggleFavorite { id }),
+                    None => Err("数据库尚未打开".to_owned()),
+                };
+                if let Err(err) = result {
+                    self.set_notice(format!("收藏失败：{err}"));
+                    self.reload_first(false);
+                }
+            }
+            RowAction::Delete(id) => {
+                self.list.remove_entry(id);
+                let result = match self.session.as_ref() {
+                    Some(session) => session.send(DbRequest::Delete { id }),
+                    None => Err("数据库尚未打开".to_owned()),
+                };
+                if let Err(err) = result {
+                    self.set_notice(format!("删除失败：{err}"));
+                    self.reload_first(false);
+                }
+            }
+        }
+    }
+
+    fn render_header(&self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.label(
+            RichText::new("剪贴板历史")
+                .size(20.0)
+                .strong()
+                .color(palette.text),
+        );
+        let subtitle = match &self.font_name {
+            Some(font) => format!("Rust 原生 GUI · 点击条目贴回 · 字体 {font}"),
+            None => "Rust 原生 GUI · 点击条目贴回".to_owned(),
+        };
+        ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
+    }
+
+    fn render_search(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .id_salt("clipboard-search")
+                .hint_text("搜索剪贴板历史（Ctrl+F）")
+                .font(FontId::proportional(14.0))
+                .text_color(palette.text)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.field)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin {
+                            left: 12,
+                            right: 12,
+                            top: 9,
+                            bottom: 9,
+                        }),
+                ),
+        );
+        if response.changed() {
+            self.debounce.note_change(&self.query, Instant::now());
+            // 输入事件所在帧的 logic 已经跑过，这里主动安排下一次轮询。
+            ctx.request_repaint_after(DEFAULT_DEBOUNCE);
+        }
+        if self.pending_focus && ctx.input(|input| input.focused) {
+            response.request_focus();
+            self.pending_focus = false;
+        }
+    }
+
+    fn render_filters(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.horizontal(|ui| {
+            for filter in Filter::ALL {
+                let selected = self.list.filter == filter;
+                let (fill, text_color, border) = if selected {
+                    (palette.accent, palette.on_accent, palette.accent)
+                } else {
+                    (palette.card, palette.muted, palette.border)
+                };
+                let button =
+                    egui::Button::new(RichText::new(filter.label()).size(12.0).color(text_color))
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(13.0)
+                        .min_size(Vec2::new(0.0, 26.0));
+                if ui.add(button).clicked() && self.list.filter != filter {
+                    self.list.filter = filter;
+                    self.reload_first(true);
+                }
+            }
+        });
+    }
+
+    fn render_font_warning(&self, ui: &mut egui::Ui, palette: &Palette) {
+        let Some(warning) = &self.font_warning else {
+            return;
+        };
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(palette.warning_bg)
+            .stroke(Stroke::new(1.0, palette.warning_text))
+            .corner_radius(10.0)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(warning)
+                        .size(11.0)
+                        .color(palette.warning_text),
+                );
+            });
+    }
+
+    fn render_notice(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(palette.warning_bg)
+            .stroke(Stroke::new(1.0, palette.warning_text))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(&notice.text)
+                        .size(11.0)
+                        .color(palette.warning_text),
+                );
+            });
+    }
+
+    fn render_body(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
+        if let Some(error) = self.db_open_error.clone() {
+            if error_card(ui, palette, &error, "重试打开数据库") {
+                self.try_open_db(ctx);
+            }
+            return;
+        }
+
+        self.render_notice(ui, palette);
+
+        // 有数据时查询错误以横幅展示；无数据时走下方错误页。
+        if !self.list.entries.is_empty() {
+            if let Some(error) = self.list.error.clone() {
+                ui.add_space(6.0);
+                if banner(ui, palette, &format!("查询失败：{error}"), "重试") {
+                    self.reload_first(false);
+                }
+            }
+        }
+
+        if self.list.entries.is_empty() {
+            if self.list.loading_first {
+                placeholder_card(ui, palette, "正在加载剪贴板历史…");
+            } else if let Some(error) = self.list.error.clone() {
+                if error_card(ui, palette, &error, "重试查询") {
+                    self.reload_first(false);
+                }
+            } else {
+                let (title, hint) = empty_message(self.list.filter, &self.list.query);
+                placeholder_card(ui, palette, &format!("{title}\n{hint}"));
+            }
+            return;
+        }
+
+        self.render_list(ui, palette, ctx);
+    }
+
+    fn render_list(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
+        let formatter = TimestampFormatter::now();
+        let mut actions = Vec::new();
+        let mut want_more = false;
+
+        let total = self.list.entries.len();
+        let footer_height = 24.0;
+        let available = (ui.available_height() - footer_height).max(120.0);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("history-list")
+            .auto_shrink([false, false])
+            .max_height(available);
+        if self.scroll_to_top {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+
+        {
+            let entries = &self.list.entries;
+            scroll.show_rows(ui, ROW_HEIGHT, total, |ui, range| {
+                let end = range.end;
+                for index in range {
+                    if let Some(entry) = entries.get(index) {
+                        render_row(ui, palette, entry, &formatter, &mut actions);
+                    }
+                }
+                if end + PREFETCH_ROWS >= total {
+                    want_more = true;
+                }
+            });
+        }
+
+        self.scroll_to_top = false;
+        if want_more && self.list.has_more {
+            self.load_more();
+        }
+        for action in actions {
+            self.handle_row_action(ctx, action);
+        }
+        self.render_footer(ui, palette);
+    }
+
+    fn render_footer(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.add_space(4.0);
+        let count = self.list.entries.len();
+        let (text, retry) = if self.list.loading_more {
+            ("正在加载更多…".to_owned(), false)
+        } else if self.list.more_error.is_some() {
+            ("加载更多失败，点击重试".to_owned(), true)
+        } else if self.list.has_more {
+            ("滚动加载更多".to_owned(), false)
+        } else {
+            ("已加载全部".to_owned(), false)
+        };
+        ui.horizontal(|ui| {
+            let label = ui.add(
+                egui::Label::new(
+                    RichText::new(format!("已加载 {count} 条 · {text}"))
+                        .size(10.5)
+                        .color(palette.muted),
+                )
+                .sense(egui::Sense::click()),
+            );
+            if retry && label.clicked() {
+                self.list.retry_more();
+                self.load_more();
+            }
+        });
     }
 }
 
@@ -290,6 +743,10 @@ impl eframe::App for PyClipApp {
         }
         self.follow_focus_and_theme(ctx);
         self.handle_input(ctx);
+        self.track_ime(ctx);
+        self.poll_events();
+        self.poll_search(ctx);
+        self.expire_notice(ctx);
 
         if self.auto_hide && self.ever_focused && !ctx.input(|input| input.focused) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -298,14 +755,7 @@ impl eframe::App for PyClipApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-
         let palette = Palette::for_theme(self.theme);
-        let active_filter = self.filter;
-        let needle = self.query.trim().to_lowercase();
-        let visible_entries: Vec<&DemoEntry> = DEMO_ENTRIES
-            .iter()
-            .filter(|entry| entry.matches_filter(active_filter) && entry.matches_query(&needle))
-            .collect();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.bg))
@@ -313,174 +763,168 @@ impl eframe::App for PyClipApp {
                 egui::Frame::NONE
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("剪贴板历史")
-                                .size(20.0)
-                                .strong()
-                                .color(palette.text),
-                        );
-                        ui.label(
-                            RichText::new("Rust 原生 GUI · Step 4 · 演示数据")
-                                .size(11.5)
-                                .color(palette.muted),
-                        );
-
-                        if let Some(warning) = &self.font_warning {
-                            ui.add_space(8.0);
-                            egui::Frame::NONE
-                                .fill(palette.warning_bg)
-                                .stroke(Stroke::new(1.0, palette.warning_text))
-                                .corner_radius(10.0)
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(warning)
-                                            .size(11.5)
-                                            .color(palette.warning_text),
-                                    );
-                                });
-                        }
-
+                        self.render_header(ui, &palette);
+                        self.render_font_warning(ui, &palette);
                         ui.add_space(10.0);
-                        let search_width = ui.available_width();
-                        let search = ui.add(
-                            egui::TextEdit::singleline(&mut self.query)
-                                .id_salt("clipboard-search")
-                                .hint_text("搜索剪贴板历史（Ctrl+F）")
-                                .font(FontId::proportional(14.0))
-                                .text_color(palette.text)
-                                .frame(
-                                    egui::Frame::NONE
-                                        .fill(palette.field)
-                                        .stroke(Stroke::new(1.0, palette.border))
-                                        .corner_radius(10.0)
-                                        .inner_margin(Margin {
-                                            left: 12,
-                                            right: 12,
-                                            top: 9,
-                                            bottom: 9,
-                                        }),
-                                )
-                                .desired_width(search_width),
-                        );
-                        if self.pending_focus && ctx.input(|input| input.focused) {
-                            search.request_focus();
-                            self.pending_focus = false;
-                        }
-
+                        self.render_search(ui, &palette, &ctx);
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            for (filter, label) in FILTERS {
-                                let selected = self.filter == *filter;
-                                let (fill, text_color, border) = if selected {
-                                    (palette.accent, palette.on_accent, palette.accent)
-                                } else {
-                                    (palette.card, palette.muted, palette.border)
-                                };
-                                let button = egui::Button::new(
-                                    RichText::new(*label).size(12.0).color(text_color),
-                                )
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0, border))
-                                .corner_radius(13.0)
-                                .min_size(Vec2::new(0.0, 26.0));
-                                if ui.add(button).clicked() {
-                                    self.filter = *filter;
-                                }
-                            }
-                        });
-
+                        self.render_filters(ui, &palette);
                         ui.add_space(8.0);
-                        let ime_active = self.ime_active(&ctx);
-                        if ime_active && !self.ime_reported {
-                            self.ime_reported = true;
-                            println!(
-                                "[ime] 搜索框已聚焦，egui 已设置 IME 区域（egui-winit 会启用 set_ime_allowed）"
-                            );
-                        }
-                        let font_label = self.font_name.as_deref().unwrap_or("未加载");
-                        ui.label(
-                            RichText::new(format!(
-                                "主题 {} · 字体 {} · IME 区域 {}",
-                                theme::theme_name(self.theme),
-                                font_label,
-                                if ime_active { "已设置" } else { "未设置" }
-                            ))
-                            .size(10.5)
-                            .color(palette.muted),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "演示数据 · IME 组合事件 {} 次 · 此版本不读写数据库",
-                                self.ime_events
-                            ))
-                            .size(10.5)
-                            .color(palette.muted),
-                        );
-
-                        ui.add_space(8.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("demo-cards")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if visible_entries.is_empty() {
-                                    empty_state(ui, &palette);
-                                } else {
-                                    for entry in &visible_entries {
-                                        demo_card(ui, &palette, entry);
-                                        ui.add_space(8.0);
-                                    }
-                                }
-
-                                ui.add_space(4.0);
-                                egui::Frame::NONE
-                                    .fill(palette.card)
-                                    .stroke(Stroke::new(1.0, palette.border))
-                                    .corner_radius(10.0)
-                                    .inner_margin(Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(
-                                                "空状态说明：接入数据库后，搜索无结果时这里会显示「没有匹配的剪贴板记录」。",
-                                            )
-                                            .size(11.0)
-                                            .color(palette.muted),
-                                        );
-                                    });
-                            });
+                        self.render_body(ui, &palette, &ctx);
                     });
             });
     }
 }
 
-fn demo_card(ui: &mut egui::Ui, palette: &Palette, entry: &DemoEntry) {
-    egui::Frame::NONE
-        .fill(palette.card)
-        .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(12.0)
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(entry.badge)
-                        .size(10.5)
-                        .strong()
-                        .color(palette.accent),
-                );
-                if entry.favorite {
-                    ui.label(RichText::new("收藏").size(10.5).color(palette.muted));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(entry.meta).size(10.5).color(palette.muted));
+fn render_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    entry: &HistoryEntry,
+    formatter: &TimestampFormatter,
+    actions: &mut Vec<RowAction>,
+) {
+    let desired = Vec2::new(ui.available_width(), ROW_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let hovered = response.hovered();
+    ui.painter().rect_filled(rect, 12.0, palette.card);
+    let border = if hovered {
+        palette.accent
+    } else {
+        palette.border
+    };
+    ui.painter().rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(Vec2::new(12.0, 8.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("history-row", entry.id))
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_width(inner.width());
+
+    child.horizontal(|ui| {
+        ui.label(
+            RichText::new(type_label(&entry.data_type))
+                .size(10.0)
+                .strong()
+                .color(palette.accent),
+        );
+        if entry.is_favorite {
+            ui.label(RichText::new("已收藏").size(10.0).color(palette.favorite));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if action_button(ui, "删除", palette, palette.danger).clicked() {
+                actions.push(RowAction::Delete(entry.id));
+            }
+            let (label, color) = if entry.is_favorite {
+                ("★", palette.favorite)
+            } else {
+                ("☆", palette.muted)
+            };
+            let fav =
+                action_button(ui, label, palette, color).on_hover_text(if entry.is_favorite {
+                    "取消收藏"
+                } else {
+                    "收藏"
                 });
-            });
-            ui.add_space(6.0);
-            ui.label(RichText::new(entry.content).size(13.0).color(palette.text));
+            if fav.clicked() {
+                actions.push(RowAction::ToggleFavorite(entry.id));
+            }
+            ui.label(
+                RichText::new(formatter.format(&entry.timestamp))
+                    .size(10.0)
+                    .color(palette.muted),
+            );
         });
+    });
+
+    child.add_space(4.0);
+    child.add(
+        egui::Label::new(
+            RichText::new(preview_text(entry))
+                .size(13.0)
+                .color(palette.text),
+        )
+        .truncate(),
+    );
+
+    if response.clicked() {
+        actions.push(RowAction::Paste(entry.id));
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
 }
 
-fn empty_state(ui: &mut egui::Ui, palette: &Palette) {
+fn action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    palette: &Palette,
+    color: Color32,
+) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.0).color(color))
+            .fill(palette.field)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(6.0)
+            .min_size(Vec2::new(0.0, 20.0)),
+    )
+}
+
+fn type_label(data_type: &str) -> &str {
+    match data_type {
+        "TEXT" => "TEXT",
+        "IMAGE" => "IMAGE",
+        "FILES" => "FILES",
+        other => other,
+    }
+}
+
+/// 行内预览：单行显示，换行/制表符折叠为空格，最多 240 个字符。
+fn preview_text(entry: &HistoryEntry) -> String {
+    if entry.data_type == "IMAGE" {
+        return "图片条目 · 缩略图将在 Step 6 接入".to_owned();
+    }
+    let raw = entry
+        .preview
+        .as_deref()
+        .filter(|preview| !preview.is_empty())
+        .unwrap_or(&entry.content);
+
+    let mut text = String::with_capacity(raw.len().min(1024));
+    text.extend(raw.chars().take(240).map(|ch| {
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            ' '
+        } else {
+            ch
+        }
+    }));
+    text
+}
+
+fn empty_message(filter: Filter, query: &str) -> (&'static str, &'static str) {
+    if !query.trim().is_empty() {
+        return ("没有匹配的记录", "换个关键词试试，或清空搜索查看全部历史。");
+    }
+    match filter {
+        Filter::All => ("暂无剪贴板记录", "复制任意文本后，这里会自动出现记录。"),
+        Filter::Text => ("暂无文本记录", "复制的文本会显示在这里。"),
+        Filter::Image => ("暂无图片记录", "图片捕获将在 Step 6 接入。"),
+        Filter::Favorites => ("暂无收藏", "点击条目上的星标即可收藏。"),
+    }
+}
+
+fn placeholder_card(ui: &mut egui::Ui, palette: &Palette, message: &str) {
     egui::Frame::NONE
         .fill(palette.card)
         .stroke(Stroke::new(1.0, palette.border))
@@ -489,18 +933,82 @@ fn empty_state(ui: &mut egui::Ui, palette: &Palette) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("没有匹配的剪贴板记录")
-                        .size(14.0)
-                        .color(palette.text),
-                );
-                ui.label(
-                    RichText::new("这是 PoC 空状态；接入数据库后会展示真实搜索结果。")
-                        .size(11.0)
-                        .color(palette.muted),
-                );
+                for (index, line) in message.lines().enumerate() {
+                    let rich = if index == 0 {
+                        RichText::new(line).size(14.0).color(palette.text)
+                    } else {
+                        RichText::new(line).size(11.0).color(palette.muted)
+                    };
+                    ui.label(rich);
+                }
             });
         });
+}
+
+fn error_card(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> bool {
+    let mut clicked = false;
+    egui::Frame::NONE
+        .fill(palette.warning_bg)
+        .stroke(Stroke::new(1.0, palette.warning_text))
+        .corner_radius(12.0)
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(message)
+                        .size(12.0)
+                        .color(palette.warning_text),
+                );
+                ui.add_space(8.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(action).size(12.0).color(palette.on_accent),
+                        )
+                        .fill(palette.accent)
+                        .corner_radius(8.0),
+                    )
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            });
+        });
+    clicked
+}
+
+fn banner(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> bool {
+    let mut clicked = false;
+    egui::Frame::NONE
+        .fill(palette.warning_bg)
+        .stroke(Stroke::new(1.0, palette.warning_text))
+        .corner_radius(8.0)
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(message)
+                        .size(11.0)
+                        .color(palette.warning_text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(action).size(11.0).color(palette.on_accent),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(6.0),
+                        )
+                        .clicked()
+                    {
+                        clicked = true;
+                    }
+                });
+            });
+        });
+    clicked
 }
 
 /// 判断 Esc 是否应隐藏窗口：仅当自动隐藏开启时生效。
