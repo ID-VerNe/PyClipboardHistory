@@ -124,15 +124,17 @@ pwsh -File rust/scripts/package.ps1
 脚本行为（幂等）：
 
 1. 清理并重建 `rust/dist/`；
-2. 设置静态 CRT 后执行 `cargo build --release -p pyclip-app`；
+2. 生成日期版本（默认 `yyyyMMdd-HHmmss`，可用 `PYCLIP_BUILD_VERSION` 覆盖），
+   设置静态 CRT 后清理并重新构建 `pyclip-app`，把版本写入 exe 资源；
 3. 复制为 `rust/dist/PyClipboardHistory.exe`；
 4. 附带 `rust/dist/icon.png`（来自 `resources/icon.png`）；
-5. 输出 exe 字节大小与 SHA256。
+5. 输出版本、exe 字节大小与 SHA256。
 
 `rust/dist/` 已加入根 `.gitignore`。图标与版本信息由 `app/build.rs` 在编译期
 通过 `winres` 嵌入（ProductName / FileDescription / FileVersion / ProductVersion /
-OriginalFilename / LegalCopyright）。静态 CRT 版本可用 `dumpbin /dependents`
-确认不引用 `vcruntime140.dll`。
+OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` 在打包时
+使用日期版本，直接 `cargo build` 时回退到 Cargo 包版本。静态 CRT 版本可用
+`dumpbin /dependents` 确认不引用 `vcruntime140.dll`。
 
 ## 运行时行为
 

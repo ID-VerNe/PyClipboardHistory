@@ -46,6 +46,25 @@ elseif ($existing -notmatch 'crt-static') {
 }
 Write-Host "==> RUSTFLAGS=$env:RUSTFLAGS"
 
+# 日期版本（yyyyMMdd-HHmmss）；可通过 PYCLIP_BUILD_VERSION 覆盖以复现同一版本。
+$buildVersion = if ([string]::IsNullOrWhiteSpace($env:PYCLIP_BUILD_VERSION)) {
+    Get-Date -Format 'yyyyMMdd-HHmmss'
+}
+else {
+    $env:PYCLIP_BUILD_VERSION
+}
+$env:PYCLIP_BUILD_VERSION = $buildVersion
+Write-Host "==> 版本: $buildVersion"
+
+Write-Host '==> cargo clean -p pyclip-app（确保版本资源重新嵌入）'
+Push-Location $rustRoot
+try {
+    cargo clean -p pyclip-app
+}
+finally {
+    Pop-Location
+}
+
 Write-Host '==> cargo build --release -p pyclip-app'
 Push-Location $rustRoot
 try {
@@ -75,6 +94,7 @@ $hash = (Get-FileHash -LiteralPath $exeDest -Algorithm SHA256).Hash
 $sizeMb = [math]::Round($item.Length / 1MB, 2)
 
 Write-Host ''
+Write-Host "版本: $buildVersion"
 Write-Host "打包完成: $exeDest"
 Write-Host ("大小: {0:N0} 字节 ({1} MB)" -f $item.Length, $sizeMb)
 Write-Host "SHA256: $hash"
