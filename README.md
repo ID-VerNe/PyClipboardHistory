@@ -2,6 +2,14 @@
 
 这是一个重构后的剪贴板历史管理器，原本使用 Python + pywebview 开发，现在完全迁移到了 **React + Electron (Vite) + Tailwind CSS**.
 
+## Rust 原生版（进行中）
+
+仓库同时包含一个纯 Rust 原生实现（不使用 Tauri、不内嵌 WebView），源码在 `rust/`，目标是以更小的体积、更低的内存替代 Electron 版。当前已完成文本/图片捕获、历史列表与搜索（中文/全拼/首字母/模糊）、图片缩略图、托盘、`Ctrl+Alt+V`、单实例、退出清理与 portable 打包。
+
+- 构建、运行、CLI 参数、打包与数据兼容说明：见 [`rust/README.md`](rust/README.md)。
+- 数据位置与 Electron 版相同（`~/.pyclipboard-history/storage`）；**不要同时运行两版进行捕获**。
+- 打包：`pwsh -File rust/scripts/package.ps1`，产物为 `rust/dist/PyClipboardHistory.exe`（`rust/dist/` 不入库）。
+
 ## 核心特性
 
 - **跨平台支持**：基于 Electron，支持 Windows (目前优化最好)。

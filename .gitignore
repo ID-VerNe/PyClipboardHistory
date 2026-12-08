@@ -12,4 +12,5 @@ clipboard.db
 
 # Rust 原生重写的构建产物与临时 worktree
 rust/target/
+rust/dist/
 .tmp/
