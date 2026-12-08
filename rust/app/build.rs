@@ -1,7 +1,7 @@
 //! 打包用 Windows 资源：嵌入应用图标与版本信息。
 //!
-//! 图标 `assets/icon.ico` 复用仓库 `py_clipboard_history/assets/icon.ico`
-//! （由 `resources/icon.png` 多尺寸生成），来源见 `rust/README.md`。
+//! 图标资源自包含在 `assets/` 下（`icon.ico` 为多尺寸 Windows 图标）；
+//! 旧版 Electron/Python 实现已从当前树移除，资产来源说明见 `rust/README.md`。
 //! 仅在 Windows 主机上编译资源代码；缺少 Windows SDK `rc.exe` 等工具时只输出
 //! `cargo:warning`，不阻断构建，保证 `cargo build` 与打包脚本不会因此失败。
 

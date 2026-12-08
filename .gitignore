@@ -1,16 +1,13 @@
-/storage/
-node_modules/
-out/
-dist/
-output.txt
-clipboard.db
-.gemini_backups/
-.claude/
-
-# glue-engineer deep analysis artifacts
-.glue/
-
-# Rust 原生重写的构建产物与临时 worktree
+# Rust 构建产物
 rust/target/
 rust/dist/
+
+# 临时文件与本地工具目录
 .tmp/
+.claude/
+*.log
+
+# IDE / 操作系统
+.idea/
+.vscode/
+.DS_Store

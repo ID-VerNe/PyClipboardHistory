@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     在 rust/ 目录下执行 cargo release 构建，把 pyclip-app.exe 复制为
-    dist/PyClipboardHistory.exe，并附带 resources/icon.png 与校验信息。
+    dist/PyClipboardHistory.exe，并附带 app/assets/icon.png 与校验信息。
 
     - 产物目录每次执行都会重建，脚本可重复执行（幂等）；
     - 默认使用静态 CRT（-C target-feature=+crt-static），使 exe 不依赖
@@ -22,11 +22,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $rustRoot = Split-Path -Parent $PSScriptRoot
-$repoRoot = Split-Path -Parent $rustRoot
 $distDir = Join-Path $rustRoot 'dist'
 $exeSource = Join-Path $rustRoot 'target\release\pyclip-app.exe'
 $exeDest = Join-Path $distDir 'PyClipboardHistory.exe'
-$iconSource = Join-Path $repoRoot 'resources\icon.png'
+$iconSource = Join-Path $rustRoot 'app\assets\icon.png'
 $iconDest = Join-Path $distDir 'icon.png'
 
 Write-Host "==> 清理产物目录: $distDir"

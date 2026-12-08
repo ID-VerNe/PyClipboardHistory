@@ -1,7 +1,8 @@
-# rust/ — PyClipboardHistory 原生重写
+# rust/ — PyClipboardHistory 原生实现
 
-本目录是 PyClipboardHistory 的**纯 Rust 原生实现**（不使用 Tauri，不内嵌 WebView），
-与仓库根目录现有的 Electron 版（`src/`）并行维护，最终目标是替代 Electron 版。
+本目录是 PyClipboardHistory 的**唯一实现**：纯 Rust 原生（不使用 Tauri，不内嵌 WebView）。
+旧版 Electron（`src/`）与更早的 Python（`py_clipboard_history/`）已从当前代码树移除，
+仅保留在 git 提交历史中；数据库格式与旧版兼容，可直接沿用现有历史数据。
 仅验收 Windows；代码保持可移植，但非 Windows 平台只有编译用 stub。
 
 ## 目录结构
@@ -17,18 +18,17 @@ rust/
 └── app/                # pyclip-app：桌面应用可执行入口
     ├── build.rs        # Windows 图标与版本资源（winres）
     ├── assets/
-    │   ├── icon.png    # 托盘图标（复制自 resources/icon.png）
-    │   └── icon.ico    # 应用图标（复用 Electron 版生成的 ico）
+    │   ├── icon.png    # 托盘图标（include_bytes! 编进二进制）
+    │   └── icon.ico    # Windows exe 图标（winres 嵌入）
     └── src/            # GUI、平台集成（托盘 / 快捷键 / 单实例）
 ```
 
 - `pyclip-core`：数据库、剪贴板捕获、图片处理、搜索评分等可测试逻辑。
 - `pyclip-app`：egui/eframe GUI 外壳与可执行入口。
-- `resources/icon.png` → `app/assets/icon.png`（托盘，`include_bytes!` 编进二进制）。
-- `resources/icon.png` → `app/assets/icon.ico`：`icon.ico` 复用仓库
-  `py_clipboard_history/assets/icon.ico`，该文件由 `resources/icon.png`
-  （与 `py_clipboard_history/assets/icon.png` 为同一文件，SHA256 一致）
-  通过 Pillow 生成 16/32/48/64/128/256 多尺寸。修改图标时请同步这三处。
+- 图标资源自包含在 `app/assets/` 下：`icon.png` 用于托盘与打包附带，
+  `icon.ico` 为 16/32/48/64/128/256 多尺寸 Windows 图标。
+- 这两个文件源自旧版项目资产（Electron/Python 时代）；旧版实现已从当前树移除，
+  仅保留在 git 历史中。修改图标时同时替换 `icon.png` 与 `icon.ico`。
 
 ## 前置要求
 
@@ -36,7 +36,7 @@ rust/
 - Rust stable MSVC 工具链，`rust-version = 1.85`；本项目验证于 **1.97.0**。
 - 可选：Windows SDK 的 `rc.exe`。存在时 `build.rs` 会把图标与版本资源嵌入 exe；
   缺失时只输出 `cargo:warning`，**不影响构建与打包**。
-- 不需要 Node.js / pnpm；Rust 侧与根目录 Electron 构建完全独立。
+- 不需要 Node.js / pnpm：仓库当前只包含 Rust 版本。
 
 ## 构建、运行与测试
 
@@ -89,7 +89,7 @@ cargo build --release -p pyclip-app
 默认数据库：`~/.pyclipboard-history/storage/clipboard.db`
 （即 `C:\Users\<你>\.pyclipboard-history\storage\clipboard.db`）。
 
-与 Electron 版**共用同一 schema 与目录**：
+与旧版 Electron/Python 实现**共用同一 schema 与目录**（旧版代码已移至 git 历史）：
 
 ```
 ~/.pyclipboard-history/storage/
@@ -101,15 +101,15 @@ cargo build --release -p pyclip-app
         └── thumb_*.webp       # 200px WebP 缩略图
 ```
 
-- 基表、索引、FTS5 表名与 Electron 版一致；Rust 侧只做**加法式兼容**
+- 基表、索引、FTS5 表名与旧版一致；Rust 侧只做**加法式兼容**
   （缺失列 `ALTER TABLE ADD COLUMN`），不 DROP 数据列。
 - FTS5 使用 `tokenize='trigram'`，索引 `content`、`preview`、
   `content_pinyin`（全拼）、`content_initials`（首字母）四列。
 - 启动时做 FTS 健康自检：索引行数低于基表 50% 时 drop + recreate 自愈。
 - 图片目录由数据库路径派生：`<db 所在目录>/images` 与 `images/thumbnails`。
-- **禁止两版同时运行捕获**：会重复写入同一数据库。两者都常驻时，
-  `Ctrl+Alt+V` 也会冲突。Electron 版使用自己的单实例锁，Rust 单实例
-  只约束 Rust 版。
+- **如仍保留旧 Electron 版，不要同时运行捕获**：会重复写入同一数据库；
+  两者都常驻时 `Ctrl+Alt+V` 也会冲突。旧版使用自己的单实例锁，
+  Rust 单实例只约束 Rust 版。
 - 复制真实数据库做测试时，注意图片列保存的是**绝对路径**；只复制 DB
   而不复制/重写 images 路径时，缩略图会显示占位符。
 
@@ -127,7 +127,7 @@ pwsh -File rust/scripts/package.ps1
 2. 生成日期版本（默认 `yyyyMMdd-HHmmss`，可用 `PYCLIP_BUILD_VERSION` 覆盖），
    设置静态 CRT 后清理并重新构建 `pyclip-app`，把版本写入 exe 资源；
 3. 复制为 `rust/dist/PyClipboardHistory.exe`；
-4. 附带 `rust/dist/icon.png`（来自 `resources/icon.png`）；
+4. 附带 `rust/dist/icon.png`（来自 `app/assets/icon.png`）；
 5. 输出版本、exe 字节大小与 SHA256。
 
 `rust/dist/` 已加入根 `.gitignore`。图标与版本信息由 `app/build.rs` 在编译期
@@ -145,8 +145,8 @@ OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` �
 - 主题：跟随系统 `AppsUseLightTheme`，窗口重新获得焦点时刷新；读不到默认暗色。
 - 中文：优先加载 `msyh.ttc` 等系统字体；IME 组合期间暂停搜索防抖。
 - 托盘：左键单击显示窗口；右键菜单 `Show` / `Quit`（Quit 走正常退出清理）。
-- 全局快捷键：默认 `Ctrl+Alt+V` 切换显示/隐藏；注册失败（例如 Electron
-  正在运行）只记录日志并禁用，不影响启动；可用 `PYCLIP_HOTKEY` 覆盖。
+- 全局快捷键：默认 `Ctrl+Alt+V` 切换显示/隐藏；注册失败（例如旧 Electron
+  版仍在运行）只记录日志并禁用，不影响启动；可用 `PYCLIP_HOTKEY` 覆盖。
 - 单实例：Windows 命名互斥量，第二实例唤起首实例窗口后以 0 退出；
   与 `--db` 无关；`--probe` 不参与单实例。
 - 退出清理（WM_CLOSE / Alt+F4 / 托盘 Quit）：停剪贴板监听 → 关闭查询线程 →
@@ -156,13 +156,15 @@ OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` �
   去重直接跳过（不写库、不提升时间戳）；跨进程重启时由数据库按
   `content_hash` 去重并提升时间戳。
 
-## 与 Electron 版的关系
+## 与旧版本（Electron / Python）的关系
 
-- 共享数据库与 images 目录，schema 向后兼容；可读取 Electron 产生的历史。
-- 两版独立进程、独立单实例锁，不要同时运行捕获；切换版本前请先退出另一个。
+- 数据库与 images 目录格式沿用旧版，schema 向后兼容；可读取旧版产生的历史。
+- 旧版 Electron 与 Python 代码已从当前代码树移除，仅保留在 git 提交历史中；
+  当前仓库只维护 Rust 版本。
+- 如果机器上仍安装着旧 Electron 版，两版独立进程、独立单实例锁，不要同时
+  运行捕获；切换前请先退出另一个。
 - Rust 版目前不实现：AI 分类、独立设置页、FILES 类型、自动更新、安装器、
-  代码签名、开机自启。
-- Electron 版继续保留在仓库根目录 `src/`，作为参照实现，本目录不修改它。
+  代码签名、内置开机自启（Windows 计划任务可自行配置）。
 
 ## 已知差异与限制
 
@@ -172,12 +174,12 @@ OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` �
   前 **4096** 个字符，最多并入 50 条，阈值 0.3；超长文本尾部不参与模糊匹配。
 - **分页上限**：列表每页 50 条，单次搜索最多加载 500 条。
 - **时间戳**：SQLite `CURRENT_TIMESTAMP` 为 UTC，Rust 版按 UTC 解析后转换为
-  本地时区显示；Electron 版实际显示 UTC 时间，这是有意修正（当天 `HH:MM`，
+  本地时区显示；旧 Electron 版实际显示 UTC 时间，这是有意修正（当天 `HH:MM`，
   非当天 `MM/DD HH:MM`）。
 - **同会话重复内容**：如上，重复复制同一内容不会提升时间戳；重启后再复制
   相同内容会走 DB 去重并提升时间戳。
-- **Ctrl+Alt+V 冲突**：Electron 常驻时默认键无法注册；本机默认键成功路径
-  需人工验证，自动化用 `PYCLIP_HOTKEY` 覆盖键完成。
+- **Ctrl+Alt+V 冲突**：旧 Electron 版常驻时默认键无法注册；自动化测试用
+  `PYCLIP_HOTKEY` 覆盖键完成。
 - **数据副本中的图片**：DB 内是绝对路径，复制 DB 需同时准备对应 images 文件，
   否则缩略图显示「图片」占位符。
 - **静态 CRT**：仅打包脚本产出静态 CRT；手动 `cargo build --release` 为动态 CRT，
