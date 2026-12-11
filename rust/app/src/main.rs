@@ -159,6 +159,8 @@ fn run_gui(options: &Options) {
         }
     );
 
+    // 启动时仅驻留托盘，不显示面板（与旧 Electron 版的 `show: false` 一致）。
+    // 这样开机自启时不会凭空弹出窗口，也更符合剪贴板面板“按需唤起”的定位。
     let viewport = egui::ViewportBuilder::default()
         .with_title("PyClipboardHistory")
         .with_inner_size([app::WINDOW_WIDTH, app::WINDOW_HEIGHT])
@@ -166,8 +168,8 @@ fn run_gui(options: &Options) {
         .with_decorations(false)
         .with_always_on_top()
         .with_taskbar(false)
-        .with_active(true)
-        .with_visible(true);
+        .with_active(false)
+        .with_visible(false);
 
     let native_options = eframe::NativeOptions {
         viewport,

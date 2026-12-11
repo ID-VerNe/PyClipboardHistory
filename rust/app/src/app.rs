@@ -116,6 +116,9 @@ pub struct PyClipApp {
     ever_focused: bool,
     /// 在此之前不允许失焦自动隐藏（程序化显示后的抑制期）。
     suppress_auto_hide_until: Option<Instant>,
+    /// 启动后等待一次“补隐藏”：eframe 会在首帧渲染后强制显示窗口，
+    /// 这里等它真正可见后再隐藏，确保开机自启时只驻留托盘。
+    startup_hide_pending: bool,
     window_configured: bool,
     flags_reapplied: bool,
     scroll_to_top: bool,
@@ -170,6 +173,7 @@ impl PyClipApp {
             was_focused: false,
             ever_focused: false,
             suppress_auto_hide_until: None,
+            startup_hide_pending: true,
             window_configured: false,
             flags_reapplied: false,
             scroll_to_top: true,
@@ -974,6 +978,24 @@ impl eframe::App for PyClipApp {
             }
         }
         let shown_this_frame = self.poll_system(ctx);
+        let visible = hwnd.is_some_and(platform::is_window_visible);
+
+        // 启动补隐藏：eframe 会在首帧渲染后无条件显示窗口，构造参数只能控制
+        // 创建时的状态。这里等窗口真正可见后再隐藏一次，保证开机自启只驻留托盘。
+        if self.startup_hide_pending {
+            if shown_this_frame {
+                // 启动瞬间用户已主动唤起窗口，尊重该操作。
+                self.startup_hide_pending = false;
+            } else if visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.startup_hide_pending = false;
+                println!("[window] 启动完成，窗口保持隐藏（快捷键或托盘唤起）");
+            } else if hwnd.is_some() {
+                // eframe 还没执行完首帧显示，保持唤醒等待下一次判定。
+                ctx.request_repaint();
+            }
+        }
+
         self.follow_focus_and_theme(ctx);
         self.handle_input(ctx);
         self.track_ime(ctx);
@@ -984,17 +1006,30 @@ impl eframe::App for PyClipApp {
             thumbnails.poll(ctx);
         }
 
+        // 以 Win32 可见状态为准：窗口启动即隐藏，隐藏期间不必重复下发隐藏命令。
+        // 注意这里不再要求“曾经聚焦过”：开机自启等场景下窗口可能从未收到焦点事件，
+        // 旧实现会因此永远无法通过点击其他位置关闭，必须只看当前是否失焦。
         let focused = ctx.input(|input| input.focused);
-        if self.ever_focused
+        let now = Instant::now();
+        if visible
             && should_auto_hide(
                 self.auto_hide,
                 focused,
                 shown_this_frame,
-                Instant::now(),
+                now,
                 self.suppress_auto_hide_until,
             )
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if visible && !focused {
+            // 显式显示后若始终收不到焦点事件（例如系统拒绝前台激活），
+            // 事件循环不会再被输入事件唤醒；在抑制期内主动安排一次重绘，
+            // 保证抑制到期后仍能执行隐藏判定。
+            if let Some(until) = self.suppress_auto_hide_until {
+                if now < until {
+                    ctx.request_repaint_after(until - now);
+                }
+            }
         }
     }
 
@@ -1352,13 +1387,16 @@ fn escape_hides_window(auto_hide: bool, escape_pressed: bool) -> bool {
     auto_hide && escape_pressed
 }
 
-/// 判断当前帧是否应因失焦自动隐藏窗口。
+/// 判断当前帧是否应因失焦自动隐藏窗口（调用方只在窗口确实可见时调用）。
 ///
 /// 规则：
 /// - `--no-auto-hide` 永不自动隐藏；
 /// - 窗口已聚焦时不隐藏；
 /// - 本帧刚执行了程序化显示时，焦点状态尚是旧值，必须排除；
 /// - 程序化显示后的抑制期内同样不隐藏，等待 winit 的 Focus 生效。
+///
+/// 是否“曾经聚焦过”不参与判定：窗口可能因系统拒绝前台激活而从未收到焦点，
+/// 此时点击其他位置仍必须能关闭面板。
 fn should_auto_hide(
     auto_hide: bool,
     focused: bool,
@@ -1443,6 +1481,14 @@ mod tests {
             Some(now + Duration::from_millis(300))
         ));
         // 没有任何抑制期时，失焦立即隐藏。
+        assert!(should_auto_hide(true, false, false, now, None));
+    }
+
+    #[test]
+    fn hides_even_if_window_never_received_focus() {
+        // 回归：开机自启等场景下窗口可能从未收到焦点事件（例如系统拒绝前台激活），
+        // 旧实现要求“曾经聚焦过”才允许自动隐藏，导致点击其他位置无法关闭面板。
+        let now = Instant::now();
         assert!(should_auto_hide(true, false, false, now, None));
     }
 
