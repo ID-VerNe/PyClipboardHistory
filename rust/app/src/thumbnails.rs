@@ -24,6 +24,10 @@ pub const MAX_ENTRIES: usize = 512;
 /// 一屏列表窗口内的全部缩略图。
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 
+// 编译期保证缓存容量能完整覆盖列表单次最多加载的条目数（500 条约 48MB）。
+const _: () = assert!(MAX_ENTRIES >= crate::list::MAX_ITEMS);
+const _: () = assert!(MAX_BYTES >= crate::list::MAX_ITEMS * 96 * 1024);
+
 /// 一次缩略图查询结果。
 pub enum ThumbnailState {
     /// 纹理已就绪；克隆句柄开销极小。
@@ -219,9 +223,13 @@ mod tests {
 
     #[test]
     fn capacity_covers_max_list_items() {
-        assert!(MAX_ENTRIES >= crate::list::MAX_ITEMS);
+        // 编译期断言见常量区的 `const _` 校验；这里用运行期值再核对一次。
+        let items = crate::list::MAX_ITEMS;
+        let entries: usize = MAX_ENTRIES;
+        let bytes: usize = MAX_BYTES;
+        assert!(entries >= items);
         // 按单张缩略图约 96KB 估算，500 条约 48MB。
-        assert!(MAX_BYTES >= crate::list::MAX_ITEMS * 96 * 1024);
+        assert!(bytes >= items * 96 * 1024);
     }
 
     #[test]
@@ -246,6 +254,10 @@ mod tests {
         assert_eq!(cache.entries.len(), MAX_ENTRIES);
         assert!(cache.entries.contains_key(&key(0)));
         assert!(!cache.entries.contains_key(&key(1)));
-        assert!(cache.entries.contains_key(&PathBuf::from("C:/thumbs/over.webp")));
+        assert!(
+            cache
+                .entries
+                .contains_key(&PathBuf::from("C:/thumbs/over.webp"))
+        );
     }
 }
