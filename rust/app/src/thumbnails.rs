@@ -14,9 +14,15 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use pyclip_core::ImageStore;
 
 /// 缓存条目数上限。
-pub const MAX_ENTRIES: usize = 128;
-/// 纹理估算字节上限（32MB）。
-pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+///
+/// 覆盖列表单次最多加载的 [`crate::list::MAX_ITEMS`] 条，避免在“图片”筛选下
+/// 浏览满 500 条时出现 LRU 淘汰——回滚后重复解码、占位闪烁与解码线程积压。
+pub const MAX_ENTRIES: usize = 512;
+/// 纹理估算字节上限（64MB）。
+///
+/// 实测单张缩略图约 96KB（155×155 RGBA），512 张约 48MB，64MB 上限可完整容纳
+/// 一屏列表窗口内的全部缩略图。
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// 一次缩略图查询结果。
 pub enum ThumbnailState {
@@ -187,5 +193,59 @@ impl ThumbnailCache {
             }
             self.pending.remove(&key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 不挂解码线程的缓存：`get` 只登记条目（随后立即标记为失败），不涉及纹理上传。
+    fn cache_without_decoder() -> ThumbnailCache {
+        let (_result_tx, result_rx) = mpsc::channel::<DecodeResult>();
+        ThumbnailCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            decode_tx: None,
+            result_rx,
+            pending: HashSet::new(),
+        }
+    }
+
+    fn key(index: usize) -> PathBuf {
+        PathBuf::from(format!("C:/thumbs/{index:03}.webp"))
+    }
+
+    #[test]
+    fn capacity_covers_max_list_items() {
+        assert!(MAX_ENTRIES >= crate::list::MAX_ITEMS);
+        // 按单张缩略图约 96KB 估算，500 条约 48MB。
+        assert!(MAX_BYTES >= crate::list::MAX_ITEMS * 96 * 1024);
+    }
+
+    #[test]
+    fn full_window_fits_without_eviction() {
+        let mut cache = cache_without_decoder();
+        for index in 0..crate::list::MAX_ITEMS {
+            cache.get(&key(index).to_string_lossy());
+        }
+        assert_eq!(cache.entries.len(), crate::list::MAX_ITEMS);
+        assert_eq!(cache.order.len(), crate::list::MAX_ITEMS);
+    }
+
+    #[test]
+    fn least_recently_used_entry_is_evicted_beyond_capacity() {
+        let mut cache = cache_without_decoder();
+        for index in 0..MAX_ENTRIES {
+            cache.get(&key(index).to_string_lossy());
+        }
+        // 重新访问最早的一条：它应被移到 MRU 端，不再最先淘汰。
+        cache.get(&key(0).to_string_lossy());
+        cache.get("C:/thumbs/over.webp");
+        assert_eq!(cache.entries.len(), MAX_ENTRIES);
+        assert!(cache.entries.contains_key(&key(0)));
+        assert!(!cache.entries.contains_key(&key(1)));
+        assert!(cache.entries.contains_key(&PathBuf::from("C:/thumbs/over.webp")));
     }
 }
