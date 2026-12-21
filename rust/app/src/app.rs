@@ -16,6 +16,7 @@ use crate::fonts;
 use crate::format::TimestampFormatter;
 use crate::list::{Filter, ListState, RowAction, should_trigger_fuzzy};
 use crate::platform;
+use crate::preview::{HoverOutcome, HoverState, PreviewCache, PreviewState, panel_layout};
 use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::system::{self, SystemAction};
 use crate::theme;
@@ -98,6 +99,10 @@ pub struct PyClipApp {
     db_path: Option<PathBuf>,
     session: Option<DbSession>,
     thumbnails: Option<ThumbnailCache>,
+    /// 悬停放大预览的纹理缓存（后台解码原图并缩放）。
+    preview: Option<PreviewCache>,
+    /// 悬停放大预览状态机：停留超过延迟才展开，离开图片卡片立即收起。
+    hover_preview: HoverState,
     db_open_error: Option<String>,
     list: ListState,
     /// 搜索框实时文本；防抖后才写入 `list.query`。
@@ -159,6 +164,8 @@ impl PyClipApp {
             db_path,
             session: None,
             thumbnails: None,
+            preview: None,
+            hover_preview: HoverState::default(),
             db_open_error: None,
             list: ListState::new(),
             query: String::new(),
@@ -193,6 +200,8 @@ impl PyClipApp {
         // 先释放旧会话（停止监听与查询线程），再重新打开。
         self.session = None;
         self.thumbnails = None;
+        self.preview = None;
+        self.hover_preview = HoverState::default();
         self.db_open_error = None;
 
         let Some(path) = self.db_path.clone() else {
@@ -206,6 +215,10 @@ impl PyClipApp {
             Ok(session) => {
                 println!("[db] 已打开数据库: {}", path.display());
                 self.thumbnails = Some(ThumbnailCache::new(
+                    session.image_store().clone(),
+                    ctx.clone(),
+                ));
+                self.preview = Some(PreviewCache::new(
                     session.image_store().clone(),
                     ctx.clone(),
                 ));
@@ -227,6 +240,8 @@ impl PyClipApp {
         if clear_entries {
             self.list.entries.clear();
         }
+        // 列表内容即将整体更换，悬停放大预览的旧状态不再有效。
+        self.hover_preview = HoverState::default();
         let (generation, filter, query) = self.list.begin_first();
         self.scroll_to_top = true;
 
@@ -883,6 +898,8 @@ impl PyClipApp {
         let formatter = TimestampFormatter::now();
         let mut actions = Vec::new();
         let mut want_more = false;
+        // 本帧指针悬停的图片卡片（条目 id 与卡片矩形），供悬停放大预览使用。
+        let mut hovered_image: Option<(i64, Rect)> = None;
 
         let total = self.list.entries.len();
         let footer_height = 24.0;
@@ -902,14 +919,16 @@ impl PyClipApp {
                 let end = range.end;
                 for index in range {
                     if let Some(entry) = entries.get(index) {
-                        render_row(
+                        if let Some(rect) = render_row(
                             ui,
                             palette,
                             entry,
                             &formatter,
                             &mut actions,
                             thumbnails.as_deref_mut(),
-                        );
+                        ) {
+                            hovered_image = Some((entry.id, rect));
+                        }
                     }
                 }
                 if end + PREFETCH_ROWS >= total {
@@ -925,7 +944,105 @@ impl PyClipApp {
         for action in actions {
             self.handle_row_action(ctx, action);
         }
+        self.render_hover_preview(ctx, palette, hovered_image);
         self.render_footer(ui, palette);
+    }
+
+    /// 绘制图片卡片的悬停放大预览浮层。
+    ///
+    /// 指针在图片卡片上停留超过 `HOVER_DELAY` 后展开：高清预览未就绪时先用列表
+    /// 缩略图占位，后台解码完成后替换为原图缩放图并标注原图尺寸。浮层直接画在
+    /// 前景图层上、不注册任何交互，因此不会打断卡片的悬停/点击命中。
+    fn render_hover_preview(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        hovered_image: Option<(i64, Rect)>,
+    ) {
+        let outcome = self
+            .hover_preview
+            .update(hovered_image.map(|(id, _)| id), Instant::now());
+        let id = match outcome {
+            HoverOutcome::Show(id) => id,
+            HoverOutcome::Hidden { wake_in } => {
+                if let Some(delay) = wake_in {
+                    ctx.request_repaint_after(delay);
+                }
+                return;
+            }
+        };
+        let Some((_, card_rect)) = hovered_image else {
+            return;
+        };
+        let Some(entry) = self.list.entries.iter().find(|entry| entry.id == id) else {
+            return;
+        };
+        let Some(cache) = self.preview.as_mut() else {
+            return;
+        };
+        let preview = cache.get(&entry.content);
+        let placeholder = match (entry.thumbnail_path.as_deref(), self.thumbnails.as_mut()) {
+            (Some(path), Some(thumbnails)) => match thumbnails.get(path) {
+                ThumbnailState::Ready(texture) => Some(texture),
+                _ => None,
+            },
+            _ => None,
+        };
+
+        let (texture, caption) = match preview {
+            PreviewState::Ready {
+                texture,
+                original_width,
+                original_height,
+            } => (
+                texture,
+                Some(format!("原图 {original_width}×{original_height}")),
+            ),
+            PreviewState::Loading => match placeholder {
+                Some(texture) => (texture, None),
+                None => return,
+            },
+            PreviewState::Failed => return,
+        };
+        let resolution = texture.resolution();
+        if resolution[0] == 0 || resolution[1] == 0 {
+            return;
+        }
+        let layout = panel_layout(
+            card_rect,
+            [resolution[0] as u32, resolution[1] as u32],
+            ctx.pixels_per_point(),
+            ctx.content_rect(),
+            caption.is_some(),
+        );
+
+        let layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("image-hover-preview"),
+        );
+        let painter = ctx.layer_painter(layer);
+        painter.rect(
+            layout.panel,
+            12.0,
+            palette.card,
+            Stroke::new(1.0, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+        painter.image(
+            texture.id(),
+            layout.image,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        if let (Some(caption), Some(caption_pos)) = (caption, layout.caption_pos) {
+            painter.text(
+                caption_pos,
+                Align2::CENTER_CENTER,
+                caption,
+                FontId::proportional(10.5),
+                palette.muted,
+            );
+        }
     }
 
     fn render_footer(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -1005,6 +1122,9 @@ impl eframe::App for PyClipApp {
         if let Some(thumbnails) = &mut self.thumbnails {
             thumbnails.poll(ctx);
         }
+        if let Some(preview) = &mut self.preview {
+            preview.poll(ctx);
+        }
 
         // 以 Win32 可见状态为准：窗口启动即隐藏，隐藏期间不必重复下发隐藏命令。
         // 注意这里不再要求“曾经聚焦过”：开机自启等场景下窗口可能从未收到焦点事件，
@@ -1072,6 +1192,8 @@ impl Drop for PyClipApp {
     }
 }
 
+/// 渲染单行卡片。返回 `Some(rect)` 表示这是一张正被指针悬停的图片卡片
+/// （`rect` 为卡片矩形），供上层绘制悬停放大预览。
 fn render_row(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -1079,11 +1201,11 @@ fn render_row(
     formatter: &TimestampFormatter,
     actions: &mut Vec<RowAction>,
     thumbnails: Option<&mut ThumbnailCache>,
-) {
+) -> Option<Rect> {
     let desired = Vec2::new(ui.available_width(), ROW_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     if !ui.is_rect_visible(rect) {
-        return;
+        return None;
     }
 
     let hovered = response.hovered();
@@ -1186,7 +1308,11 @@ fn render_row(
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if entry.data_type == "IMAGE" {
+            return Some(rect);
+        }
     }
+    None
 }
 
 /// 绘制 44×44 缩略图；未就绪或失败时显示占位样式。
@@ -1478,7 +1604,7 @@ mod tests {
                             .show(ui, |ui| {
                                 let before = ui.cursor().min;
                                 let width = ui.available_width();
-                                render_row(
+                                let _ = render_row(
                                     ui,
                                     &palette,
                                     entry,
@@ -1524,6 +1650,65 @@ mod tests {
         }]));
         let triggered = actions.borrow().clone();
         (rect, triggered)
+    }
+
+    /// 用无头 egui 把指针移到卡片上的指定位置，返回 `render_row` 报告的
+    /// 悬停图片卡片矩形（仅悬停的图片卡片会返回 `Some`）。
+    fn hover_row(entry: &HistoryEntry, point: impl Fn(Rect) -> Pos2) -> Option<Rect> {
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let formatter = TimestampFormatter::now();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+            style.spacing.button_padding = Vec2::new(10.0, 4.0);
+        });
+        let actions = RefCell::new(Vec::new());
+        let row_rect = RefCell::new(Rect::NOTHING);
+        let hovered = RefCell::new(None);
+
+        let render = |raw: egui::RawInput| {
+            actions.borrow_mut().clear();
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(palette.bg))
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                let before = ui.cursor().min;
+                                let width = ui.available_width();
+                                let result = render_row(
+                                    ui,
+                                    &palette,
+                                    entry,
+                                    &formatter,
+                                    &mut actions.borrow_mut(),
+                                    None,
+                                );
+                                *hovered.borrow_mut() = result;
+                                let mut rect = row_rect.borrow_mut();
+                                if *rect == Rect::NOTHING {
+                                    *rect =
+                                        Rect::from_min_size(before, Vec2::new(width, ROW_HEIGHT));
+                                }
+                            });
+                    });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        render(input(vec![]));
+        render(input(vec![]));
+        let rect = *row_rect.borrow();
+        let pos = point(rect);
+        render(input(vec![egui::Event::PointerMoved(pos)]));
+        *hovered.borrow()
     }
 
     /// 长 ASCII 文本：不依赖系统中文字体，截断后的预览 Label 也铺满整行宽度。
@@ -1602,6 +1787,22 @@ mod tests {
             );
             offset += 2.0;
         }
+    }
+
+    #[test]
+    fn hovering_image_card_reports_card_rect_for_zoom_preview() {
+        // 悬停在图片卡片上：返回卡片矩形（供悬停放大预览定位）。
+        let image = image_entry(11);
+        let card = hover_row(&image, |r| r.center()).expect("悬停图片卡片应返回卡片矩形");
+        assert!((card.height() - ROW_HEIGHT).abs() < 0.01);
+        assert!(card.width() > 300.0);
+
+        // 悬停在文本卡片上：不触发图片放大预览。
+        let text = long_text_entry(12);
+        assert!(hover_row(&text, |r| r.center()).is_none());
+
+        // 指针在卡片外：不触发。
+        assert!(hover_row(&image, |r| pos2(r.left() - 30.0, r.center().y)).is_none());
     }
 
     #[test]

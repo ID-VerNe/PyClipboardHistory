@@ -17,7 +17,9 @@ pub use clipboard::{
     ImageCapture, MonitorError, TextCapture, default_reader, text_hash, text_preview,
 };
 pub use db::{BackfillReport, Db, DbError, HistoryEntry, HistoryFilter};
-pub use image::{CleanupReport, ImageError, ImageStore, OPTIMIZED_MARKER, run_one_shot_cleanup};
+pub use image::{
+    CleanupReport, ImageError, ImageStore, OPTIMIZED_MARKER, PreviewImage, run_one_shot_cleanup,
+};
 pub use search::{
     FUZZY_RESULT_LIMIT, MIN_FUZZY_QUERY_CHARS, contains_cjk, derive_pinyin, fuzzy_score,
 };

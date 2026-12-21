@@ -13,6 +13,7 @@ mod format;
 mod list;
 mod placement;
 mod platform;
+mod preview;
 mod session;
 mod system;
 mod theme;

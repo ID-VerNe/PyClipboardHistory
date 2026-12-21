@@ -21,7 +21,7 @@ pub use pipeline::{
     IMAGE_PREVIEW, ImageCapture, ImageError, PreparedImage, THUMBNAIL_MAX, WEBP_QUALITY,
     finalize_image, prepare_image, process_image, thumbnail_size,
 };
-pub use store::ImageStore;
+pub use store::{ImageStore, PreviewImage};
 
 /// 计算 RGBA 像素字节的 MD5（小写十六进制），与 Electron `crypto.createHash('md5')` 一致。
 pub fn rgba_hash(rgba: &[u8]) -> String {

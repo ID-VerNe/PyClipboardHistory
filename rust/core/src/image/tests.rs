@@ -296,3 +296,37 @@ fn image_and_thumbnail_directories_derive_from_db_path() {
     assert!(png_paths(&store).is_empty());
     assert!(thumb_paths(&store).is_empty());
 }
+
+#[test]
+fn decode_preview_downscales_to_max_side_and_reports_original_size() {
+    let (_dir, _db, store) = temp_env();
+    let prepared = prepare_image(&store, 640, 360, &gradient(640, 360)).expect("准备图片失败");
+    let preview = store
+        .decode_preview_rgba(&prepared.png_path, 480)
+        .expect("解码预览失败");
+    assert_eq!(
+        (preview.original_width, preview.original_height),
+        (640, 360),
+        "应保留原图尺寸供界面标注"
+    );
+    assert_eq!((preview.width, preview.height), (480, 270));
+    assert_eq!(preview.rgba.len(), 480 * 270 * 4);
+}
+
+#[test]
+fn decode_preview_keeps_small_images_and_rejects_outside_paths() {
+    let (dir, _db, store) = temp_env();
+    let prepared = prepare_image(&store, 120, 80, &gradient(120, 80)).expect("准备图片失败");
+    let preview = store
+        .decode_preview_rgba(&prepared.png_path, 480)
+        .expect("解码预览失败");
+    assert_eq!((preview.width, preview.height), (120, 80), "小图不放大");
+    assert_eq!((preview.original_width, preview.original_height), (120, 80));
+
+    let outside = dir.path().join("outside.png");
+    fs::write(&outside, b"not an image").expect("写文件失败");
+    assert!(matches!(
+        store.decode_preview_rgba(&outside, 480),
+        Err(ImageError::OutsideImages(_))
+    ));
+}

@@ -7,6 +7,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::ImageError;
 
+/// 悬停放大预览的解码结果：原图尺寸 + 缩放后的 RGBA 像素。
+#[derive(Debug)]
+pub struct PreviewImage {
+    /// 原图宽度（像素）。
+    pub original_width: u32,
+    /// 原图高度（像素）。
+    pub original_height: u32,
+    /// 预览图宽度（像素），最长边不超过请求的上限。
+    pub width: u32,
+    /// 预览图高度（像素）。
+    pub height: u32,
+    /// RGBA8 像素字节。
+    pub rgba: Vec<u8>,
+}
+
 /// 图片存储目录；由数据库路径派生，默认库即 Electron 的 `storage/images`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageStore {
@@ -97,6 +112,48 @@ impl ImageStore {
         }
         let bytes = fs::read(path)?;
         decode(&bytes, image::ImageFormat::WebP)
+    }
+
+    /// 校验路径后解码原图 PNG，并把最长边缩到不超过 `max_side`（小图不放大）。
+    ///
+    /// 供悬停放大预览在后台线程调用：返回原图尺寸（界面标注用）与缩放后的
+    /// RGBA 像素；`max_side == 0` 视为不缩放。
+    pub fn decode_preview_rgba(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<PreviewImage, ImageError> {
+        let (width, height, rgba) = self.decode_original_rgba(path)?;
+        if max_side == 0 || (width <= max_side && height <= max_side) {
+            return Ok(PreviewImage {
+                original_width: width,
+                original_height: height,
+                width,
+                height,
+                rgba,
+            });
+        }
+        let bytes = rgba.len();
+        let source = image::RgbaImage::from_raw(width, height, rgba).ok_or(
+            ImageError::InvalidDimensions {
+                width,
+                height,
+                bytes,
+            },
+        )?;
+        let scale = max_side as f64 / width.max(height) as f64;
+        let target_width = ((width as f64) * scale).round().clamp(1.0, max_side as f64) as u32;
+        let target_height = ((height as f64) * scale)
+            .round()
+            .clamp(1.0, max_side as f64) as u32;
+        let resized = image::imageops::thumbnail(&source, target_width, target_height);
+        Ok(PreviewImage {
+            original_width: width,
+            original_height: height,
+            width: resized.width(),
+            height: resized.height(),
+            rgba: resized.into_raw(),
+        })
     }
 
     /// 删除单个文件：仅允许 images 目录内的路径，失败容忍。
