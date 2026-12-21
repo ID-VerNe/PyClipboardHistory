@@ -1118,14 +1118,25 @@ fn render_row(
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(type_label(&entry.data_type))
-                        .size(10.0)
-                        .strong()
-                        .color(palette.accent),
+                // 卡片内的展示文字必须关闭文本选区（selectable(false)）：
+                // egui 0.38 默认可选中 Label 会注册 click_and_drag，在命中测试中
+                // 盖过整行的点击响应，导致点在文字上时卡片不触发回贴。
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(type_label(&entry.data_type))
+                            .size(10.0)
+                            .strong()
+                            .color(palette.accent),
+                    )
+                    .selectable(false),
                 );
                 if entry.is_favorite {
-                    ui.label(RichText::new("已收藏").size(10.0).color(palette.favorite));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("已收藏").size(10.0).color(palette.favorite),
+                        )
+                        .selectable(false),
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_button(ui, "删除", palette, palette.danger).clicked() {
@@ -1146,10 +1157,13 @@ fn render_row(
                     if fav.clicked() {
                         actions.push(RowAction::ToggleFavorite(entry.id));
                     }
-                    ui.label(
-                        RichText::new(formatter.format(&entry.timestamp))
-                            .size(10.0)
-                            .color(palette.muted),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(formatter.format(&entry.timestamp))
+                                .size(10.0)
+                                .color(palette.muted),
+                        )
+                        .selectable(false),
                     );
                 });
             });
@@ -1161,7 +1175,8 @@ fn render_row(
                         .size(13.0)
                         .color(palette.text),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
         });
     });
@@ -1428,8 +1443,211 @@ fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_hides_window, should_auto_hide};
+    use super::{
+        Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2, escape_hides_window, pos2, render_row,
+        should_auto_hide,
+    };
+    use crate::format::TimestampFormatter;
+    use eframe::egui::Pos2;
+    use pyclip_core::HistoryEntry;
+    use std::cell::RefCell;
     use std::time::{Duration, Instant};
+
+    /// 用无头 egui 在卡片上模拟一次真实左键点击（移动 → 按下 → 抬起）。
+    ///
+    /// `point` 接收卡片矩形并返回点击位置；返回卡片矩形与本次点击触发的行内操作。
+    fn click_row(entry: &HistoryEntry, point: impl Fn(Rect) -> Pos2) -> (Rect, Vec<RowAction>) {
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let formatter = TimestampFormatter::now();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+            style.spacing.button_padding = Vec2::new(10.0, 4.0);
+        });
+        let actions = RefCell::new(Vec::new());
+        let row_rect = RefCell::new(Rect::NOTHING);
+
+        let render = |raw: egui::RawInput| {
+            actions.borrow_mut().clear();
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(palette.bg))
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                let before = ui.cursor().min;
+                                let width = ui.available_width();
+                                render_row(
+                                    ui,
+                                    &palette,
+                                    entry,
+                                    &formatter,
+                                    &mut actions.borrow_mut(),
+                                    None,
+                                );
+                                let mut rect = row_rect.borrow_mut();
+                                if *rect == Rect::NOTHING {
+                                    *rect =
+                                        Rect::from_min_size(before, Vec2::new(width, ROW_HEIGHT));
+                                }
+                            });
+                    });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        render(input(vec![]));
+        render(input(vec![]));
+        let rect = *row_rect.borrow();
+        let pos = point(rect);
+        render(input(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]));
+        render(input(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]));
+        let triggered = actions.borrow().clone();
+        (rect, triggered)
+    }
+
+    /// 长 ASCII 文本：不依赖系统中文字体，截断后的预览 Label 也铺满整行宽度。
+    fn long_text_entry(id: i64) -> HistoryEntry {
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(6);
+        HistoryEntry {
+            id,
+            timestamp: "2020-01-01 08:00:00".to_owned(),
+            data_type: "TEXT".to_owned(),
+            preview: Some(text.clone()),
+            content: text,
+            thumbnail_path: None,
+            is_favorite: false,
+        }
+    }
+
+    fn image_entry(id: i64) -> HistoryEntry {
+        HistoryEntry {
+            id,
+            timestamp: "2020-01-01 08:00:00".to_owned(),
+            data_type: "IMAGE".to_owned(),
+            content: "C:/images/img_1.png".to_owned(),
+            preview: Some("[Image]".to_owned()),
+            thumbnail_path: None,
+            is_favorite: false,
+        }
+    }
+
+    #[test]
+    fn clicking_card_padding_pastes() {
+        let entry = long_text_entry(1);
+        let (_, actions) = click_row(&entry, |r| pos2(r.left() + 4.0, r.center().y));
+        assert_eq!(actions, vec![RowAction::Paste(1)]);
+    }
+
+    #[test]
+    fn clicking_text_labels_still_pastes() {
+        // 回归：egui 默认可选中 Label 会注册 click_and_drag 盖过整行响应，
+        // 修复前点在类型标签与预览文字上都不会触发回贴。
+        let entry = long_text_entry(2);
+
+        // 顶部类型标签 "TEXT" 所在位置
+        let (_, actions) = click_row(&entry, |r| pos2(r.left() + 20.0, r.top() + 16.0));
+        assert_eq!(actions, vec![RowAction::Paste(2)], "点类型标签应触发回贴");
+
+        // 沿卡片中线纵向扫过（含顶部行与预览文字行），每一处都应触发回贴
+        let mut offset = 2.0;
+        while offset < ROW_HEIGHT - 2.0 {
+            let (_, actions) = click_row(&entry, move |r| pos2(r.center().x, r.top() + offset));
+            assert_eq!(
+                actions,
+                vec![RowAction::Paste(2)],
+                "点击卡片中线 top+{offset} 未触发回贴"
+            );
+            offset += 2.0;
+        }
+    }
+
+    #[test]
+    fn clicking_image_card_thumbnail_and_text_pastes() {
+        let entry = image_entry(7);
+        // 缩略图
+        let (_, actions) = click_row(&entry, |r| {
+            pos2(r.left() + 12.0 + 22.0, r.top() + 8.0 + 22.0)
+        });
+        assert_eq!(actions, vec![RowAction::Paste(7)]);
+
+        // 缩略图右侧：类型标签 "IMAGE" 与预览文字“图片 · 点击贴回原图”所在的竖线
+        let mut offset = 2.0;
+        while offset < ROW_HEIGHT - 2.0 {
+            let (_, actions) = click_row(&entry, move |r| pos2(r.left() + 90.0, r.top() + offset));
+            assert_eq!(
+                actions,
+                vec![RowAction::Paste(7)],
+                "点击图片卡片文字区 top+{offset} 未触发回贴"
+            );
+            offset += 2.0;
+        }
+    }
+
+    #[test]
+    fn every_card_point_pastes_or_triggers_only_its_button() {
+        let entry = long_text_entry(3);
+        let cols = 16;
+        let rows = 10;
+        let mut paste = 0;
+        let mut favorite = 0;
+        let mut delete = 0;
+        for row in 0..rows {
+            for col in 0..cols {
+                let (_, actions) = click_row(&entry, move |r| {
+                    let x = r.left() + (col as f32 + 0.5) * r.width() / cols as f32;
+                    let y = r.top() + (row as f32 + 0.5) * r.height() / rows as f32;
+                    pos2(x, y)
+                });
+                match actions.as_slice() {
+                    [RowAction::Paste(id)] => {
+                        assert_eq!(*id, 3);
+                        paste += 1;
+                    }
+                    [RowAction::ToggleFavorite(id)] => {
+                        assert_eq!(*id, 3);
+                        favorite += 1;
+                    }
+                    [RowAction::Delete(id)] => {
+                        assert_eq!(*id, 3);
+                        delete += 1;
+                    }
+                    other => panic!(
+                        "卡片 ({col}, {row}) 点击结果异常（应为回贴或按钮自身操作，且不叠加回贴）: {other:?}"
+                    ),
+                }
+            }
+        }
+        assert!(
+            paste > cols * rows / 2,
+            "绝大多数卡片区域应触发回贴，实际 {paste}/{}",
+            cols * rows
+        );
+        assert!(
+            favorite > 0 && delete > 0,
+            "网格扫描应覆盖收藏/删除按钮：favorite={favorite}, delete={delete}"
+        );
+    }
 
     #[test]
     fn escape_hides_only_in_auto_hide_mode() {
