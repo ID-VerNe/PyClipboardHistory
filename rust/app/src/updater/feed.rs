@@ -70,7 +70,7 @@ struct UpdateManifest {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
-    exe: Option<ManifestAsset>,
+    installer: Option<ManifestAsset>,
     #[serde(default)]
     signed: Option<SignedBlock>,
 }
@@ -185,7 +185,7 @@ pub(super) fn sanitize_asset_name(name: &str) -> String {
     if trimmed.len() >= 5 && trimmed.to_ascii_lowercase().ends_with(".exe") {
         trimmed.to_owned()
     } else {
-        "PyClipboardHistory-update.exe".to_owned()
+        "PyClipboardHistory-setup.exe".to_owned()
     }
 }
 
@@ -214,20 +214,20 @@ pub fn evaluate_update_manifest(
     verify_signed_sums(&version, &signed.sums, &signed.sig, public_key)?;
     let sums = parse_sha256sums(&signed.sums)?;
 
-    let (download_url, asset_name, asset_size, sha256) = match manifest.exe {
+    let (download_url, asset_name, asset_size, sha256) = match manifest.installer {
         None => (None, None, None, None),
         Some(asset) => {
             let name = asset.name.trim().to_owned();
             let url = asset.url.trim().to_owned();
             if name.is_empty() || url.is_empty() {
-                return Err("update.json 的 exe 条目不完整".to_owned());
+                return Err("update.json 的 installer 条目不完整".to_owned());
             }
             let hash = sums
                 .get(&name)
                 .cloned()
-                .ok_or_else(|| format!("exe 资源 {name} 未出现在已签名的 SHA256SUMS 中"))?;
+                .ok_or_else(|| format!("installer 资源 {name} 未出现在已签名的 SHA256SUMS 中"))?;
             if !asset.sha256.trim().is_empty() && !asset.sha256.trim().eq_ignore_ascii_case(&hash) {
-                return Err("update.json 的 exe sha256 与已签名 SHA256SUMS 不一致".to_owned());
+                return Err("update.json 的 installer sha256 与已签名 SHA256SUMS 不一致".to_owned());
             }
             (
                 Some(url),
@@ -262,14 +262,14 @@ pub fn evaluate_latest_release(json: &str, current: &str) -> Result<Option<Updat
     Ok(evaluate_release(release, current))
 }
 
-/// 从已解析的 GitHub Release 评估更新；选择 Windows x64 exe 资源。
+/// 从已解析的 GitHub Release 评估更新；选择 Inno Setup 安装包资源。
 pub(super) fn evaluate_release(release: GithubRelease, current: &str) -> Option<UpdateInfo> {
     let tag = release.tag_name.trim().to_owned();
     if tag.is_empty() || !is_newer_version(&tag, current) {
         return None;
     }
     let version = tag.trim_start_matches(['v', 'V']).to_owned();
-    let asset = select_exe_asset(&release.assets);
+    let asset = select_installer_asset(&release.assets);
     let html_url = non_empty(release.html_url.unwrap_or_default())
         .unwrap_or_else(|| format!("{}/tag/{tag}", UpdateEndpoints::default().releases_page));
     Some(UpdateInfo {
@@ -288,19 +288,12 @@ fn non_empty(value: String) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// 优先选择 `*-x64.exe` 独立可执行文件，其次任意 `.exe` 资源。
-pub(super) fn select_exe_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
-    assets
-        .iter()
-        .find(|asset| {
-            let lower = asset.name.to_ascii_lowercase();
-            lower.ends_with("-x64.exe")
-        })
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".exe"))
-        })
+/// 选择 Inno Setup 安装包（文件名同时包含 `setup` 且以 `.exe` 结尾）。
+pub(super) fn select_installer_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets.iter().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        lower.ends_with(".exe") && lower.contains("setup")
+    })
 }
 
 fn find_asset<'a>(assets: &'a [GithubAsset], name: &str) -> Option<&'a GithubAsset> {
@@ -371,7 +364,7 @@ fn fetch_from_github_api(
         return Ok(None);
     };
     let Some(asset_name) = info.asset_name.clone() else {
-        return Err("最新 Release 中没有可用的 .exe 资源".to_owned());
+        return Err("最新 Release 中没有可用的安装包（*setup.exe）".to_owned());
     };
     let sums_asset = find_asset(&release.assets, "SHA256SUMS")
         .ok_or_else(|| "Release 缺少 SHA256SUMS".to_owned())?;
@@ -416,11 +409,11 @@ pub(super) fn fetch_update(
 mod tests {
     use super::*;
 
-    const TEST_PUBLIC_KEY_B64: &str = "QVe//W6jwLxWHGP6JqSxW32ov+euR1TN9w9mAnVD4EY=";
+    const TEST_PUBLIC_KEY_B64: &str = "45rnuo+MkUe8q7Q8vezB6HYyWNm5wPcYnyBIMcCHh+Q=";
     const TEST_VERSION: &str = "2026.1225.120000";
-    const TEST_SUMS: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  PyClipboardHistory-2026.1225.120000-x64.exe\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  PyClipboardHistory-2026.1225.120000-portable-x64.zip\n";
+    const TEST_SUMS: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  PyClipboardHistory-2026.1225.120000-setup.exe\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  PyClipboardHistory-2026.1225.120000-portable-x64.zip\n";
     const TEST_SIG: &str =
-        "X4/jORfF9/K5CE8OzzclyFPP135TYjVJ0mYYLxf2eWWSOP5U7YfBvqzse7EkkVB42PeVzUD0kBn7GAxgyodJDQ==";
+        "b+TMP0lfCDMAiMyUpE1+5jkOzSELWmpUdCVS0MMNNi/q4Gn/MeEg6IjCZCPdneLZ3L+A6B12X0ZVRXU8PGr9Bg==";
 
     fn test_key() -> [u8; 32] {
         decode_public_key(TEST_PUBLIC_KEY_B64).expect("测试公钥应可解码")
@@ -433,11 +426,11 @@ mod tests {
             "tag": format!("v{TEST_VERSION}"),
             "html_url": format!("https://github.com/{GITHUB_REPO}/releases/tag/v{TEST_VERSION}"),
             "notes": "## Changes\n\n- test",
-            "exe": {
-                "name": format!("PyClipboardHistory-{TEST_VERSION}-x64.exe"),
+            "installer": {
+                "name": format!("PyClipboardHistory-{TEST_VERSION}-setup.exe"),
                 "size": 1234,
                 "sha256": "a".repeat(64),
-                "url": format!("https://example.invalid/PyClipboardHistory-{TEST_VERSION}-x64.exe"),
+                "url": format!("https://example.invalid/PyClipboardHistory-{TEST_VERSION}-setup.exe"),
             },
             "signed": { "sums": TEST_SUMS, "sig": TEST_SIG },
         })
@@ -468,9 +461,22 @@ mod tests {
         assert_eq!(info.sha256.as_deref(), Some("a".repeat(64).as_str()));
         assert_eq!(
             info.asset_name.as_deref(),
-            Some(format!("PyClipboardHistory-{TEST_VERSION}-x64.exe").as_str())
+            Some(format!("PyClipboardHistory-{TEST_VERSION}-setup.exe").as_str())
         );
         assert!(info.download_url.is_some());
+    }
+
+    #[test]
+    fn manifest_with_legacy_exe_field_has_no_installer() {
+        let mut value: serde_json::Value = serde_json::from_str(&manifest_json()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        let installer = object.remove("installer").unwrap();
+        object.insert("exe".to_owned(), installer);
+        let info = evaluate_update_manifest(&value.to_string(), "2026.1225.110000", &test_key())
+            .expect("旧清单应可解析但不应给出安装器")
+            .expect("仍应发现新版本");
+        assert!(info.download_url.is_none());
+        assert!(info.asset_name.is_none());
     }
 
     #[test]
@@ -509,7 +515,7 @@ mod tests {
         let map = parse_sha256sums(TEST_SUMS).expect("合法 SHA256SUMS");
         assert_eq!(map.len(), 2);
         assert_eq!(
-            map.get(&format!("PyClipboardHistory-{TEST_VERSION}-x64.exe")),
+            map.get(&format!("PyClipboardHistory-{TEST_VERSION}-setup.exe")),
             Some(&"a".repeat(64))
         );
         assert!(parse_sha256sums("zzzz  file.exe\n").is_err());
@@ -517,7 +523,36 @@ mod tests {
     }
 
     #[test]
-    fn api_release_picks_windows_exe_asset() {
+    fn api_release_picks_setup_installer_asset() {
+        let json = serde_json::json!({
+            "tag_name": format!("v{TEST_VERSION}"),
+            "html_url": format!("https://github.com/{GITHUB_REPO}/releases/tag/v{TEST_VERSION}"),
+            "body": "notes",
+            "assets": [
+                { "name": format!("PyClipboardHistory-{TEST_VERSION}-portable-x64.zip"), "browser_download_url": "https://example.invalid/portable.zip", "size": 99 },
+                { "name": format!("PyClipboardHistory-{TEST_VERSION}-x64.exe"), "browser_download_url": "https://example.invalid/app.exe", "size": 42 },
+                { "name": format!("PyClipboardHistory-{TEST_VERSION}-setup.exe"), "browser_download_url": "https://example.invalid/setup.exe", "size": 77 }
+            ]
+        })
+        .to_string();
+        let info = evaluate_latest_release(&json, "2026.1225.110000")
+            .expect("API JSON 应可解析")
+            .expect("应发现新版本");
+        assert_eq!(
+            info.asset_name.as_deref(),
+            Some(format!("PyClipboardHistory-{TEST_VERSION}-setup.exe").as_str())
+        );
+        assert_eq!(
+            info.download_url.as_deref(),
+            Some("https://example.invalid/setup.exe")
+        );
+        assert_eq!(info.asset_size, Some(77));
+        assert!(info.sha256.is_none());
+        assert_eq!(evaluate_latest_release(&json, TEST_VERSION).unwrap(), None);
+    }
+
+    #[test]
+    fn api_release_without_setup_asset_has_no_download() {
         let json = serde_json::json!({
             "tag_name": format!("v{TEST_VERSION}"),
             "html_url": format!("https://github.com/{GITHUB_REPO}/releases/tag/v{TEST_VERSION}"),
@@ -531,16 +566,8 @@ mod tests {
         let info = evaluate_latest_release(&json, "2026.1225.110000")
             .expect("API JSON 应可解析")
             .expect("应发现新版本");
-        assert_eq!(
-            info.asset_name.as_deref(),
-            Some(format!("PyClipboardHistory-{TEST_VERSION}-x64.exe").as_str())
-        );
-        assert_eq!(
-            info.download_url.as_deref(),
-            Some("https://example.invalid/app.exe")
-        );
-        assert!(info.sha256.is_none());
-        assert_eq!(evaluate_latest_release(&json, TEST_VERSION).unwrap(), None);
+        assert!(info.asset_name.is_none());
+        assert!(info.download_url.is_none());
     }
 
     #[test]
@@ -551,7 +578,7 @@ mod tests {
         );
         assert_eq!(
             sanitize_asset_name("evil.txt"),
-            "PyClipboardHistory-update.exe"
+            "PyClipboardHistory-setup.exe"
         );
         assert_eq!(sanitize_asset_name("a/b\\c.exe"), "abc.exe");
     }

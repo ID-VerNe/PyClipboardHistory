@@ -1,4 +1,4 @@
-//! 便携版 exe 自替换安装：结束当前进程后由隐藏的 PowerShell 辅助脚本覆盖并重启。
+//! Inno Setup 安装器静默安装：拉起已下载的 `*-setup.exe` 后由调用方退出当前进程。
 
 use std::path::{Path, PathBuf};
 
@@ -31,112 +31,43 @@ pub fn updates_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("updates")
 }
 
-/// 辅助替换脚本始终以 ASCII 编写，避免 Windows PowerShell 5.1 的编码探测问题。
-pub fn apply_script_source() -> &'static str {
-    r#"param(
-    [Parameter(Mandatory = $true)][int]$WaitPid,
-    [Parameter(Mandatory = $true)][string]$Target,
-    [Parameter(Mandatory = $true)][string]$Staged
-)
-$ErrorActionPreference = 'SilentlyContinue'
-$deadline = (Get-Date).AddSeconds(60)
-while ((Get-Process -Id $WaitPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
-    Start-Sleep -Milliseconds 100
-}
-Start-Sleep -Milliseconds 200
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    if (-not (Test-Path -LiteralPath $Staged)) { break }
-    try {
-        Copy-Item -LiteralPath $Staged -Destination $Target -Force -ErrorAction Stop
-        Start-Process -FilePath $Target
-        Remove-Item -LiteralPath $Staged -Force -ErrorAction SilentlyContinue
-        break
-    } catch {
-        Start-Sleep -Milliseconds 200
-    }
-}
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-"#
-}
+/// Inno Setup 静默安装参数：关闭所有交互、替换正在运行的应用，并由安装器重启应用。
+pub const INSTALLER_ARGS: [&str; 5] = [
+    "/VERYSILENT",
+    "/SP-",
+    "/CLOSEAPPLICATIONS",
+    "/RESTARTAPPLICATIONS",
+    "/NORESTART",
+];
 
-/// 预检当前 exe 所在目录是否可写（便携版放到 Program Files 等只读位置时提前报错）。
-fn ensure_target_writable(target: &Path) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| "无法确定当前程序所在目录".to_owned())?;
-    let probe = parent.join(format!(
-        ".pyclip-update-write-test-{}.tmp",
-        std::process::id()
-    ));
-    match std::fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(err) => Err(format!(
-            "当前程序所在目录不可写（{}）：{err}；请手动下载更新或移动到可写目录",
-            parent.display()
-        )),
-    }
-}
-
-/// 启动辅助脚本：等待当前进程退出后，用 `staged` 覆盖 `target` 并重新启动。
+/// 拉起已下载的 Inno Setup 安装器（静默安装并自动重启更新后的应用）。
 ///
-/// 成功只代表辅助脚本已拉起；调用方随后应立即正常退出应用。
+/// 成功只代表安装器进程已启动；调用方随后应立即正常退出应用，让安装器替换文件。
 #[cfg(windows)]
-pub fn apply_update(staged: &Path, target: &Path) -> Result<(), String> {
+pub fn launch_installer(installer: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    if !staged.is_file() {
-        return Err(format!("暂存的更新文件不存在: {}", staged.display()));
+    if !installer.is_file() {
+        return Err(format!("暂存的安装器不存在: {}", installer.display()));
     }
-    ensure_target_writable(target)?;
-    let script_dir = staged
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| updates_dir(&app_data_dir()));
-    std::fs::create_dir_all(&script_dir).map_err(|err| format!("创建更新脚本目录失败: {err}"))?;
-    let script_path = script_dir.join("apply-update.ps1");
-    std::fs::write(&script_path, apply_script_source())
-        .map_err(|err| format!("写入更新辅助脚本失败: {err}"))?;
-
-    let mut command = Command::new("powershell.exe");
-    command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script_path)
-        .arg("-WaitPid")
-        .arg(std::process::id().to_string())
-        .arg("-Target")
-        .arg(target)
-        .arg("-Staged")
-        .arg(staged)
+    let child = Command::new(installer)
+        .args(INSTALLER_ARGS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    let child = command
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|err| format!("启动更新辅助脚本失败: {err}"))?;
-    println!("[update] 已启动更新辅助脚本（pid={}）", child.id());
+        .map_err(|err| format!("启动更新安装器失败: {err}"))?;
+    println!("[update] 已启动更新安装器（pid={}）", child.id());
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn apply_update(_staged: &Path, _target: &Path) -> Result<(), String> {
-    Err("自动更新安装仅支持 Windows 便携版".to_owned())
+pub fn launch_installer(_installer: &Path) -> Result<(), String> {
+    Err("自动更新安装仅支持 Windows".to_owned())
 }
 
 #[cfg(test)]
@@ -151,22 +82,24 @@ mod tests {
     }
 
     #[test]
-    fn apply_script_waits_copies_and_restarts() {
-        let script = apply_script_source();
-        assert!(script.contains("WaitPid"));
-        assert!(script.contains("Get-Process -Id $WaitPid"));
-        assert!(script.contains("Copy-Item -LiteralPath $Staged -Destination $Target"));
-        assert!(script.contains("Start-Process -FilePath $Target"));
-        assert!(script.contains("Remove-Item -LiteralPath $PSCommandPath"));
-        assert!(script.is_ascii(), "辅助脚本必须保持纯 ASCII");
+    fn installer_args_run_silently_and_restart_app() {
+        assert_eq!(
+            INSTALLER_ARGS,
+            [
+                "/VERYSILENT",
+                "/SP-",
+                "/CLOSEAPPLICATIONS",
+                "/RESTARTAPPLICATIONS",
+                "/NORESTART",
+            ]
+        );
     }
 
     #[test]
-    fn apply_update_rejects_missing_staged_file() {
+    fn launch_installer_rejects_missing_file() {
         let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("missing.exe");
-        let target = dir.path().join("target.exe");
-        let err = apply_update(&staged, &target).expect_err("缺少暂存文件必须失败");
+        let staged = dir.path().join("missing-setup.exe");
+        let err = launch_installer(&staged).expect_err("缺少安装器必须失败");
         assert!(err.contains("不存在"), "unexpected error: {err}");
     }
 }

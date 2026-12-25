@@ -157,7 +157,8 @@ impl PersistedUpdateState {
     }
 }
 
-/// 清理过期下载：仅删除 `.part` 残留以及版本不高于当前版本的已下载 exe。
+/// 清理过期下载：仅删除 `.part` 残留以及版本不高于当前版本的已下载安装器
+///（含旧便携自替换方案遗留的 `*-x64.exe`）。
 ///
 /// `keep` 保护刚刚暂存（准备安装）的更新文件。返回删除的文件数量。
 pub fn cleanup_old_downloads(dir: &Path, current_version: &str, keep: Option<&Path>) -> usize {
@@ -183,18 +184,21 @@ pub fn cleanup_old_downloads(dir: &Path, current_version: &str, keep: Option<&Pa
         let is_part = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
-        let stale_exe = if is_part {
+        let stale_download = if is_part {
             true
         } else {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .and_then(|name| name.strip_prefix("PyClipboardHistory-"))
-                .and_then(|rest| rest.strip_suffix("-x64.exe"))
+                .and_then(|rest| {
+                    rest.strip_suffix("-setup.exe")
+                        .or_else(|| rest.strip_suffix("-x64.exe"))
+                })
                 .and_then(parse_version)
                 .zip(current)
                 .is_some_and(|(candidate, current)| candidate <= current)
         };
-        if stale_exe {
+        if stale_download {
             match std::fs::remove_file(&path) {
                 Ok(()) => removed += 1,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -281,30 +285,34 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_stale_parts_and_old_exes_but_keeps_newer_and_protected() {
+    fn cleanup_removes_stale_parts_and_old_installers_but_keeps_newer_and_protected() {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let stale = dir
             .path()
-            .join("PyClipboardHistory-2026.1225.120000-x64.exe");
+            .join("PyClipboardHistory-2026.1225.120000-setup.exe");
         let current = dir
             .path()
-            .join("PyClipboardHistory-2026.1225.130000-x64.exe");
+            .join("PyClipboardHistory-2026.1225.130000-setup.exe");
+        let legacy = dir
+            .path()
+            .join("PyClipboardHistory-2026.1225.120000-x64.exe");
         let newer = dir
             .path()
-            .join("PyClipboardHistory-2026.1226.010000-x64.exe");
+            .join("PyClipboardHistory-2026.1226.010000-setup.exe");
         let part = dir
             .path()
-            .join("PyClipboardHistory-2026.1226.010000-x64.exe.part");
+            .join("PyClipboardHistory-2026.1226.010000-setup.exe.part");
         let kept = dir
             .path()
-            .join("PyClipboardHistory-2026.1225.110000-x64.exe");
-        for file in [&stale, &current, &newer, &part, &kept] {
+            .join("PyClipboardHistory-2026.1225.110000-setup.exe");
+        for file in [&stale, &current, &legacy, &newer, &part, &kept] {
             std::fs::write(file, b"x").unwrap();
         }
         let removed = cleanup_old_downloads(dir.path(), "2026.1225.130000", Some(kept.as_path()));
-        assert_eq!(removed, 3);
+        assert_eq!(removed, 4);
         assert!(!stale.exists());
         assert!(!current.exists());
+        assert!(!legacy.exists());
         assert!(!part.exists());
         assert!(newer.exists());
         assert!(kept.exists());

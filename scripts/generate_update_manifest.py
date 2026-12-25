@@ -55,19 +55,19 @@ def main() -> int:
     args = parser.parse_args()
 
     dist = Path(args.dist_dir)
-    exe_name = f"PyClipboardHistory-{args.version}-x64.exe"
+    installer_name = f"PyClipboardHistory-{args.version}-setup.exe"
     portable_name = f"PyClipboardHistory-{args.version}-portable-x64.zip"
-    exe = dist / exe_name
+    installer = dist / installer_name
     portable = dist / portable_name
-    for asset in (exe, portable):
+    for asset in (installer, portable):
         if not asset.is_file():
             raise SystemExit(f"missing release asset: {asset}")
 
-    exe_sha = sha256_file(exe)
+    installer_sha = sha256_file(installer)
     portable_sha = sha256_file(portable)
     sums = "".join(
         [
-            f"{exe_sha}  {exe_name}\n",
+            f"{installer_sha}  {installer_name}\n",
             f"{portable_sha}  {portable_name}\n",
         ]
     )
@@ -89,11 +89,11 @@ def main() -> int:
         "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "html_url": f"https://github.com/{REPO}/releases/tag/{quote(args.tag)}",
         "notes": notes,
-        "exe": {
-            "name": exe_name,
-            "size": exe.stat().st_size,
-            "sha256": exe_sha,
-            "url": update_url + quote(exe_name),
+        "installer": {
+            "name": installer_name,
+            "size": installer.stat().st_size,
+            "sha256": installer_sha,
+            "url": update_url + quote(installer_name),
         },
         "portable": {
             "name": portable_name,
@@ -113,7 +113,7 @@ def main() -> int:
     )
     print(
         f"generated update.json for v{args.version}: "
-        f"{exe_name} ({exe.stat().st_size} bytes, sha256 {exe_sha})"
+        f"{installer_name} ({installer.stat().st_size} bytes, sha256 {installer_sha})"
     )
     return 0
 

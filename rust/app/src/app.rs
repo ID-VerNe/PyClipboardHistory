@@ -164,7 +164,7 @@ enum UpdateBannerAction {
     ResetIdle,
     RetryCheck,
     OpenReleasePage(String),
-    Install { exe: PathBuf, version: String },
+    Install { installer: PathBuf, version: String },
 }
 
 /// GUI 应用状态。
@@ -1421,7 +1421,7 @@ impl PyClipApp {
                         );
                     });
             }
-            UpdateState::Ready { info, exe } => {
+            UpdateState::Ready { info, installer } => {
                 egui::Frame::NONE
                     .fill(palette.card)
                     .stroke(Stroke::new(1.0, palette.accent))
@@ -1439,11 +1439,11 @@ impl PyClipApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if update_banner_button(ui, palette, "重启并更新", true)
+                                    if update_banner_button(ui, palette, "安装并重启", true)
                                         .clicked()
                                     {
                                         action = Some(UpdateBannerAction::Install {
-                                            exe: exe.clone(),
+                                            installer: installer.clone(),
                                             version: info.version.clone(),
                                         });
                                     }
@@ -1502,18 +1502,11 @@ impl PyClipApp {
                     self.set_notice(format!("打开发布页失败：{err}"));
                 }
             }
-            Some(UpdateBannerAction::Install { exe, version }) => {
-                let target = match std::env::current_exe() {
-                    Ok(path) => path,
-                    Err(err) => {
-                        self.set_notice(format!("无法确定当前程序路径：{err}"));
-                        return;
-                    }
-                };
-                match updater::apply_update(&exe, &target) {
+            Some(UpdateBannerAction::Install { installer, version }) => {
+                match updater::launch_installer(&installer) {
                     Ok(()) => {
                         println!(
-                            "[update] 已启动更新安装脚本（新版本 v{version}），准备退出当前进程"
+                            "[update] 已启动更新安装器（新版本 v{version}），准备退出当前进程"
                         );
                         self.updater.reset_idle();
                         if let Some(system) = &self.system {
@@ -1524,7 +1517,7 @@ impl PyClipApp {
                         ctx.request_repaint();
                     }
                     Err(err) => {
-                        eprintln!("[update] 启动更新安装失败: {err}");
+                        eprintln!("[update] 启动更新安装器失败: {err}");
                         self.set_notice(format!("无法安装更新：{err}"));
                     }
                 }

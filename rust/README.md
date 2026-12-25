@@ -142,9 +142,11 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
   CI 按 UTC+8 当前时刻计算版本号 `yyyy.MMdd.HHmmss`（若 tag 已存在则逐秒递增），
   Tag 为 `v<version>`，并通过编译期环境变量 `PYCLIP_RELEASE_VERSION` 注入 exe。
 - 工作流在 `rust/` 下执行 `cargo fmt --all -- --check`、clippy（`-D warnings`）、
-  `cargo test --workspace --locked`，以静态 CRT 构建 `pyclip-app`，产出：
-  - `PyClipboardHistory-<version>-x64.exe`（单文件便携版，更新器下载对象）
-  - `PyClipboardHistory-<version>-portable-x64.zip`（exe + icon.png + README + LICENSE）
+  `cargo test --workspace --locked`，以静态 CRT 构建 `pyclip-app`，再通过
+  `installer/PyClipboardHistory.iss`（Inno Setup）生成安装器，产出：
+  - `PyClipboardHistory-<version>-setup.exe`（Inno Setup 安装包，per-user 安装到
+    `%LOCALAPPDATA%\Programs\PyClipboardHistory`，无需管理员权限，更新器下载对象）
+  - `PyClipboardHistory-<version>-portable-x64.zip`（免安装便携包：exe + icon.png + README + LICENSE）
   - `SHA256SUMS`、`SHA256SUMS.sig`、`update.json`
   随后由 `scripts/generate_update_manifest.py` 使用仓库 Secret `UPDATE_SIGNING_KEY`
   （Ed25519 PKCS#8 PEM 私钥）对 `"PyClipboardHistory release <version>\n<sums>"` 签名，
@@ -157,8 +159,9 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
     `SHA256SUMS` + `SHA256SUMS.sig`；验签或校验失败视为安全错误，绝不降级为无签名下载。
   - `download.rs`：流式下载到 `.part` 并按 64 KiB 分块报告进度，完成后校验大小与
     SHA-256，通过后才重命名为最终文件。
-  - `install.rs`：便携 exe 自替换。应用退出前启动隐藏的 PowerShell 辅助脚本
-    `apply-update.ps1`，等待当前 PID 退出后重试覆盖目标 exe 并重启；脚本完成后自删。
+  - `install.rs`：Inno Setup 安装器静默安装。校验暂存安装器存在后以
+    `/VERYSILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART` 拉起，
+    随后调用方退出当前进程，由安装器替换文件并自动重启新版本（与 `abdm-rs` 一致）。
   - `state.rs`：`update-state.json` 持久化（原子写入），记录上次检查/下载时间、
     72 小时忽略期与 30 分钟失败重试；启动时清理 `.part` 与不高于当前版本的旧下载。
   - `mod.rs`：后台调度线程。启动约 8 秒后检查一次，之后每 6 小时检查；新版本在
@@ -166,7 +169,7 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
     手动检查（托盘 `Check for Updates`）只展示横幅，由用户点击“下载更新”。
 - UI：头部副标题展示当前版本号；更新横幅展示检查中 / 已是最新 / 发现新版本 /
   下载进度与速度 / 已就绪 / 失败，可执行下载更新、忽略、重试、打开发布页、
-  重启并更新等操作。
+  安装并重启等操作。
 - 诊断环境变量：`PYCLIP_DISABLE_UPDATE=1` 禁用更新检查；`PYCLIP_UPDATE_DIR`
   覆盖更新器数据目录（默认 `%LOCALAPPDATA%\PyClipboardHistory`）；
   `PYCLIP_UPDATE_BASE` 覆盖 GitHub 基址（仅测试用途）。
@@ -204,9 +207,9 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
   当前仓库只维护 Rust 版本。
 - 如果机器上仍安装着旧 Electron 版，两版独立进程、独立单实例锁，不要同时
   运行捕获；切换前请先退出另一个。
-- Rust 版目前不实现：AI 分类、独立设置页、FILES 类型、传统安装器、
+- Rust 版目前不实现：AI 分类、独立设置页、FILES 类型、
   代码签名、内置开机自启（Windows 计划任务可自行配置）；应用内自动更新通过
-  签名清单与便携 exe 自替换实现（见上文“自动更新与自动发布”）。
+  签名清单与 Inno Setup 安装器静默安装实现（见上文“自动更新与自动发布”）。
 
 ## 已知差异与限制
 

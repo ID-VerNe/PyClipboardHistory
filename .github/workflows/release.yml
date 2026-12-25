@@ -42,7 +42,10 @@ jobs:
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Next release: v$version (UTC+8 timestamp)"
+          # Windows PE version resources require 4 fields <= 65535, so HHmmss is shortened to HHmm.
+          $winVersion = '{0:yyyy}.{0:MMdd}.{0:HHmm}.0' -f $stamp
+          "win_version=$winVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Next release: v$version (UTC+8 timestamp, installer PE version $winVersion)"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -74,14 +77,30 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release -p pyclip-app --locked
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco upgrade innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          & $iscc 'installer\PyClipboardHistory.iss' "/DAppVersion=${{ steps.version.outputs.version }}" "/DWinVersion=${{ steps.version.outputs.win_version }}"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setup = "rust\dist\PyClipboardHistory-${{ steps.version.outputs.version }}-setup.exe"
+          if (-not (Test-Path $setup)) { throw "installer not found at $setup" }
+
       - name: Package release assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.version.outputs.version }}'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $exeName = "PyClipboardHistory-$version-x64.exe"
-          Copy-Item 'rust\target\release\pyclip-app.exe' "dist\$exeName"
+          $setupSource = "rust\dist\PyClipboardHistory-$version-setup.exe"
+          $setupName = "PyClipboardHistory-$version-setup.exe"
+          Copy-Item $setupSource "dist\$setupName"
           $stage = "dist\portable\PyClipboardHistory-$version"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item 'rust\target\release\pyclip-app.exe' (Join-Path $stage 'PyClipboardHistory.exe')
@@ -143,7 +162,7 @@ jobs:
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
-            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-x64.exe
+            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-setup.exe
             dist/PyClipboardHistory-${{ needs.build.outputs.version }}-portable-x64.zip
 
       - name: Publish GitHub Release
@@ -155,7 +174,7 @@ jobs:
           body_path: dist/release-notes.md
           fail_on_unmatched_files: true
           files: |
-            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-x64.exe
+            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-setup.exe
             dist/PyClipboardHistory-${{ needs.build.outputs.version }}-portable-x64.zip
             dist/SHA256SUMS
             dist/SHA256SUMS.sig

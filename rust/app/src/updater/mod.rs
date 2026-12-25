@@ -1,4 +1,4 @@
-//! 应用内自动更新：签名清单校验、GitHub API 兜底、下载校验与便携 exe 自替换。
+//! 应用内自动更新：签名清单校验、GitHub API 兜底、下载校验与 Inno Setup 安装器静默安装。
 //!
 //! 调度采用后台线程 + 共享状态：UI 线程每帧读取 [`Updater::state`] 渲染横幅，
 //! 后台线程更新状态后调用 `egui::Context::request_repaint()` 唤醒界面。
@@ -23,7 +23,7 @@ const STARTUP_CHECK_DEBOUNCE_SECS: u64 = 300;
 
 use download::sha256_file;
 use feed::{UpdateEndpoints, embedded_public_key};
-pub use install::apply_update;
+pub use install::launch_installer;
 use install::{app_data_dir, state_path, updates_dir};
 use state::{PersistedUpdateState, cleanup_old_downloads, part_path, unix_now};
 use types::current_version;
@@ -393,8 +393,11 @@ fn download_worker(inner: Arc<Inner>, info: UpdateInfo, ctx: egui::Context) {
             .map(|hash| hash.eq_ignore_ascii_case(&expected_sha))
             .unwrap_or(false);
     if existing_ok {
-        println!("[update] 复用已校验的更新文件: {}", dest.display());
-        *lock_state(&inner) = UpdateState::Ready { info, exe: dest };
+        println!("[update] 复用已校验的更新安装器: {}", dest.display());
+        *lock_state(&inner) = UpdateState::Ready {
+            info,
+            installer: dest,
+        };
         {
             let mut persisted = lock_persisted(&inner);
             persisted.clear_retry();
@@ -433,11 +436,14 @@ fn download_worker(inner: Arc<Inner>, info: UpdateInfo, ctx: egui::Context) {
     match result {
         Ok(()) => {
             println!(
-                "[update] 新版本 v{} 已下载并通过校验: {}",
+                "[update] 新版本 v{} 安装器已下载并通过校验: {}",
                 info.version,
                 dest.display()
             );
-            *lock_state(&inner) = UpdateState::Ready { info, exe: dest };
+            *lock_state(&inner) = UpdateState::Ready {
+                info,
+                installer: dest,
+            };
             let mut persisted = lock_persisted(&inner);
             persisted.clear_retry();
             if let Err(err) = persisted.save(&state_path(&data_dir)) {

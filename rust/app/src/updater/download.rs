@@ -1,4 +1,4 @@
-//! 更新 exe 下载、SHA-256 校验与原子落盘。
+//! 更新安装器下载、SHA-256 校验与原子落盘。
 
 use std::fs::File;
 use std::io::{Read, Write};

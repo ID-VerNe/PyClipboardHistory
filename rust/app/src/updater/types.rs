@@ -75,7 +75,7 @@ pub enum UpdateState {
     },
     Ready {
         info: UpdateInfo,
-        exe: PathBuf,
+        installer: PathBuf,
     },
     Failed(String),
 }
