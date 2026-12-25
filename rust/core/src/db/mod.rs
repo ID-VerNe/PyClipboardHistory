@@ -18,12 +18,15 @@ pub use models::{HistoryEntry, HistoryFilter};
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::image::ImageStore;
-use crate::search::{FuzzyQuery, MIN_FUZZY_QUERY_CHARS, derive_pinyin, normalize_candidate};
+use crate::search::{
+    FuzzyQuery, FuzzyScratch, MIN_FUZZY_QUERY_CHARS, char_mask, derive_pinyin, normalize_candidate,
+};
 
 /// 默认非收藏历史最大保留条数（与列表上限 500 对齐）。
 pub const DEFAULT_MAX_HISTORY_ENTRIES: usize = 500;
@@ -120,13 +123,87 @@ const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview,
 /// IMAGE 记录的路径对：`(content, thumbnail_path)`。
 pub type ImagePathPair = (Option<String>, Option<String>);
 
-/// 模糊兜底的候选行：已转小写的正文与全拼。
+/// 模糊兜底的候选行：已转小写的正文与全拼及其 64 位字符存在位图。
 #[derive(Debug, Clone)]
-struct FuzzyCandidate {
+pub struct FuzzyCandidate {
     id: i64,
     content: String,
+    content_mask: u64,
     pinyin: String,
+    pinyin_mask: u64,
     is_favorite: bool,
+}
+
+impl FuzzyCandidate {
+    fn new(id: i64, content: &str, pinyin: &str, is_favorite: bool) -> Self {
+        let content = normalize_candidate(content);
+        let content_mask = char_mask(&content);
+        let pinyin = normalize_candidate(pinyin);
+        let pinyin_mask = char_mask(&pinyin);
+        Self {
+            id,
+            content,
+            content_mask,
+            pinyin,
+            pinyin_mask,
+            is_favorite,
+        }
+    }
+}
+
+/// 在不持锁的情况下对候选快照执行模糊评分，返回按 `(score asc, index asc)` 截断后的条目 ID。
+pub fn score_fuzzy_candidates(
+    candidates: &[FuzzyCandidate],
+    query: &str,
+    filter: HistoryFilter,
+    limit: i64,
+) -> Vec<i64> {
+    if filter == HistoryFilter::Image {
+        return Vec::new();
+    }
+    let trimmed = query.trim();
+    if trimmed.chars().count() < MIN_FUZZY_QUERY_CHARS {
+        return Vec::new();
+    }
+    let Some(fuzzy) = FuzzyQuery::new(trimmed) else {
+        return Vec::new();
+    };
+    let limit = limit.max(0) as usize;
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let mut scratch = FuzzyScratch::new();
+    let mut scored: Vec<(f64, usize, i64)> = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if filter.favorites_only() && !candidate.is_favorite {
+            continue;
+        }
+        let mut best = if fuzzy.passes_mask(candidate.content_mask) {
+            fuzzy.score_with_scratch(&candidate.content, &mut scratch)
+        } else {
+            None
+        };
+        if best != Some(0.0)
+            && !candidate.pinyin.is_empty()
+            && fuzzy.passes_mask(candidate.pinyin_mask)
+        {
+            if let Some(score) = fuzzy.score_with_scratch(&candidate.pinyin, &mut scratch) {
+                best = Some(best.map_or(score, |current| current.min(score)));
+            }
+        }
+        if let Some(score) = best {
+            scored.push((score, index, candidate.id));
+        }
+    }
+
+    if scored.is_empty() {
+        return Vec::new();
+    }
+    // 分数升序；同分按缓存顺序（timestamp 倒序）稳定排列。
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, _, id)| id).collect()
 }
 
 /// 拼音回填结果。
@@ -145,8 +222,8 @@ pub struct Db {
     conn: Connection,
     /// 数据库文件路径；图片目录与一次性清理标记均从它派生。
     path: PathBuf,
-    /// 模糊兜底候选缓存；插入/删除/回填后失效，避免每次查询都全表重读。
-    fuzzy_cache: RefCell<Option<Vec<FuzzyCandidate>>>,
+    /// 模糊兜底候选缓存；使用 `Arc` 支持无锁快照扫描，写入时按需写时复制。
+    fuzzy_cache: RefCell<Option<Arc<Vec<FuzzyCandidate>>>>,
 }
 
 impl Db {
@@ -384,6 +461,13 @@ impl Db {
         Ok(id)
     }
 
+    /// 首次调用时填充缓存，返回模糊候选列表的 `Arc` 快照供调用方在锁外评分。
+    pub fn fuzzy_candidates_snapshot(&self) -> Result<Arc<Vec<FuzzyCandidate>>, DbError> {
+        self.ensure_fuzzy_cache()?;
+        let cache = self.fuzzy_cache.borrow();
+        Ok(Arc::clone(cache.as_ref().expect("模糊候选缓存应已填充")))
+    }
+
     /// 模糊兜底查询：仅匹配 TEXT 行的 content / content_pinyin。
     ///
     /// 评分语义对齐 Electron 版 fuse.js：归一化编辑距离 ≤ 0.3 即命中，允许
@@ -405,37 +489,12 @@ impl Db {
         if trimmed.chars().count() < MIN_FUZZY_QUERY_CHARS {
             return Ok(Vec::new());
         }
-        let Some(fuzzy) = FuzzyQuery::new(trimmed) else {
-            return Ok(Vec::new());
-        };
-
-        self.ensure_fuzzy_cache()?;
-
-        let mut scored: Vec<(f64, usize, i64)> = Vec::new();
-        {
-            let cache = self.fuzzy_cache.borrow();
-            let candidates = cache.as_deref().expect("模糊候选缓存应已填充");
-            for (index, candidate) in candidates.iter().enumerate() {
-                if filter.favorites_only() && !candidate.is_favorite {
-                    continue;
-                }
-                let mut best = fuzzy.score(&candidate.content);
-                if let Some(score) = fuzzy.score(&candidate.pinyin) {
-                    best = Some(best.map_or(score, |current| current.min(score)));
-                }
-                if let Some(score) = best {
-                    scored.push((score, index, candidate.id));
-                }
-            }
-        }
-
-        if scored.is_empty() {
+        if FuzzyQuery::new(trimmed).is_none() {
             return Ok(Vec::new());
         }
-        // 分数升序；同分按缓存顺序（timestamp 倒序）稳定排列。
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        scored.truncate(limit.max(0) as usize);
-        let ids: Vec<i64> = scored.iter().map(|(_, _, id)| *id).collect();
+
+        let candidates = self.fuzzy_candidates_snapshot()?;
+        let ids = score_fuzzy_candidates(&candidates, trimmed, filter, limit);
         self.fetch_entries_by_ids(&ids)
     }
 
@@ -486,8 +545,9 @@ impl Db {
         Ok(BackfillReport { updated, skipped })
     }
 
-    /// 按 id 批量取完整条目，按 timestamp 倒序（与 Electron 版一致）。
-    fn fetch_entries_by_ids(&self, ids: &[i64]) -> Result<Vec<HistoryEntry>, DbError> {
+    /// 按 id 批量取完整条目，按 timestamp 倒序（与 Electron 版一致）；
+    /// 已在快照评分与回表之间被删除的 ID 会被静默忽略而不报错。
+    pub fn fetch_entries_by_ids(&self, ids: &[i64]) -> Result<Vec<HistoryEntry>, DbError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -511,7 +571,7 @@ impl Db {
             return Ok(());
         }
         let candidates = self.load_fuzzy_candidates()?;
-        *self.fuzzy_cache.borrow_mut() = Some(candidates);
+        *self.fuzzy_cache.borrow_mut() = Some(Arc::new(candidates));
         Ok(())
     }
 
@@ -524,15 +584,11 @@ impl Db {
              ORDER BY timestamp DESC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
             let content: String = row.get(1)?;
             let pinyin: String = row.get(2)?;
             let is_favorite: i64 = row.get(3)?;
-            Ok(FuzzyCandidate {
-                id: row.get(0)?,
-                content: normalize_candidate(&content),
-                pinyin: normalize_candidate(&pinyin),
-                is_favorite: is_favorite != 0,
-            })
+            Ok(FuzzyCandidate::new(id, &content, &pinyin, is_favorite != 0))
         })?;
         let mut candidates = Vec::new();
         for row in rows {
@@ -547,14 +603,9 @@ impl Db {
         let Some(candidates) = cache.as_mut() else {
             return;
         };
-        candidates.insert(
+        Arc::make_mut(candidates).insert(
             0,
-            FuzzyCandidate {
-                id,
-                content: normalize_candidate(content),
-                pinyin: normalize_candidate(pinyin.unwrap_or_default()),
-                is_favorite: false,
-            },
+            FuzzyCandidate::new(id, content, pinyin.unwrap_or_default(), false),
         );
     }
 
@@ -562,7 +613,9 @@ impl Db {
     fn cache_remove(&self, id: i64) {
         let mut cache = self.fuzzy_cache.borrow_mut();
         if let Some(candidates) = cache.as_mut() {
-            candidates.retain(|candidate| candidate.id != id);
+            if candidates.iter().any(|candidate| candidate.id == id) {
+                Arc::make_mut(candidates).retain(|candidate| candidate.id != id);
+            }
         }
     }
 
@@ -570,8 +623,10 @@ impl Db {
     fn cache_set_favorite(&self, id: i64, is_favorite: bool) {
         let mut cache = self.fuzzy_cache.borrow_mut();
         if let Some(candidates) = cache.as_mut() {
-            if let Some(candidate) = candidates.iter_mut().find(|candidate| candidate.id == id) {
-                candidate.is_favorite = is_favorite;
+            if let Some(pos) = candidates.iter().position(|candidate| candidate.id == id) {
+                if candidates[pos].is_favorite != is_favorite {
+                    Arc::make_mut(candidates)[pos].is_favorite = is_favorite;
+                }
             }
         }
     }

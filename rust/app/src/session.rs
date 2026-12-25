@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use pyclip_core::{
     CaptureEvent, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntry, HistoryFilter,
-    ImageStore, run_one_shot_cleanup,
+    ImageStore, MIN_FUZZY_QUERY_CHARS, run_one_shot_cleanup, score_fuzzy_candidates,
 };
 
 use crate::list::PAGE_SIZE;
@@ -241,84 +241,124 @@ impl Drop for DbSession {
     }
 }
 
-/// 在查询线程内执行一次请求。
-fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) -> AppEvent {
-    let guard = match db.lock() {
+/// 获取数据库互斥锁（容忍毒化）。
+fn lock_db(db: &Arc<Mutex<Db>>) -> std::sync::MutexGuard<'_, Db> {
+    match db.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
-    };
+    }
+}
 
+/// 在查询线程内执行一次请求。
+fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) -> AppEvent {
     match request {
+        DbRequest::FuzzyFallback {
+            generation,
+            filter,
+            query,
+        } => {
+            let trimmed = query.trim();
+            if filter == HistoryFilter::Image || trimmed.chars().count() < MIN_FUZZY_QUERY_CHARS {
+                return AppEvent::FuzzyResults {
+                    generation,
+                    result: Ok(Vec::new()),
+                };
+            }
+
+            // 仅在取快照时短暂持锁，随后立即释放锁再执行候选扫描评分。
+            let snapshot = {
+                let guard = lock_db(db);
+                guard.fuzzy_candidates_snapshot()
+            };
+            let result = match snapshot {
+                Ok(candidates) => {
+                    let ids =
+                        score_fuzzy_candidates(&candidates, trimmed, filter, FUZZY_RESULT_LIMIT);
+                    if ids.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let guard = lock_db(db);
+                        guard
+                            .fetch_entries_by_ids(&ids)
+                            .map_err(|err| err.to_string())
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            AppEvent::FuzzyResults { generation, result }
+        }
         DbRequest::LoadFirst {
             generation,
             filter,
             query,
-        } => AppEvent::FirstPage {
-            generation,
-            result: guard
-                .get_history(filter, query.as_deref(), PAGE_SIZE, 0)
-                .map_err(|err| err.to_string()),
-        },
+        } => {
+            let guard = lock_db(db);
+            AppEvent::FirstPage {
+                generation,
+                result: guard
+                    .get_history(filter, query.as_deref(), PAGE_SIZE, 0)
+                    .map_err(|err| err.to_string()),
+            }
+        }
         DbRequest::LoadMore {
             generation,
             filter,
             query,
             offset,
-        } => AppEvent::MorePage {
-            generation,
-            offset,
-            result: guard
-                .get_history(filter, query.as_deref(), PAGE_SIZE, offset as i64)
-                .map_err(|err| err.to_string()),
-        },
-        DbRequest::FuzzyFallback {
-            generation,
-            filter,
-            query,
-        } => AppEvent::FuzzyResults {
-            generation,
-            result: guard
-                .fuzzy_search(&query, filter, FUZZY_RESULT_LIMIT)
-                .map_err(|err| err.to_string()),
-        },
-        DbRequest::ToggleFavorite { id } => AppEvent::FavoriteToggled {
-            id,
-            result: guard
-                .toggle_favorite(id)
-                .and_then(|()| guard.get_by_id(id))
-                .map(|entry| entry.map(|entry| entry.is_favorite).unwrap_or(false))
-                .map_err(|err| err.to_string()),
-        },
-        DbRequest::Delete { id } => AppEvent::Deleted {
-            id,
-            result: (|| {
-                let entry = guard.get_by_id(id).map_err(|err| err.to_string())?;
-                if let Some(entry) = entry {
-                    if entry.data_type == "IMAGE" {
-                        // 与 Electron 一致：先删原图与缩略图（失败容忍），再删 DB 行。
-                        images.remove_entry_files(
-                            Some(&entry.content),
-                            entry.thumbnail_path.as_deref(),
-                        );
+        } => {
+            let guard = lock_db(db);
+            AppEvent::MorePage {
+                generation,
+                offset,
+                result: guard
+                    .get_history(filter, query.as_deref(), PAGE_SIZE, offset as i64)
+                    .map_err(|err| err.to_string()),
+            }
+        }
+        DbRequest::ToggleFavorite { id } => {
+            let guard = lock_db(db);
+            AppEvent::FavoriteToggled {
+                id,
+                result: guard
+                    .toggle_favorite(id)
+                    .and_then(|()| guard.get_by_id(id))
+                    .map(|entry| entry.map(|entry| entry.is_favorite).unwrap_or(false))
+                    .map_err(|err| err.to_string()),
+            }
+        }
+        DbRequest::Delete { id } => {
+            let guard = lock_db(db);
+            AppEvent::Deleted {
+                id,
+                result: (|| {
+                    let entry = guard.get_by_id(id).map_err(|err| err.to_string())?;
+                    if let Some(entry) = entry {
+                        if entry.data_type == "IMAGE" {
+                            // 与 Electron 一致：先删原图与缩略图（失败容忍），再删 DB 行。
+                            images.remove_entry_files(
+                                Some(&entry.content),
+                                entry.thumbnail_path.as_deref(),
+                            );
+                        }
                     }
-                }
-                guard.delete_entry(id).map_err(|err| err.to_string())
-            })(),
-        },
-        DbRequest::ClearNonFavorites => AppEvent::HistoryCleared {
-            result: guard
-                .clear_non_favorites(images)
-                .map_err(|err| err.to_string()),
-        },
+                    guard.delete_entry(id).map_err(|err| err.to_string())
+                })(),
+            }
+        }
+        DbRequest::ClearNonFavorites => {
+            let guard = lock_db(db);
+            AppEvent::HistoryCleared {
+                result: guard
+                    .clear_non_favorites(images)
+                    .map_err(|err| err.to_string()),
+            }
+        }
     }
 }
 
 /// 启动时在后台工作线程执行保留策略清理（失败仅记日志，不阻塞启动）。
 fn run_startup_prune(db: &Arc<Mutex<Db>>, images: &ImageStore) {
-    let guard = match db.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let guard = lock_db(db);
     match guard.prune_history(images) {
         Ok(report) if report.removed > 0 => println!(
             "[retention] 启动清理完成：删除 {} 条非收藏记录（含 {} 条图片）",
@@ -395,6 +435,49 @@ mod tests {
                 assert_eq!(generation, 3);
                 let entries = result.expect("模糊查询成功");
                 assert!(entries.iter().any(|entry| entry.id == id));
+            }
+            other => panic!("期望 FuzzyResults，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fuzzy_fallback_short_query_and_image_filter_skip_db_lock() {
+        let (_dir, db, images) = temp_db();
+        seed(&db, "welcome to the app", "h-welcome");
+
+        // 持锁期间，过短查询与 IMAGE 筛选应直接返回空列表，不会阻塞等待 Mutex<Db>。
+        let _held = db.lock().unwrap();
+
+        let short = handle_request(
+            &db,
+            &images,
+            DbRequest::FuzzyFallback {
+                generation: 4,
+                filter: HistoryFilter::All,
+                query: "abc".to_owned(),
+            },
+        );
+        match short {
+            AppEvent::FuzzyResults { generation, result } => {
+                assert_eq!(generation, 4);
+                assert!(result.expect("短查询成功").is_empty());
+            }
+            other => panic!("期望 FuzzyResults，实际 {other:?}"),
+        }
+
+        let image = handle_request(
+            &db,
+            &images,
+            DbRequest::FuzzyFallback {
+                generation: 5,
+                filter: HistoryFilter::Image,
+                query: "welocme".to_owned(),
+            },
+        );
+        match image {
+            AppEvent::FuzzyResults { generation, result } => {
+                assert_eq!(generation, 5);
+                assert!(result.expect("图片筛选成功").is_empty());
             }
             other => panic!("期望 FuzzyResults，实际 {other:?}"),
         }

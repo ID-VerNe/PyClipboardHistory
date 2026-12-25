@@ -18,13 +18,15 @@ pub use clipboard::{
 };
 pub use db::{
     BackfillReport, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES, Db, DbError,
-    HistoryEntry, HistoryFilter, PruneReport, RetentionPolicy,
+    FuzzyCandidate, HistoryEntry, HistoryFilter, PruneReport, RetentionPolicy,
+    score_fuzzy_candidates,
 };
 pub use image::{
     CleanupReport, ImageError, ImageStore, OPTIMIZED_MARKER, PreviewImage, run_one_shot_cleanup,
 };
 pub use search::{
-    FUZZY_RESULT_LIMIT, MIN_FUZZY_QUERY_CHARS, contains_cjk, derive_pinyin, fuzzy_score,
+    FUZZY_RESULT_LIMIT, FuzzyQuery, FuzzyScratch, MIN_FUZZY_QUERY_CHARS, contains_cjk,
+    derive_pinyin, fuzzy_score,
 };
 
 /// 返回核心库的版本号。
