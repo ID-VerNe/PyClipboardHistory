@@ -1,0 +1,64 @@
+#!/bin/sh
+# Repository pre-commit hook:
+#   1. Skips empty commits (no staged files).
+#   2. Checks formatting of staged Rust (.rs) files against rust/Cargo.toml (edition 2024).
+#   3. Screens staged files via scripts/check-staged.ps1 for PEM private keys,
+#      disallowed build outputs, and oversized binary assets.
+# Enable once per clone: pwsh -File scripts/enable-hooks.ps1
+
+root="$(git rev-parse --show-toplevel)"
+
+# Allow empty commits without running checks.
+staged="$(git diff --cached --name-only)"
+if [ -z "$staged" ]; then
+    exit 0
+fi
+
+# 1. Check formatting when staged .rs files exist.
+staged_rs="$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR | grep '\.rs$' || true)"
+if [ -n "$staged_rs" ]; then
+    if ! command -v cargo >/dev/null 2>&1 || ! command -v rustfmt >/dev/null 2>&1; then
+        echo "pre-commit: cargo or rustfmt not found on PATH; cannot verify Rust formatting." >&2
+        exit 1
+    fi
+
+    fmt_failed=0
+    # Run cargo fmt against rust/Cargo.toml; verify each staged .rs file's
+    # indexed content using rust/rustfmt.toml so any unformatted staged .rs file
+    # (including standalone files) is reported clearly and blocked.
+    cargo fmt --manifest-path "$root/rust/Cargo.toml" --check >/dev/null 2>&1 || true
+    while IFS= read -r rs_file; do
+        [ -z "$rs_file" ] && continue
+        diff_out="$(git show ":$rs_file" | rustfmt --config-path "$root/rust/rustfmt.toml" --edition 2024 --check 2>&1)"
+        rs_status=$?
+        if [ "$rs_status" -ne 0 ] || [ -n "$diff_out" ]; then
+            echo "pre-commit: unformatted Rust file staged: $rs_file" >&2
+            printf '%s\n' "$diff_out" >&2
+            fmt_failed=1
+        fi
+    done <<EOF
+$staged_rs
+EOF
+
+    if [ "$fmt_failed" -ne 0 ]; then
+        echo "pre-commit: Rust formatting check failed." >&2
+        echo "pre-commit: Run 'cargo fmt --manifest-path rust/Cargo.toml' and re-stage your changes." >&2
+        exit 1
+    fi
+fi
+
+# 2. Screen staged files for PEM private keys, disallowed build outputs, and oversized binary assets.
+if ! command -v pwsh >/dev/null 2>&1; then
+    echo "pre-commit: pwsh (PowerShell 7+) not found on PATH; cannot run scripts/check-staged.ps1." >&2
+    exit 1
+fi
+
+pwsh -NoProfile -File "$root/scripts/check-staged.ps1" -Staged
+status=$?
+
+if [ "$status" -ne 0 ]; then
+    echo "pre-commit: staged file policy check failed (scripts/check-staged.ps1 -Staged exited with $status)." >&2
+    echo "pre-commit: Fix the POLICY violations listed above before committing. Emergency bypass: git commit --no-verify." >&2
+fi
+
+exit "$status"
