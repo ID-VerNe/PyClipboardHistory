@@ -16,12 +16,16 @@ pub use clipboard::{
     CaptureEvent, CapturePayload, ClipboardMonitor, ClipboardReader, DEFAULT_INTERVAL,
     ImageCapture, MonitorError, TextCapture, default_reader, text_hash, text_preview,
 };
-pub use db::{BackfillReport, Db, DbError, HistoryEntry, HistoryFilter};
+pub use db::{
+    BackfillReport, Db, DbError, FuzzyCandidate, HistoryEntry, HistoryFilter,
+    score_fuzzy_candidates,
+};
 pub use image::{
     CleanupReport, ImageError, ImageStore, OPTIMIZED_MARKER, PreviewImage, run_one_shot_cleanup,
 };
 pub use search::{
-    FUZZY_RESULT_LIMIT, MIN_FUZZY_QUERY_CHARS, contains_cjk, derive_pinyin, fuzzy_score,
+    FUZZY_RESULT_LIMIT, FuzzyQuery, FuzzyScratch, MIN_FUZZY_QUERY_CHARS, contains_cjk,
+    derive_pinyin, fuzzy_score,
 };
 
 /// 返回核心库的版本号。

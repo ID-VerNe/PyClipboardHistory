@@ -744,6 +744,132 @@ fn fuzzy_search_10k_candidates_perf() {
 }
 
 #[test]
+fn fuzzy_snapshot_allows_concurrent_add_entry_without_blocking() {
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+
+    let (_dir, db) = temp_db();
+    for i in 0..200 {
+        db.add_entry(
+            "TEXT",
+            &format!("entry {i}: welcome clipboard item"),
+            &format!("h-{i}"),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let shared = Arc::new(Mutex::new(db));
+    let snapshot = {
+        let guard = shared.lock().unwrap();
+        guard.fuzzy_candidates_snapshot().unwrap()
+    };
+    assert_eq!(snapshot.len(), 200);
+
+    // 锁已释放：扫描线程在锁外持有快照的同时，写入线程应能立即拿锁写入新条目。
+    let barrier = Arc::new(Barrier::new(2));
+    let scan_barrier = Arc::clone(&barrier);
+    let scan_snapshot = Arc::clone(&snapshot);
+    let scanner = thread::spawn(move || {
+        scan_barrier.wait();
+        score_fuzzy_candidates(&scan_snapshot, "welocme", HistoryFilter::All, 50)
+    });
+
+    barrier.wait();
+    let new_id = {
+        let guard = shared.lock().unwrap();
+        guard
+            .add_entry(
+                "TEXT",
+                "brand new concurrent welcome entry",
+                "h-concurrent",
+                None,
+                None,
+            )
+            .unwrap()
+    };
+
+    let matched_ids = scanner.join().unwrap();
+    assert_eq!(matched_ids.len(), 50);
+    // 写时复制不应改变已有快照内容，新条目仅出现在后续快照中。
+    assert_eq!(snapshot.len(), 200);
+    let fresh_snapshot = shared.lock().unwrap().fuzzy_candidates_snapshot().unwrap();
+    assert_eq!(fresh_snapshot.len(), 201);
+    assert_eq!(fresh_snapshot[0].id, new_id);
+}
+
+#[test]
+fn fetch_entries_by_ids_omits_rows_deleted_after_snapshot_scoring() {
+    let (_dir, db) = temp_db();
+    let keep = db
+        .add_entry("TEXT", "welcome keeper", "h-keep", None, None)
+        .unwrap();
+    let gone = db
+        .add_entry("TEXT", "welcome deleted", "h-gone", None, None)
+        .unwrap();
+
+    let snapshot = db.fuzzy_candidates_snapshot().unwrap();
+    let ids = score_fuzzy_candidates(&snapshot, "welocme", HistoryFilter::All, 50);
+    assert_eq!(ids.len(), 2);
+
+    // 模拟在快照评分与按 ID 回表之间删除了其中一行。
+    db.delete_entry(gone).unwrap();
+
+    let entries = db.fetch_entries_by_ids(&ids).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, keep);
+}
+
+#[test]
+fn fuzzy_search_10k_realistic_mixed_candidates() {
+    let (_dir, db) = temp_db();
+    {
+        let tx = db.conn.unchecked_transaction().unwrap();
+        for i in 0..10_000 {
+            let content = if i == 4_242 {
+                format!(
+                    "项目配置同步日志 #{i}：在客户端启动阶段检查 authentication_config 与本地缓存一致性，确保剪贴板历史记录在后台线程安全写入且不阻塞界面响应。{}",
+                    "附加诊断信息 snippet payload ".repeat(4)
+                )
+            } else {
+                // 100~500 字符的中英混合剪贴板条目。
+                let repeat = 2 + (i % 6);
+                format!(
+                    "第{i}条剪贴板记录：这是用于模拟真实日常复制内容的较长文本片段，包含日志、路径 /var/log/app_{i}.log 以及业务描述。{}",
+                    "同步状态正常 checked_ok 剪贴板历史条目内容 ".repeat(repeat)
+                )
+            };
+            let pinyin = if i % 5 == 0 {
+                Some(format!("di{i}tiaojianqiebanjilu tongbuzhuangtaizhengchang"))
+            } else {
+                None
+            };
+            tx.execute(
+                "INSERT INTO clipboard_history (timestamp, data_type, content, content_pinyin, content_hash)
+                 VALUES ('2023-01-01 00:00:00', 'TEXT', ?, ?, ?)",
+                params![content, pinyin, format!("hr-{i}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    // 预热缓存，单独度量纯查询耗时。
+    let _ = db.fuzzy_candidates_snapshot().unwrap();
+    let start = std::time::Instant::now();
+    let hits = db
+        .fuzzy_search("authentcaton_c", HistoryFilter::All, 50)
+        .unwrap();
+    let elapsed = start.elapsed();
+    eprintln!(
+        "1 万条 100-500 字符中英混合候选模糊查询耗时: {elapsed:?}（命中 {} 条）",
+        hits.len()
+    );
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].content.contains("authentication_config"));
+}
+
+#[test]
 fn legacy_db_compatibility_smoke() {
     // CARGO_MANIFEST_DIR = <repo>/rust/core，向上两级即仓库根目录。
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
