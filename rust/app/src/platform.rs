@@ -47,51 +47,82 @@ impl WindowDiagnostics {
     }
 }
 
-/// 强制 `WS_EX_TOPMOST` / `WS_EX_TOOLWINDOW`，并把窗口定位到鼠标附近的工作区内。
 #[cfg(windows)]
-pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
-    use std::mem::size_of;
+struct CursorPlacement {
+    cursor: (i32, i32),
+    work_area: (i32, i32, i32, i32),
+    placed: (i32, i32),
+}
 
-    use windows::Win32::Foundation::{HWND, POINT, RECT};
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    };
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+/// 强制 `WS_EX_TOOLWINDOW` / `WS_EX_TOPMOST`、清除 `WS_EX_APPWINDOW` 与 `WS_CAPTION`，
+/// 并在样式发生变化或要求强制刷新时触发 `SWP_FRAMECHANGED`。
+#[cfg(windows)]
+fn enforce_shell_styles(
+    hwnd: windows::Win32::Foundation::HWND,
+    force_frame_refresh: bool,
+) -> std::io::Result<bool> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-        HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
-
-    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
 
     unsafe {
+        let mut changed = false;
+
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        // 工具窗口 + 置顶，并清掉 winit 设置的 WS_EX_APPWINDOW，避免被任务栏接纳。
-        let enforced = (ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) & !WS_EX_APPWINDOW.0;
-        if enforced != ex_style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, enforced as isize);
+        // 工具窗口 + 置顶，并清掉 winit 设置或重新加回的 WS_EX_APPWINDOW，避免被任务栏接纳。
+        let wanted_ex = (ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) & !WS_EX_APPWINDOW.0;
+        if wanted_ex != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted_ex as isize);
+            changed = true;
         }
 
         // 无边框窗口：确保不残留标题栏样式（WS_CAPTION = WS_BORDER | WS_DLGFRAME）。
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let style_without_caption = style & !(WS_CAPTION.0);
-        if style_without_caption != style {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style_without_caption as isize);
+        let wanted_style = style & !WS_CAPTION.0;
+        if wanted_style != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, wanted_style as isize);
+            changed = true;
         }
 
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        )
-        .map_err(io_error)?;
+        if changed || force_frame_refresh {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .map_err(io_error)?;
+        }
 
+        Ok(changed)
+    }
+}
+
+/// 将窗口定位到光标所在显示器的工作区内（居中、收敛），保持置顶且不激活。
+#[cfg(windows)]
+fn place_window_near_cursor<F>(
+    hwnd: windows::Win32::Foundation::HWND,
+    fallback_work_area: F,
+) -> std::io::Result<CursorPlacement>
+where
+    F: FnOnce() -> crate::placement::WorkArea,
+{
+    use std::mem::size_of;
+
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    unsafe {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).map_err(io_error)?;
         let width = rect.right - rect.left;
@@ -109,38 +140,65 @@ pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
         };
 
         let work_area = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            (
+            crate::placement::WorkArea::new(
                 info.rcWork.left,
                 info.rcWork.top,
                 info.rcWork.right - info.rcWork.left,
                 info.rcWork.bottom - info.rcWork.top,
             )
         } else {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
+            fallback_work_area()
         };
 
-        let (x, y) = crate::placement::compute_initial_position(
+        let placed = crate::placement::compute_initial_position(
             (cursor.x, cursor.y),
             (width, height),
-            crate::placement::WorkArea::new(work_area.0, work_area.1, work_area.2, work_area.3),
+            work_area,
         );
 
         SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            x,
-            y,
+            placed.0,
+            placed.1,
             0,
             0,
             SWP_NOSIZE | SWP_NOACTIVATE,
         )
         .map_err(io_error)?;
 
+        Ok(CursorPlacement {
+            cursor: (cursor.x, cursor.y),
+            work_area: (work_area.x, work_area.y, work_area.width, work_area.height),
+            placed,
+        })
+    }
+}
+
+/// 强制 `WS_EX_TOPMOST` / `WS_EX_TOOLWINDOW`，并把窗口定位到鼠标附近的工作区内。
+#[cfg(windows)]
+pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+
+    enforce_shell_styles(hwnd, true)?;
+
+    let placement = place_window_near_cursor(hwnd, || unsafe {
+        crate::placement::WorkArea::new(
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    })?;
+
+    unsafe {
         let mut final_rect = RECT::default();
         GetWindowRect(hwnd, &mut final_rect).map_err(io_error)?;
 
@@ -162,9 +220,9 @@ pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
             ),
             ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
             style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
-            cursor: (cursor.x, cursor.y),
-            work_area,
-            placed: (x, y),
+            cursor: placement.cursor,
+            work_area: placement.work_area,
+            placed: placement.placed,
             dpi: GetDpiForWindow(hwnd),
             taskbar_removed,
         })
@@ -178,52 +236,16 @@ pub fn apply_shell_behavior(hwnd: isize) -> std::io::Result<WindowDiagnostics> {
 #[cfg(windows)]
 pub fn ensure_window_flags(hwnd: isize) -> std::io::Result<bool> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    };
 
     let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-
-    unsafe {
-        let mut changed = false;
-
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        // winit 可能重新加回 WS_EX_APPWINDOW，这里一并清除。
-        let wanted_ex = (ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) & !WS_EX_APPWINDOW.0;
-        if wanted_ex != ex_style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted_ex as isize);
-            changed = true;
+    let changed = enforce_shell_styles(hwnd, false)?;
+    if changed {
+        // 样式被重置后任务栏可能需要重新移除。
+        if let Err(err) = remove_taskbar_entry(hwnd.0 as isize) {
+            eprintln!("[window] 重新应用后从任务栏移除窗口失败: {err}");
         }
-
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let wanted_style = style & !WS_CAPTION.0;
-        if wanted_style != style {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, wanted_style as isize);
-            changed = true;
-        }
-
-        if changed {
-            SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
-            .map_err(io_error)?;
-
-            // 样式被重置后任务栏可能需要重新移除。
-            if let Err(err) = remove_taskbar_entry(hwnd.0 as isize) {
-                eprintln!("[window] 重新应用后从任务栏移除窗口失败: {err}");
-            }
-        }
-
-        Ok(changed)
     }
+    Ok(changed)
 }
 
 /// `CoInitializeEx` 在 COM 已按其他套间模式初始化时返回的错误码，非致命。
@@ -283,64 +305,12 @@ fn io_error(err: windows::core::Error) -> std::io::Error {
 /// 供托盘、快捷键与第二实例唤起窗口时复用；尺寸沿用当前窗口矩形。
 #[cfg(windows)]
 pub fn position_near_cursor(hwnd: isize) -> std::io::Result<(i32, i32)> {
-    use std::mem::size_of;
-
-    use windows::Win32::Foundation::{HWND, POINT, RECT};
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
-    };
+    use windows::Win32::Foundation::HWND;
 
     let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-
-    unsafe {
-        let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).map_err(io_error)?;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor).map_err(io_error)?;
-
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT::default(),
-            rcWork: RECT::default(),
-            dwFlags: 0,
-        };
-        let work_area = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            crate::placement::WorkArea::new(
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right - info.rcWork.left,
-                info.rcWork.bottom - info.rcWork.top,
-            )
-        } else {
-            crate::placement::WorkArea::new(0, 0, 1920, 1040)
-        };
-
-        let (x, y) = crate::placement::compute_initial_position(
-            (cursor.x, cursor.y),
-            (width, height),
-            work_area,
-        );
-
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .map_err(io_error)?;
-
-        Ok((x, y))
-    }
+    let placement =
+        place_window_near_cursor(hwnd, || crate::placement::WorkArea::new(0, 0, 1920, 1040))?;
+    Ok(placement.placed)
 }
 
 /// 查询窗口当前是否可见（显示/隐藏状态机的真值）。
