@@ -17,7 +17,8 @@ pub use clipboard::{
     ImageCapture, MonitorError, TextCapture, default_reader, text_hash, text_preview,
 };
 pub use db::{
-    BackfillReport, Db, DbError, FuzzyCandidate, HistoryEntry, HistoryFilter,
+    BackfillReport, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES, Db, DbError,
+    FuzzyCandidate, HistoryEntry, HistoryFilter, PruneReport, RetentionPolicy,
     score_fuzzy_candidates,
 };
 pub use image::{

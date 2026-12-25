@@ -22,16 +22,21 @@ global-hotkey = "0.11.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pyclip-core.workspace = true
 raw-window-handle = "0.6.2"
-tray-icon = "0.24.2"
 
 [dev-dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3.27.0"
+
+[target."cfg(target_os = \"linux\")".dependencies]
+# 仅用于非 Windows 平台编译与运行单元测试（winit 在 Linux 上需要至少一个显示后端特性）。
+eframe = { version = "0.38.0", default-features = false, features = ["x11"] }
 
 [target."cfg(windows)".build-dependencies]
 # 仅 Windows 主机/目标用于嵌入应用图标与版本资源；失败时 build.rs 只告警不阻断构建。
 winres = "0.1.12"
 
 [target."cfg(windows)".dependencies]
+tray-icon = "0.24.2"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

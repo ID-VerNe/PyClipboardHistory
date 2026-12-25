@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::{MENU_QUIT, MENU_SHOW, SystemEvent, WindowController};
+use super::{MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SHOW, SystemEvent, WindowController};
 
 /// 单实例互斥量名称（会话内唯一，与 `--db` 无关）。
 const INSTANCE_MUTEX: PCWSTR = w!("Local\\PyClipboardHistory.Rust.SingleInstance");
@@ -161,12 +161,13 @@ pub struct TrayHandle {
     _icon: TrayIcon,
 }
 
-/// 创建托盘图标与 Show / Quit 菜单，并安装事件处理器。
+/// 创建托盘图标与 Show / Clear History / Quit 菜单，并安装事件处理器。
 pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, String> {
     let show = MenuItem::with_id(MENU_SHOW, "Show", true, None);
+    let clear_history = MenuItem::with_id(MENU_CLEAR_HISTORY, "Clear History", true, None);
     let separator = PredefinedMenuItem::separator();
     let quit = MenuItem::with_id(MENU_QUIT, "Quit", true, None);
-    let menu = Menu::with_items(&[&show, &separator, &quit])
+    let menu = Menu::with_items(&[&show, &clear_history, &separator, &quit])
         .map_err(|err| format!("创建托盘菜单失败: {err}"))?;
 
     let icon = load_icon()?;
@@ -198,6 +199,7 @@ pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, Str
 
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.as_ref() {
         MENU_SHOW => controller.push(SystemEvent::TrayActivate),
+        MENU_CLEAR_HISTORY => controller.push(SystemEvent::ClearHistory),
         MENU_QUIT => controller.push(SystemEvent::Quit),
         _ => {}
     }));

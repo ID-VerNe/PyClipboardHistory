@@ -33,6 +33,7 @@ pub const HOTKEY_ENV: &str = "PYCLIP_HOTKEY";
 
 /// 托盘菜单项 id。
 pub(crate) const MENU_SHOW: &str = "show";
+pub(crate) const MENU_CLEAR_HISTORY: &str = "clear_history";
 pub(crate) const MENU_QUIT: &str = "quit";
 
 /// 触发窗口行为的事件。
@@ -42,6 +43,8 @@ pub enum SystemEvent {
     HotkeyPressed,
     /// 托盘左键单击/双击，或菜单 Show。
     TrayActivate,
+    /// 托盘菜单 Clear History：唤起窗口并打开非收藏清空确认。
+    ClearHistory,
     /// 第二个实例请求唤起窗口。
     SecondInstance,
     /// 托盘菜单 Quit。
@@ -54,6 +57,7 @@ impl SystemEvent {
         match self {
             Self::HotkeyPressed => "全局快捷键",
             Self::TrayActivate => "托盘",
+            Self::ClearHistory => "托盘清空历史",
             Self::SecondInstance => "第二实例",
             Self::Quit => "托盘退出",
         }
@@ -73,6 +77,7 @@ pub fn plan_action(event: SystemEvent, visible: bool) -> SystemAction {
             }
         }
         SystemEvent::TrayActivate | SystemEvent::SecondInstance => SystemAction::ShowWindow,
+        SystemEvent::ClearHistory => SystemAction::ShowClearConfirm,
         SystemEvent::Quit => SystemAction::RequestClose,
     }
 }
@@ -82,6 +87,7 @@ pub fn plan_action(event: SystemEvent, visible: bool) -> SystemAction {
 pub enum SystemAction {
     ShowWindow,
     HideWindow,
+    ShowClearConfirm,
     RequestClose,
 }
 
@@ -311,7 +317,7 @@ impl SystemIntegration {
 
         let tray = match imp::install_tray(Arc::clone(&controller)) {
             Ok(handle) => {
-                println!("[tray] 托盘图标与菜单已创建（Show / Quit）");
+                println!("[tray] 托盘图标与菜单已创建（Show / Clear History / Quit）");
                 Some(handle)
             }
             Err(err) => {
@@ -485,6 +491,14 @@ mod tests {
         assert_eq!(
             plan_action(SystemEvent::SecondInstance, false),
             SystemAction::ShowWindow
+        );
+        assert_eq!(
+            plan_action(SystemEvent::ClearHistory, false),
+            SystemAction::ShowClearConfirm
+        );
+        assert_eq!(
+            plan_action(SystemEvent::ClearHistory, true),
+            SystemAction::ShowClearConfirm
         );
         assert_eq!(
             plan_action(SystemEvent::Quit, true),
