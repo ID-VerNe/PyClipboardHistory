@@ -21,8 +21,9 @@ pub use clipboard::{
     write_files_to_clipboard,
 };
 pub use db::{
-    BackfillReport, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES, Db, DbError,
-    FuzzyCandidate, HistoryEntry, HistoryFilter, PruneReport, RetentionPolicy,
+    BackfillReport, ClearMode, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES,
+    DEFAULT_MAX_IMAGE_STORAGE_MB, DEFAULT_PROTECT_FAVORITES, Db, DbError, FuzzyCandidate,
+    HistoryEntry, HistoryFilter, PruneReport, RetentionPolicy, StorageStats,
     score_fuzzy_candidates,
 };
 pub use image::{

@@ -173,6 +173,44 @@ impl ImageStore {
             }
         }
     }
+
+    /// 计算一条 IMAGE 记录关联的原图与缩略图占用的磁盘字节数（仅统计 images 目录内文件）。
+    pub fn entry_files_size(&self, content: Option<&str>, thumbnail: Option<&str>) -> u64 {
+        let mut total = 0u64;
+        for candidate in [content, thumbnail].into_iter().flatten() {
+            let path = Path::new(candidate);
+            if self.is_within_images(path) {
+                if let Ok(meta) = fs::metadata(path) {
+                    if meta.is_file() {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// 计算图片目录与缩略图目录中所有普通文件的总字节数。
+    pub fn total_storage_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for dir in [&self.images_dir, &self.thumbs_dir] {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_file() {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        total
+    }
 }
 
 /// 解码指定格式图片为 RGBA。

@@ -16,7 +16,7 @@ mod tests;
 pub use error::DbError;
 pub use models::{HistoryEntry, HistoryFilter};
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,14 +33,27 @@ use crate::search::{
 pub const DEFAULT_MAX_HISTORY_ENTRIES: usize = 500;
 /// 默认非收藏历史最大保留天数。
 pub const DEFAULT_MAX_HISTORY_AGE_DAYS: i64 = 30;
+/// 默认图片目录存储上限（MB）；0 表示不限制。
+pub const DEFAULT_MAX_IMAGE_STORAGE_MB: u64 = 0;
+/// 默认是否保护收藏条目免受自动清理。
+pub const DEFAULT_PROTECT_FAVORITES: bool = true;
 
-/// 历史保留策略（仅作用于非收藏条目，收藏条目始终保留）。
+const SETTING_MAX_ENTRIES: &str = "retention.max_entries";
+const SETTING_MAX_AGE_DAYS: &str = "retention.max_age_days";
+const SETTING_MAX_IMAGE_STORAGE_MB: &str = "retention.max_image_storage_mb";
+const SETTING_PROTECT_FAVORITES: &str = "retention.protect_favorites";
+
+/// 历史保留策略；任一数值上限设为 `0` 表示关闭该项规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionPolicy {
-    /// 非收藏条目最大保留条数。
+    /// 最大保留条数；`0` 表示不按条数限制。
     pub max_entries: usize,
-    /// 非收藏条目最大保留天数；<= 0 表示不按天数过期。
+    /// 最大保留天数；`<= 0` 表示不按天数过期。
     pub max_age_days: i64,
+    /// 图片目录最大占用（MB）；`0` 表示不按存储上限清理。
+    pub max_image_storage_mb: u64,
+    /// 是否保护收藏条目免受自动清理。
+    pub protect_favorites: bool,
 }
 
 impl Default for RetentionPolicy {
@@ -48,8 +61,147 @@ impl Default for RetentionPolicy {
         Self {
             max_entries: DEFAULT_MAX_HISTORY_ENTRIES,
             max_age_days: DEFAULT_MAX_HISTORY_AGE_DAYS,
+            max_image_storage_mb: DEFAULT_MAX_IMAGE_STORAGE_MB,
+            protect_favorites: DEFAULT_PROTECT_FAVORITES,
         }
     }
+}
+
+impl RetentionPolicy {
+    /// 序列化为 `app_settings` 键值对。
+    pub fn to_kv_pairs(self) -> [(&'static str, String); 4] {
+        [
+            (SETTING_MAX_ENTRIES, self.max_entries.to_string()),
+            (SETTING_MAX_AGE_DAYS, self.max_age_days.max(0).to_string()),
+            (
+                SETTING_MAX_IMAGE_STORAGE_MB,
+                self.max_image_storage_mb.to_string(),
+            ),
+            (
+                SETTING_PROTECT_FAVORITES,
+                if self.protect_favorites { "1" } else { "0" }.to_owned(),
+            ),
+        ]
+    }
+
+    /// 从 `app_settings` 键值对反序列化；缺失或非法字段回退为安全默认值。
+    pub fn from_kv_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut policy = Self::default();
+        for (key, raw_value) in pairs {
+            let value = raw_value.trim();
+            match key {
+                SETTING_MAX_ENTRIES => {
+                    if let Ok(parsed) = value.parse::<usize>() {
+                        policy.max_entries = parsed;
+                    }
+                }
+                SETTING_MAX_AGE_DAYS => {
+                    if let Ok(parsed) = value.parse::<i64>() {
+                        if parsed >= 0 {
+                            policy.max_age_days = parsed;
+                        }
+                    }
+                }
+                SETTING_MAX_IMAGE_STORAGE_MB => {
+                    if let Ok(parsed) = value.parse::<u64>() {
+                        policy.max_image_storage_mb = parsed;
+                    }
+                }
+                SETTING_PROTECT_FAVORITES => match value {
+                    "1" | "true" | "TRUE" => policy.protect_favorites = true,
+                    "0" | "false" | "FALSE" => policy.protect_favorites = false,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        policy
+    }
+
+    /// 校验并解析界面输入的保留策略文本；拒绝空白、负数或非法数字。
+    pub fn parse_inputs(
+        max_entries: &str,
+        max_age_days: &str,
+        max_image_storage_mb: &str,
+        protect_favorites: bool,
+    ) -> Result<Self, String> {
+        let max_entries = parse_non_negative_usize(max_entries, "最大保留条数")?;
+        let max_age_days = parse_non_negative_i64(max_age_days, "最大保留天数")?;
+        let max_image_storage_mb = parse_non_negative_u64(max_image_storage_mb, "图片存储上限")?;
+        Ok(Self {
+            max_entries,
+            max_age_days,
+            max_image_storage_mb,
+            protect_favorites,
+        })
+    }
+}
+
+fn parse_non_negative_usize(raw: &str, field: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field}不能为空（填 0 表示不限制）"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{field}不能为负数"));
+    }
+    trimmed
+        .parse::<usize>()
+        .map_err(|_| format!("{field}必须为非负整数"))
+}
+
+fn parse_non_negative_i64(raw: &str, field: &str) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field}不能为空（填 0 表示不限制）"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{field}不能为负数"));
+    }
+    let parsed = trimmed
+        .parse::<i64>()
+        .map_err(|_| format!("{field}必须为非负整数"))?;
+    if parsed > 36_500 {
+        return Err(format!("{field}不能超过 36500 天"));
+    }
+    Ok(parsed)
+}
+
+fn parse_non_negative_u64(raw: &str, field: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field}不能为空（填 0 表示不限制）"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{field}不能为负数"));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("{field}必须为非负整数"))
+}
+
+/// 分级批量清空模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearMode {
+    /// 清空所有非收藏记录（保留收藏条目）。
+    NonFavorites,
+    /// 清空早于指定天数的记录（`protect_favorites` 为 true 时保留收藏条目）。
+    OlderThanDays { days: i64, protect_favorites: bool },
+    /// 清空全部记录（包括收藏条目）。
+    AllIncludingFavorites,
+}
+
+/// 历史与图片目录的实时统计信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StorageStats {
+    /// 历史记录总条数。
+    pub total_entries: usize,
+    /// 收藏记录条数。
+    pub favorite_entries: usize,
+    /// 图片记录条数。
+    pub image_entries: usize,
+    /// 图片及缩略图目录总字节数。
+    pub image_dir_bytes: u64,
 }
 
 /// 自动清理结果。
@@ -79,6 +231,10 @@ CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_history(content_hash);
 CREATE INDEX IF NOT EXISTS idx_timestamp_desc ON clipboard_history(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_favorite_ts ON clipboard_history(is_favorite, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_type_ts ON clipboard_history(data_type, timestamp DESC);
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 "#;
 
 /// 旧版本遗留的低基数单列索引（只删索引，不动数据）。
@@ -132,6 +288,9 @@ const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview,
 
 /// IMAGE 记录的路径对：`(content, thumbnail_path)`。
 pub type ImagePathPair = (Option<String>, Option<String>);
+
+/// 待清理候选行：`(id, data_type, content, thumbnail_path)`。
+type PruneCandidate = (i64, String, String, Option<String>);
 
 /// 模糊兜底的候选行：已转小写的正文、全拼与备注及其 64 位字符存在位图。
 #[derive(Debug, Clone)]
@@ -266,6 +425,8 @@ pub struct Db {
     path: PathBuf,
     /// 模糊兜底候选缓存；使用 `Arc` 支持无锁快照扫描，写入时按需写时复制。
     fuzzy_cache: RefCell<Option<Arc<Vec<FuzzyCandidate>>>>,
+    /// 当前生效的保留策略（启动时从 `app_settings` 加载，保存时同步更新）。
+    retention_policy: Cell<RetentionPolicy>,
 }
 
 impl Db {
@@ -301,6 +462,7 @@ impl Db {
             conn,
             path,
             fuzzy_cache: RefCell::new(None),
+            retention_policy: Cell::new(RetentionPolicy::default()),
         };
         db.init()?;
         Ok(db)
@@ -321,7 +483,72 @@ impl Db {
         if self.fts_health_check()? {
             self.rebuild_fts()?;
         }
+        let _ = self.load_retention_policy_from_db()?;
         Ok(())
+    }
+
+    /// 从 `app_settings` 读取保留策略并刷新内存缓存。
+    fn load_retention_policy_from_db(&self) -> Result<RetentionPolicy, DbError> {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT key, value FROM app_settings WHERE key LIKE 'retention.%'")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in rows {
+                pairs.push(row?);
+            }
+        }
+        let policy =
+            RetentionPolicy::from_kv_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        self.retention_policy.set(policy);
+        Ok(policy)
+    }
+
+    /// 获取当前持久化的保留策略（不存在配置时返回默认值）。
+    pub fn get_retention_policy(&self) -> Result<RetentionPolicy, DbError> {
+        self.load_retention_policy_from_db()
+    }
+
+    /// 持久化保存保留策略到 `app_settings` 表，并更新内存缓存。
+    pub fn set_retention_policy(&self, mut policy: RetentionPolicy) -> Result<(), DbError> {
+        if policy.max_age_days < 0 {
+            policy.max_age_days = 0;
+        }
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )?;
+                for (key, value) in policy.to_kv_pairs() {
+                    stmt.execute(params![key, value])?;
+                }
+            }
+            tx.commit()?;
+        }
+        self.retention_policy.set(policy);
+        self.invalidate_fuzzy_cache();
+        Ok(())
+    }
+
+    /// 统计当前历史记录数与图片目录磁盘占用。
+    pub fn storage_stats(&self, store: &ImageStore) -> Result<StorageStats, DbError> {
+        let (total, favorites, images): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN is_favorite != 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN data_type = 'IMAGE' THEN 1 ELSE 0 END), 0)
+             FROM clipboard_history",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(StorageStats {
+            total_entries: usize::try_from(total.max(0)).unwrap_or(0),
+            favorite_entries: usize::try_from(favorites.max(0)).unwrap_or(0),
+            image_entries: usize::try_from(images.max(0)).unwrap_or(0),
+            image_dir_bytes: store.total_storage_bytes(),
+        })
     }
 
     /// 只做加法式兼容：补齐缺失的列，绝不 DROP。
@@ -776,80 +1003,207 @@ impl Db {
             );
         }
         let store = ImageStore::from_db_path(&self.path);
+        let policy = self.retention_policy.get();
+        // 图片目录存储上限只在写入 IMAGE 时复核：文本捕获无需全表扫描图片并逐文件取大小。
+        let max_image_storage_mb = if data_type == "IMAGE" {
+            policy.max_image_storage_mb
+        } else {
+            0
+        };
         self.prune_history_with_policy(
             &store,
             RetentionPolicy {
-                max_entries: DEFAULT_MAX_HISTORY_ENTRIES,
+                max_entries: policy.max_entries,
                 max_age_days: 0,
+                max_image_storage_mb,
+                protect_favorites: policy.protect_favorites,
             },
         )?;
         Ok(id)
     }
 
-    /// 按默认保留策略（500 条 / 30 天）清理非收藏历史并删除关联图片文件。
+    /// 按当前持久化的保留策略清理历史并删除关联图片文件。
     pub fn prune_history(&self, store: &ImageStore) -> Result<PruneReport, DbError> {
-        self.prune_history_with_policy(store, RetentionPolicy::default())
+        self.prune_history_with_policy(store, self.retention_policy.get())
     }
 
-    /// 按指定保留策略清理非收藏历史：收藏条目始终保留，先删图片文件再删数据库行。
+    /// 按指定保留策略清理历史：依次执行天数过期、条数上限、图片目录存储上限；
+    /// 任一规则设为 `0` 时跳过该规则；先删图片文件再删数据库行，并在删除后使模糊缓存失效。
     pub fn prune_history_with_policy(
         &self,
         store: &ImageStore,
         policy: RetentionPolicy,
     ) -> Result<PruneReport, DbError> {
-        let mut candidates: Vec<(i64, String, String, Option<String>)> = Vec::new();
-        {
+        let mut total = PruneReport::default();
+
+        // 1. 按最大保留天数与最大保留条数清理。
+        let candidates = self.select_age_and_count_prune_candidates(policy)?;
+        if !candidates.is_empty() {
+            let report = self.delete_candidate_rows(store, &candidates)?;
+            total.removed += report.removed;
+            total.images_removed += report.images_removed;
+        }
+
+        // 2. 按图片目录存储上限清理（从最旧的符合条件图片开始淘汰）。
+        if policy.max_image_storage_mb > 0 {
+            let max_bytes = policy.max_image_storage_mb.saturating_mul(1024 * 1024);
+            let report =
+                self.prune_image_storage_bytes(store, max_bytes, policy.protect_favorites)?;
+            total.removed += report.removed;
+            total.images_removed += report.images_removed;
+        }
+
+        if total.removed > 0 {
+            self.invalidate_fuzzy_cache();
+        }
+
+        Ok(total)
+    }
+
+    /// 查询因超过保留天数或超出最大条数需要删除的候选行。
+    fn select_age_and_count_prune_candidates(
+        &self,
+        policy: RetentionPolicy,
+    ) -> Result<Vec<PruneCandidate>, DbError> {
+        let fav_filter = if policy.protect_favorites {
+            "is_favorite = 0"
+        } else {
+            "1 = 1"
+        };
+        let has_age = policy.max_age_days > 0;
+        let has_count = policy.max_entries > 0;
+        if !has_age && !has_count {
+            return Ok(Vec::new());
+        }
+
+        let mut candidates: Vec<PruneCandidate> = Vec::new();
+        if has_age && has_count {
+            let age_modifier = format!("-{} days", policy.max_age_days);
             let max_entries = i64::try_from(policy.max_entries).unwrap_or(i64::MAX);
-            if policy.max_age_days > 0 {
-                let age_modifier = format!("-{} days", policy.max_age_days);
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, data_type, content, thumbnail_path
-                     FROM clipboard_history
-                     WHERE is_favorite = 0
-                       AND (
-                         (timestamp IS NOT NULL AND timestamp < datetime('now', ?1))
-                         OR id IN (
-                           SELECT id FROM clipboard_history
-                           WHERE is_favorite = 0
-                             AND (timestamp IS NULL OR timestamp >= datetime('now', ?1))
-                           ORDER BY timestamp DESC, id DESC
-                           LIMIT -1 OFFSET ?2
-                         )
-                       )",
-                )?;
-                let rows = stmt.query_map(params![age_modifier, max_entries], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?;
-                for row in rows {
-                    candidates.push(row?);
-                }
-            } else {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, data_type, content, thumbnail_path
-                     FROM clipboard_history
-                     WHERE is_favorite = 0
-                       AND id IN (
-                         SELECT id FROM clipboard_history
-                         WHERE is_favorite = 0
-                         ORDER BY timestamp DESC, id DESC
-                         LIMIT -1 OFFSET ?1
-                       )",
-                )?;
-                let rows = stmt.query_map(params![max_entries], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?;
-                for row in rows {
-                    candidates.push(row?);
-                }
+            let sql = format!(
+                "SELECT id, data_type, content, thumbnail_path
+                 FROM clipboard_history
+                 WHERE {fav_filter}
+                   AND (
+                     (timestamp IS NOT NULL AND timestamp < datetime('now', ?1))
+                     OR id IN (
+                       SELECT id FROM clipboard_history
+                       WHERE {fav_filter}
+                         AND (timestamp IS NULL OR timestamp >= datetime('now', ?1))
+                       ORDER BY timestamp DESC, id DESC
+                       LIMIT -1 OFFSET ?2
+                     )
+                   )"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![age_modifier, max_entries], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        } else if has_age {
+            let age_modifier = format!("-{} days", policy.max_age_days);
+            let sql = format!(
+                "SELECT id, data_type, content, thumbnail_path
+                 FROM clipboard_history
+                 WHERE {fav_filter}
+                   AND timestamp IS NOT NULL
+                   AND timestamp < datetime('now', ?1)"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![age_modifier], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        } else {
+            let max_entries = i64::try_from(policy.max_entries).unwrap_or(i64::MAX);
+            let sql = format!(
+                "SELECT id, data_type, content, thumbnail_path
+                 FROM clipboard_history
+                 WHERE {fav_filter}
+                   AND id IN (
+                     SELECT id FROM clipboard_history
+                     WHERE {fav_filter}
+                     ORDER BY timestamp DESC, id DESC
+                     LIMIT -1 OFFSET ?1
+                   )"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![max_entries], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// 按图片磁盘总字节数上限从最旧图片开始淘汰（受保护收藏图片不删除）。
+    fn prune_image_storage_bytes(
+        &self,
+        store: &ImageStore,
+        max_bytes: u64,
+        protect_favorites: bool,
+    ) -> Result<PruneReport, DbError> {
+        let mut image_rows: Vec<(i64, String, Option<String>, bool, u64)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, content, thumbnail_path, is_favorite
+                 FROM clipboard_history
+                 WHERE data_type = 'IMAGE'
+                 ORDER BY timestamp ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let content: String = row.get(1)?;
+                let thumbnail_path: Option<String> = row.get(2)?;
+                let is_favorite: i64 = row.get(3)?;
+                Ok((id, content, thumbnail_path, is_favorite != 0))
+            })?;
+            for row in rows {
+                let (id, content, thumbnail_path, is_favorite) = row?;
+                let bytes = store.entry_files_size(Some(&content), thumbnail_path.as_deref());
+                image_rows.push((id, content, thumbnail_path, is_favorite, bytes));
             }
         }
 
-        if candidates.is_empty() {
+        let mut total_bytes: u64 = image_rows
+            .iter()
+            .fold(0u64, |acc, (_, _, _, _, size)| acc.saturating_add(*size));
+        if total_bytes <= max_bytes {
             return Ok(PruneReport::default());
         }
 
+        let mut to_delete: Vec<PruneCandidate> = Vec::new();
+        for (id, content, thumbnail_path, is_favorite, size) in image_rows {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if protect_favorites && is_favorite {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_sub(size);
+            to_delete.push((id, "IMAGE".to_owned(), content, thumbnail_path));
+        }
+
+        if to_delete.is_empty() {
+            return Ok(PruneReport::default());
+        }
+        self.delete_candidate_rows(store, &to_delete)
+    }
+
+    /// 先删关联图片文件，再在事务中批量删除候选数据库行。
+    fn delete_candidate_rows(
+        &self,
+        store: &ImageStore,
+        candidates: &[PruneCandidate],
+    ) -> Result<PruneReport, DbError> {
         let mut images_removed = 0usize;
-        for (_, data_type, content, thumbnail_path) in &candidates {
+        for (_, data_type, content, thumbnail_path) in candidates {
             if data_type == "IMAGE" {
                 // 先删原图与缩略图（单文件删除失败容忍），再删 DB 行。
                 store.remove_entry_files(Some(content), thumbnail_path.as_deref());
@@ -862,21 +1216,91 @@ impl Db {
             let tx = self.conn.unchecked_transaction()?;
             {
                 let mut stmt = tx.prepare("DELETE FROM clipboard_history WHERE id = ?")?;
-                for (id, _, _, _) in &candidates {
+                for (id, _, _, _) in candidates {
                     removed += stmt.execute([id])?;
                 }
             }
             tx.commit()?;
         }
 
-        if removed > 0 {
-            self.invalidate_fuzzy_cache();
-        }
-
         Ok(PruneReport {
             removed,
             images_removed,
         })
+    }
+
+    /// 分级批量清空历史记录：删除匹配行及其图片文件，并在删除后使模糊缓存失效。
+    pub fn clear_history(&self, store: &ImageStore, mode: ClearMode) -> Result<usize, DbError> {
+        match mode {
+            ClearMode::NonFavorites => self.clear_non_favorites(store),
+            ClearMode::OlderThanDays {
+                days,
+                protect_favorites,
+            } => {
+                if days <= 0 {
+                    return Ok(0);
+                }
+                let age_modifier = format!("-{days} days");
+                let fav_clause = if protect_favorites {
+                    "AND is_favorite = 0"
+                } else {
+                    ""
+                };
+                let mut image_rows: Vec<(String, Option<String>)> = Vec::new();
+                {
+                    let sql = format!(
+                        "SELECT content, thumbnail_path
+                         FROM clipboard_history
+                         WHERE data_type = 'IMAGE'
+                           AND timestamp IS NOT NULL
+                           AND timestamp < datetime('now', ?1)
+                           {fav_clause}"
+                    );
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows = stmt
+                        .query_map(params![age_modifier], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    for row in rows {
+                        image_rows.push(row?);
+                    }
+                }
+                for (content, thumbnail_path) in &image_rows {
+                    store.remove_entry_files(Some(content), thumbnail_path.as_deref());
+                }
+                let delete_sql = format!(
+                    "DELETE FROM clipboard_history
+                     WHERE timestamp IS NOT NULL
+                       AND timestamp < datetime('now', ?1)
+                       {fav_clause}"
+                );
+                let removed = self.conn.execute(&delete_sql, params![age_modifier])?;
+                if removed > 0 {
+                    self.invalidate_fuzzy_cache();
+                }
+                Ok(removed)
+            }
+            ClearMode::AllIncludingFavorites => {
+                let mut image_rows: Vec<(String, Option<String>)> = Vec::new();
+                {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT content, thumbnail_path
+                         FROM clipboard_history
+                         WHERE data_type = 'IMAGE'",
+                    )?;
+                    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    for row in rows {
+                        image_rows.push(row?);
+                    }
+                }
+                for (content, thumbnail_path) in &image_rows {
+                    store.remove_entry_files(Some(content), thumbnail_path.as_deref());
+                }
+                let removed = self.conn.execute("DELETE FROM clipboard_history", [])?;
+                if removed > 0 {
+                    self.invalidate_fuzzy_cache();
+                }
+                Ok(removed)
+            }
+        }
     }
 
     /// 批量清空所有非收藏记录：保留收藏条目，先删图片原图与缩略图再删数据库行。

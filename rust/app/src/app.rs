@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Stroke, Vec2, pos2};
 use pyclip_core::{
-    CaptureEvent, ExistingPathsSplit, HistoryEntry, file_display_name, parse_file_paths,
-    partition_existing_paths,
+    CaptureEvent, ClearMode, ExistingPathsSplit, HistoryEntry, RetentionPolicy, StorageStats,
+    file_display_name, parse_file_paths, partition_existing_paths,
 };
 
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
@@ -200,6 +200,98 @@ enum UpdateBannerAction {
     Install { installer: PathBuf, version: String },
 }
 
+/// 分级批量清空的界面档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ClearTier {
+    #[default]
+    NonFavorites,
+    OlderThanDays,
+    AllIncludingFavorites,
+}
+
+/// “按天数清空”提供的常用时间窗口（天）。
+const CLEAR_AGE_PRESETS: [i64; 4] = [7, 14, 30, 90];
+
+impl ClearTier {
+    const ALL: [ClearTier; 3] = [
+        ClearTier::NonFavorites,
+        ClearTier::OlderThanDays,
+        ClearTier::AllIncludingFavorites,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ClearTier::NonFavorites => "清空非收藏",
+            ClearTier::OlderThanDays => "按天数清空",
+            ClearTier::AllIncludingFavorites => "全部（含收藏）",
+        }
+    }
+
+    fn to_clear_mode(self, age_days: i64) -> ClearMode {
+        match self {
+            ClearTier::NonFavorites => ClearMode::NonFavorites,
+            ClearTier::OlderThanDays => ClearMode::OlderThanDays {
+                days: age_days.max(1),
+                protect_favorites: true,
+            },
+            ClearTier::AllIncludingFavorites => ClearMode::AllIncludingFavorites,
+        }
+    }
+
+    fn confirm_message(self, age_days: i64) -> String {
+        match self {
+            ClearTier::NonFavorites => {
+                "将删除所有非收藏记录及关联图片，收藏条目将被保留。".to_owned()
+            }
+            ClearTier::OlderThanDays => {
+                format!("将删除超过 {age_days} 天的非收藏记录及关联图片，收藏条目将被保留。")
+            }
+            ClearTier::AllIncludingFavorites => {
+                "危险操作：将永久删除全部历史记录（包括收藏条目）及所有关联图片，无法撤销！"
+                    .to_owned()
+            }
+        }
+    }
+
+    fn confirm_button_label(self) -> &'static str {
+        match self {
+            ClearTier::AllIncludingFavorites => "确认清空全部（含收藏）",
+            ClearTier::NonFavorites | ClearTier::OlderThanDays => "确认清空",
+        }
+    }
+}
+
+/// 设置面板中的可编辑保留策略表单（保存前做严格数值校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetentionForm {
+    max_entries: String,
+    max_age_days: String,
+    max_image_storage_mb: String,
+    protect_favorites: bool,
+    validation_error: Option<String>,
+}
+
+impl RetentionForm {
+    fn from_policy(policy: RetentionPolicy) -> Self {
+        Self {
+            max_entries: policy.max_entries.to_string(),
+            max_age_days: policy.max_age_days.max(0).to_string(),
+            max_image_storage_mb: policy.max_image_storage_mb.to_string(),
+            protect_favorites: policy.protect_favorites,
+            validation_error: None,
+        }
+    }
+
+    fn validate(&self) -> Result<RetentionPolicy, String> {
+        RetentionPolicy::parse_inputs(
+            &self.max_entries,
+            &self.max_age_days,
+            &self.max_image_storage_mb,
+            self.protect_favorites,
+        )
+    }
+}
+
 /// GUI 应用状态。
 pub struct PyClipApp {
     db_path: Option<PathBuf>,
@@ -251,10 +343,26 @@ pub struct PyClipApp {
     clear_confirm_open: bool,
     /// 托盘“Clear History”触发显示窗口时，跨过首帧焦点切换保留确认条展开。
     pending_clear_confirm: bool,
+    /// 当前选中的分级批量清空档位。
+    clear_tier: ClearTier,
+    /// “按天数清空”档位选中的天数。
+    clear_age_days: i64,
     /// 后台正在执行批量清空，防止重复提交。
     clearing_history: bool,
     /// 应用内条目编辑浮层状态（打开时阻止列表快捷键与失焦隐藏）。
     editor: Option<ClipEditorState>,
+    /// 内联保留策略与存储设置页是否展开（留在主窗口内，避免失焦自动隐藏）。
+    settings_open: bool,
+    /// 托盘“Settings...”触发显示窗口时，跨过首帧焦点切换保留设置页展开。
+    pending_settings_open: bool,
+    /// 后台正在保存保留策略并执行清理。
+    saving_retention: bool,
+    /// 最近一次从数据库加载/保存的保留策略。
+    retention_policy: RetentionPolicy,
+    /// 设置页中的编辑表单状态。
+    retention_form: RetentionForm,
+    /// 最近一次从数据库与图片目录汇总的实时统计。
+    storage_stats: Option<StorageStats>,
     pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
@@ -328,8 +436,16 @@ impl PyClipApp {
             notice: None,
             clear_confirm_open: false,
             pending_clear_confirm: false,
+            clear_tier: ClearTier::NonFavorites,
+            clear_age_days: 30,
             clearing_history: false,
             editor: None,
+            settings_open: false,
+            pending_settings_open: false,
+            saving_retention: false,
+            retention_policy: RetentionPolicy::default(),
+            retention_form: RetentionForm::from_policy(RetentionPolicy::default()),
+            storage_stats: None,
             pending_delete: None,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
             updater: {
@@ -387,6 +503,7 @@ impl PyClipApp {
                 self.query.clear();
                 self.debounce.reset();
                 self.reload_first(true);
+                self.request_retention_state();
             }
             Err(err) => {
                 eprintln!("[db] 打开数据库失败 {}: {err}", path.display());
@@ -557,19 +674,79 @@ impl PyClipApp {
                     }
                 }
             },
-            AppEvent::HistoryCleared { result } => {
-                self.clearing_history = false;
+            AppEvent::RetentionStateLoaded { result } => match result {
+                Ok((policy, stats)) => {
+                    self.retention_policy = policy;
+                    if !self.settings_open {
+                        self.retention_form = RetentionForm::from_policy(policy);
+                    }
+                    self.storage_stats = Some(stats);
+                }
+                Err(message) => {
+                    eprintln!("[retention] 读取保留策略与统计失败: {message}");
+                }
+            },
+            AppEvent::RetentionPolicySaved { result } => {
+                self.saving_retention = false;
                 match result {
-                    Ok(removed) => {
+                    Ok((policy, report, stats)) => {
+                        self.retention_policy = policy;
+                        self.retention_form = RetentionForm::from_policy(policy);
+                        self.storage_stats = Some(stats);
                         self.reload_first(true);
-                        if removed > 0 {
+                        if report.removed > 0 {
                             self.set_info_notice(format!(
-                                "已清空 {removed} 条非收藏记录（收藏已保留）"
+                                "保留策略已保存，已自动清理 {} 条记录（含 {} 张图片）",
+                                report.removed, report.images_removed
                             ));
                         } else {
-                            self.set_info_notice("没有可清空的非收藏记录（收藏已保留）");
+                            self.set_info_notice("保留策略已保存并生效");
                         }
-                        println!("[clear] 批量清空非收藏历史完成：删除 {removed} 条");
+                        println!(
+                            "[retention] 保留策略已保存：max_entries={} max_age_days={} max_image_storage_mb={} protect_favorites={}，清理 {} 条",
+                            policy.max_entries,
+                            policy.max_age_days,
+                            policy.max_image_storage_mb,
+                            policy.protect_favorites,
+                            report.removed
+                        );
+                    }
+                    Err(message) => {
+                        self.set_notice(format!("保存保留策略失败：{message}"));
+                    }
+                }
+            }
+            AppEvent::BulkCleared { mode, result } => {
+                self.clearing_history = false;
+                match result {
+                    Ok((removed, stats)) => {
+                        self.storage_stats = Some(stats);
+                        self.reload_first(true);
+                        let summary = match mode {
+                            ClearMode::NonFavorites => {
+                                if removed > 0 {
+                                    format!("已清空 {removed} 条非收藏记录（收藏已保留）")
+                                } else {
+                                    "没有可清空的非收藏记录（收藏已保留）".to_owned()
+                                }
+                            }
+                            ClearMode::OlderThanDays { days, .. } => {
+                                if removed > 0 {
+                                    format!("已清空 {removed} 条超过 {days} 天的记录（收藏已保留）")
+                                } else {
+                                    format!("没有超过 {days} 天的可清空记录（收藏已保留）")
+                                }
+                            }
+                            ClearMode::AllIncludingFavorites => {
+                                if removed > 0 {
+                                    format!("已清空全部 {removed} 条历史记录（含收藏）")
+                                } else {
+                                    "历史记录已为空".to_owned()
+                                }
+                            }
+                        };
+                        self.set_info_notice(summary);
+                        println!("[clear] 分级批量清空完成（{mode:?}）：删除 {removed} 条");
                     }
                     Err(message) => {
                         self.set_notice(format!("清空历史失败：{message}"));
@@ -639,6 +816,11 @@ impl PyClipApp {
         self.notice = None;
         self.editor = None;
         self.clear_confirm_open = std::mem::take(&mut self.pending_clear_confirm);
+        self.settings_open = std::mem::take(&mut self.pending_settings_open);
+        if self.settings_open {
+            self.retention_form = RetentionForm::from_policy(self.retention_policy);
+            self.request_retention_state();
+        }
         self.reload_first(false);
         println!("[list] 窗口重新显示：已重置搜索/筛选并刷新第一页");
     }
@@ -727,6 +909,55 @@ impl PyClipApp {
         }
     }
 
+    /// 异步请求最新的保留策略与存储占用统计。
+    fn request_retention_state(&self) {
+        if let Some(session) = self.session.as_ref() {
+            let _ = session.send(DbRequest::LoadRetentionState);
+        }
+    }
+
+    /// 打开内联设置页并刷新统计信息。
+    fn open_settings(&mut self) {
+        self.clear_confirm_open = false;
+        self.pending_clear_confirm = false;
+        self.settings_open = true;
+        self.retention_form = RetentionForm::from_policy(self.retention_policy);
+        self.request_retention_state();
+    }
+
+    /// 关闭内联设置页并返回历史列表。
+    fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.pending_settings_open = false;
+        self.retention_form.validation_error = None;
+        self.pending_focus = true;
+    }
+
+    /// 校验设置表单并提交到后台保存与立即清理。
+    fn submit_retention_form(&mut self) {
+        if self.saving_retention {
+            return;
+        }
+        let policy = match self.retention_form.validate() {
+            Ok(policy) => policy,
+            Err(message) => {
+                self.retention_form.validation_error = Some(message);
+                return;
+            }
+        };
+        self.retention_form.validation_error = None;
+        self.commit_pending_delete(false);
+        let Some(session) = self.session.as_ref() else {
+            self.set_notice("数据库尚未打开，无法保存保留策略");
+            return;
+        };
+        self.saving_retention = true;
+        if let Err(err) = session.send(DbRequest::SaveRetentionPolicy { policy }) {
+            self.saving_retention = false;
+            self.set_notice(format!("保存保留策略失败：{err}"));
+        }
+    }
+
     fn set_notice(&mut self, text: impl Into<String>) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -759,8 +990,8 @@ impl PyClipApp {
             .spawn_check(ctx.clone(), CheckTrigger::Manual, false);
     }
 
-    /// 提交后台批量清空非收藏记录请求。
-    fn request_clear_non_favorites(&mut self) {
+    /// 提交后台分级批量清空请求。
+    fn request_bulk_clear(&mut self, mode: ClearMode) {
         if self.clearing_history {
             return;
         }
@@ -773,7 +1004,7 @@ impl PyClipApp {
             return;
         };
         self.clearing_history = true;
-        if let Err(err) = session.send(DbRequest::ClearNonFavorites) {
+        if let Err(err) = session.send(DbRequest::BulkClear { mode }) {
             self.clearing_history = false;
             self.set_notice(format!("清空历史失败：{err}"));
         }
@@ -913,6 +1144,7 @@ impl PyClipApp {
             was_focused,
             shown,
             open_clear_confirm,
+            open_settings,
             hid,
             toggle_pause,
             check_updates,
@@ -929,6 +1161,7 @@ impl PyClipApp {
             let mut visible = was_visible;
             let mut shown = false;
             let mut open_clear_confirm = false;
+            let mut open_settings = false;
             let mut hid = false;
             let mut toggle_pause = false;
             let mut check_updates = false;
@@ -944,6 +1177,14 @@ impl PyClipApp {
                         visible = true;
                         shown = true;
                         open_clear_confirm = true;
+                        open_settings = false;
+                    }
+                    SystemAction::ShowSettings => {
+                        system.show_window(event.label());
+                        visible = true;
+                        shown = true;
+                        open_settings = true;
+                        open_clear_confirm = false;
                     }
                     SystemAction::HideWindow => {
                         system.hide_window(event.label());
@@ -968,6 +1209,7 @@ impl PyClipApp {
                 was_focused,
                 shown,
                 open_clear_confirm,
+                open_settings,
                 hid,
                 toggle_pause,
                 check_updates,
@@ -980,11 +1222,17 @@ impl PyClipApp {
         if hid {
             self.commit_pending_delete(false);
         }
-        if open_clear_confirm {
+        if open_settings {
+            self.open_settings();
+            self.pending_settings_open = true;
+        } else if open_clear_confirm {
+            self.settings_open = false;
+            self.pending_settings_open = false;
             self.clear_confirm_open = true;
             self.pending_clear_confirm = true;
         } else if shown {
             self.pending_clear_confirm = false;
+            self.pending_settings_open = false;
         }
         if check_updates {
             self.spawn_manual_update_check(ctx);
@@ -1173,6 +1421,10 @@ impl PyClipApp {
         if escape_pressed && self.clear_confirm_open {
             self.clear_confirm_open = false;
             self.pending_clear_confirm = false;
+            return;
+        } else if escape_pressed && self.settings_open {
+            self.close_settings();
+            return;
         } else if escape_hides_window(self.auto_hide, escape_pressed) {
             // Esc 只在自动隐藏模式下隐藏窗口；`--no-auto-hide` 用于调试/常驻可见，不应被 Esc 关闭。
             self.hide_window(ctx);
@@ -1196,6 +1448,10 @@ impl PyClipApp {
             return;
         }
 
+        if self.settings_open {
+            // 设置页包含多个数值输入框，期间不拦截列表导航与快捷回贴按键。
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.pending_focus = true;
             return;
@@ -1496,7 +1752,7 @@ impl PyClipApp {
         }
     }
 
-    fn render_header(&self, ui: &mut egui::Ui, palette: &Palette) {
+    fn render_header(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("剪贴板历史")
@@ -1504,8 +1760,35 @@ impl PyClipApp {
                     .strong()
                     .color(palette.text),
             );
-            if self.capture_paused {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.session.is_some() {
+                    let (label, fill, text_color, border) = if self.settings_open {
+                        ("返回", palette.accent, palette.on_accent, palette.accent)
+                    } else {
+                        ("设置", palette.card, palette.text, palette.border)
+                    };
+                    let btn = ui
+                        .add(
+                            egui::Button::new(RichText::new(label).size(11.5).color(text_color))
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(8.0)
+                                .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .on_hover_text(if self.settings_open {
+                            "返回历史列表 (Esc)"
+                        } else {
+                            "保留策略、存储统计与批量清理"
+                        });
+                    if btn.clicked() {
+                        if self.settings_open {
+                            self.close_settings();
+                        } else {
+                            self.open_settings();
+                        }
+                    }
+                }
+                if self.capture_paused {
                     egui::Frame::NONE
                         .fill(palette.warning_bg)
                         .stroke(Stroke::new(1.0, palette.warning_text))
@@ -1519,8 +1802,8 @@ impl PyClipApp {
                                     .color(palette.warning_text),
                             );
                         });
-                });
-            }
+                }
+            });
         });
         let (hotkey, registered) = match self.system.as_ref() {
             Some(system) => (system.hotkey_label(), system.hotkey_registered()),
@@ -1939,15 +2222,227 @@ impl PyClipApp {
             return;
         }
         ui.add_space(6.0);
-        if let Some(action) = render_clear_confirm_bar(ui, palette, self.clearing_history) {
+        if let Some(action) = render_tiered_clear_panel(
+            ui,
+            palette,
+            &mut self.clear_tier,
+            &mut self.clear_age_days,
+            self.clearing_history,
+        ) {
             match action {
-                ClearConfirmAction::Confirm => self.request_clear_non_favorites(),
+                ClearConfirmAction::Confirm => {
+                    let mode = self.clear_tier.to_clear_mode(self.clear_age_days);
+                    self.request_bulk_clear(mode);
+                }
                 ClearConfirmAction::Cancel => {
                     self.clear_confirm_open = false;
                     self.pending_clear_confirm = false;
                 }
             }
         }
+    }
+
+    /// 内联设置页：实时存储汇总、保留策略配置与分级批量清空。
+    fn render_settings_view(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        self.render_notice(ui, palette);
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("settings-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // 1. 实时存储汇总卡片。
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("存储概览")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if action_button(ui, "刷新", palette, palette.muted).clicked()
+                                    {
+                                        self.request_retention_state();
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        match self.storage_stats {
+                            Some(stats) => {
+                                let non_fav =
+                                    stats.total_entries.saturating_sub(stats.favorite_entries);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "总记录：{} 条（非收藏 {} · 收藏 {}）",
+                                        stats.total_entries, non_fav, stats.favorite_entries
+                                    ))
+                                    .size(12.0)
+                                    .color(palette.text),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "图片记录：{} 张 · 图片目录占用：{}",
+                                        stats.image_entries,
+                                        format_bytes(stats.image_dir_bytes)
+                                    ))
+                                    .size(12.0)
+                                    .color(palette.muted),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("正在统计历史记录与图片占用…")
+                                        .size(12.0)
+                                        .color(palette.muted),
+                                );
+                            }
+                        }
+                    });
+
+                ui.add_space(10.0);
+
+                // 2. 自动保留策略配置卡片。
+                let mut save_clicked = false;
+                let mut reset_clicked = false;
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("自动保留策略")
+                                .size(13.0)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "任一数值填 0 表示关闭该项限制；保存后将在后台立即执行一次清理。",
+                            )
+                            .size(11.0)
+                            .color(palette.muted),
+                        );
+                        ui.add_space(8.0);
+
+                        render_number_field(
+                            ui,
+                            palette,
+                            "最大保留条数",
+                            "retention-max-entries",
+                            &mut self.retention_form.max_entries,
+                            "条（0=不限）",
+                        );
+                        ui.add_space(6.0);
+                        render_number_field(
+                            ui,
+                            palette,
+                            "最大保留天数",
+                            "retention-max-age",
+                            &mut self.retention_form.max_age_days,
+                            "天（0=不限）",
+                        );
+                        ui.add_space(6.0);
+                        render_number_field(
+                            ui,
+                            palette,
+                            "图片存储上限",
+                            "retention-max-image-mb",
+                            &mut self.retention_form.max_image_storage_mb,
+                            "MB（0=不限）",
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(
+                            &mut self.retention_form.protect_favorites,
+                            RichText::new("保护收藏条目（自动清理时不删除收藏）")
+                                .size(12.0)
+                                .color(palette.text),
+                        );
+
+                        if let Some(error) = &self.retention_form.validation_error {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(error).size(11.5).color(palette.warning_text));
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.saving_retention,
+                                    egui::Button::new(
+                                        RichText::new(if self.saving_retention {
+                                            "保存并清理中…"
+                                        } else {
+                                            "保存并立即清理"
+                                        })
+                                        .size(12.0)
+                                        .color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(8.0)
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                save_clicked = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.saving_retention,
+                                    egui::Button::new(
+                                        RichText::new("恢复默认").size(12.0).color(palette.text),
+                                    )
+                                    .fill(palette.field)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(8.0)
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                reset_clicked = true;
+                            }
+                        });
+                    });
+
+                if reset_clicked {
+                    self.retention_form = RetentionForm::from_policy(RetentionPolicy::default());
+                }
+                if save_clicked {
+                    self.submit_retention_form();
+                }
+
+                ui.add_space(10.0);
+
+                // 3. 分级批量清空卡片。
+                if let Some(action) = render_tiered_clear_panel(
+                    ui,
+                    palette,
+                    &mut self.clear_tier,
+                    &mut self.clear_age_days,
+                    self.clearing_history,
+                ) {
+                    match action {
+                        ClearConfirmAction::Confirm => {
+                            let mode = self.clear_tier.to_clear_mode(self.clear_age_days);
+                            self.request_bulk_clear(mode);
+                        }
+                        ClearConfirmAction::Cancel => {
+                            self.clear_tier = ClearTier::NonFavorites;
+                        }
+                    }
+                }
+            });
     }
 
     fn render_font_warning(&self, ui: &mut egui::Ui, palette: &Palette) {
@@ -2430,11 +2925,15 @@ impl eframe::App for PyClipApp {
                         self.render_font_warning(ui, &palette);
                         self.render_update_banner(ui, &palette, &ctx);
                         ui.add_space(10.0);
-                        self.render_search(ui, &palette, &ctx);
-                        ui.add_space(8.0);
-                        self.render_filters(ui, &palette);
-                        ui.add_space(8.0);
-                        self.render_body(ui, &palette, &ctx);
+                        if self.settings_open {
+                            self.render_settings_view(ui, &palette);
+                        } else {
+                            self.render_search(ui, &palette, &ctx);
+                            ui.add_space(8.0);
+                            self.render_filters(ui, &palette);
+                            ui.add_space(8.0);
+                            self.render_body(ui, &palette, &ctx);
+                        }
                     });
             });
 
@@ -3273,23 +3772,109 @@ fn error_card(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str)
     clicked
 }
 
+#[cfg(test)]
 fn render_clear_confirm_bar(
     ui: &mut egui::Ui,
     palette: &Palette,
     clearing: bool,
 ) -> Option<ClearConfirmAction> {
+    let mut tier = ClearTier::NonFavorites;
+    let mut age_days = 30;
+    render_tiered_clear_panel(ui, palette, &mut tier, &mut age_days, clearing)
+}
+
+/// 分级批量清空内联面板：支持按非收藏、按天数、全部（含收藏）三档并明确提示收藏去向。
+fn render_tiered_clear_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    tier: &mut ClearTier,
+    age_days: &mut i64,
+    clearing: bool,
+) -> Option<ClearConfirmAction> {
     let mut action = None;
+    let is_danger_all = *tier == ClearTier::AllIncludingFavorites;
+    let stroke_color = if is_danger_all {
+        palette.danger
+    } else {
+        palette.border
+    };
     egui::Frame::NONE
         .fill(palette.warning_bg)
-        .stroke(Stroke::new(1.0, palette.danger))
+        .stroke(Stroke::new(1.0, stroke_color))
         .corner_radius(10.0)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("确认清空所有非收藏记录？收藏条目将保留。")
-                        .size(12.0)
+                    RichText::new("批量清空历史")
+                        .size(12.5)
+                        .strong()
+                        .color(palette.warning_text),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for candidate in ClearTier::ALL {
+                        let selected = *tier == candidate;
+                        let (fill, text_color, border) = if selected {
+                            if candidate == ClearTier::AllIncludingFavorites {
+                                (palette.danger, palette.on_accent, palette.danger)
+                            } else {
+                                (palette.accent, palette.on_accent, palette.accent)
+                            }
+                        } else {
+                            (palette.card, palette.text, palette.border)
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(candidate.label())
+                                .size(11.0)
+                                .color(text_color),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(10.0)
+                        .min_size(Vec2::new(0.0, 22.0));
+                        if ui.add_enabled(!clearing, btn).clicked() {
+                            *tier = candidate;
+                        }
+                    }
+                });
+
+                if *tier == ClearTier::OlderThanDays {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("清理范围：")
+                                .size(11.0)
+                                .color(palette.warning_text),
+                        );
+                        for preset in CLEAR_AGE_PRESETS {
+                            let selected = *age_days == preset;
+                            let (fill, text_color, border) = if selected {
+                                (palette.accent, palette.on_accent, palette.accent)
+                            } else {
+                                (palette.card, palette.muted, palette.border)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(format!("{preset} 天前"))
+                                    .size(10.5)
+                                    .color(text_color),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(8.0)
+                            .min_size(Vec2::new(0.0, 20.0));
+                            if ui.add_enabled(!clearing, btn).clicked() {
+                                *age_days = preset;
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tier.confirm_message(*age_days))
+                        .size(11.5)
                         .color(palette.warning_text),
                 );
                 ui.add_space(6.0);
@@ -3299,7 +3884,7 @@ fn render_clear_confirm_bar(
                             .add_enabled(
                                 !clearing,
                                 egui::Button::new(
-                                    RichText::new("确认清空")
+                                    RichText::new(tier.confirm_button_label())
                                         .size(11.5)
                                         .color(palette.on_accent),
                                 )
@@ -3351,14 +3936,49 @@ fn update_banner_button(
     )
 }
 
+/// 渲染设置页中的单行数字输入项。
+fn render_number_field(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    id_salt: &str,
+    value: &mut String,
+    unit: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(palette.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(unit).size(11.0).color(palette.muted));
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .id_salt(id_salt)
+                    .desired_width(84.0)
+                    .font(FontId::proportional(12.5))
+                    .text_color(palette.text)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(palette.field)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(6.0)
+                            .inner_margin(Margin::symmetric(8, 4)),
+                    ),
+            );
+        });
+    });
+}
+
+/// 将字节数格式化为人类可读的存储大小文本。
 fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     let value = bytes as f64;
-    if value >= MB {
+    if value >= GB {
+        format!("{:.2} GB", value / GB)
+    } else if value >= MB {
         format!("{:.1} MB", value / MB)
     } else if value >= KB {
-        format!("{:.0} KB", value / KB)
+        format!("{:.1} KB", value / KB)
     } else {
         format!("{bytes} B")
     }
@@ -4286,8 +4906,18 @@ mod tests {
             notice: None,
             clear_confirm_open: false,
             pending_clear_confirm: false,
+            clear_tier: super::ClearTier::NonFavorites,
+            clear_age_days: 30,
             clearing_history: false,
             editor: None,
+            settings_open: false,
+            pending_settings_open: false,
+            saving_retention: false,
+            retention_policy: pyclip_core::RetentionPolicy::default(),
+            retention_form: super::RetentionForm::from_policy(
+                pyclip_core::RetentionPolicy::default(),
+            ),
+            storage_stats: None,
             pending_delete: None,
             system: None,
             updater: crate::updater::Updater::in_memory(),
@@ -5683,6 +6313,77 @@ mod tests {
     }
 
     #[test]
+    fn format_bytes_formats_human_readable_units() {
+        assert_eq!(super::format_bytes(0), "0 B");
+        assert_eq!(super::format_bytes(512), "512 B");
+        assert_eq!(super::format_bytes(1536), "1.5 KB");
+        assert_eq!(super::format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(super::format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn retention_form_validation_rejects_invalid_and_accepts_zero() {
+        let mut form = super::RetentionForm::from_policy(pyclip_core::RetentionPolicy::default());
+        assert_eq!(
+            form.validate().unwrap(),
+            pyclip_core::RetentionPolicy::default()
+        );
+
+        form.max_entries = "0".to_owned();
+        form.max_age_days = "14".to_owned();
+        form.max_image_storage_mb = "128".to_owned();
+        form.protect_favorites = false;
+        assert_eq!(
+            form.validate().unwrap(),
+            pyclip_core::RetentionPolicy {
+                max_entries: 0,
+                max_age_days: 14,
+                max_image_storage_mb: 128,
+                protect_favorites: false,
+            }
+        );
+
+        form.max_entries = "-1".to_owned();
+        assert!(form.validate().is_err());
+        form.max_entries = "abc".to_owned();
+        assert!(form.validate().is_err());
+    }
+
+    #[test]
+    fn clear_tier_maps_to_expected_clear_mode_and_messages() {
+        assert_eq!(
+            super::ClearTier::NonFavorites.to_clear_mode(30),
+            pyclip_core::ClearMode::NonFavorites
+        );
+        assert_eq!(
+            super::ClearTier::OlderThanDays.to_clear_mode(14),
+            pyclip_core::ClearMode::OlderThanDays {
+                days: 14,
+                protect_favorites: true,
+            }
+        );
+        assert_eq!(
+            super::ClearTier::AllIncludingFavorites.to_clear_mode(14),
+            pyclip_core::ClearMode::AllIncludingFavorites
+        );
+        assert!(
+            super::ClearTier::NonFavorites
+                .confirm_message(30)
+                .contains("保留")
+        );
+        assert!(
+            super::ClearTier::OlderThanDays
+                .confirm_message(14)
+                .contains("14 天")
+        );
+        assert!(
+            super::ClearTier::AllIncludingFavorites
+                .confirm_message(14)
+                .contains("包括收藏")
+        );
+    }
+
+    #[test]
     fn editor_ctrl_s_persists_to_db_and_invalidates_caches() {
         let (dir, db_path, text_id, img_id, _, _) = seed_temp_db();
         let _keep_dir = dir;
@@ -5821,5 +6522,29 @@ mod tests {
 
         let (title, _) = super::empty_message(crate::list::Filter::Files, "");
         assert_eq!(title, "暂无文件记录");
+    }
+
+    #[test]
+    fn settings_view_escape_closes_settings_without_hiding_window() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+        app.open_settings();
+        assert!(app.settings_open);
+
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            app.handle_input(ui.ctx());
+        });
+        output.drop_without_applying_deltas();
+        assert!(!app.settings_open, "按 Esc 应先关闭内联设置页");
     }
 }

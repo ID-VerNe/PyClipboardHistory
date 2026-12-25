@@ -1298,6 +1298,364 @@ fn update_text_entry_syncs_columns_fts_and_fuzzy_across_reopen() {
 }
 
 #[test]
+fn retention_policy_serialization_and_validation() {
+    let custom = RetentionPolicy {
+        max_entries: 1200,
+        max_age_days: 14,
+        max_image_storage_mb: 250,
+        protect_favorites: false,
+    };
+    let pairs = custom.to_kv_pairs();
+    let round_trip = RetentionPolicy::from_kv_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
+    assert_eq!(round_trip, custom);
+
+    // 非法或缺失键值应回退到安全默认值，不破坏配置。
+    let fallback = RetentionPolicy::from_kv_pairs([
+        ("retention.max_entries", "-10"),
+        ("retention.max_age_days", "not-a-number"),
+        ("retention.max_image_storage_mb", "abc"),
+        ("retention.protect_favorites", "maybe"),
+    ]);
+    assert_eq!(fallback, RetentionPolicy::default());
+
+    // 表单输入校验：合法值通过（含 0 表示关闭该规则），非法/空/负数拒绝。
+    let parsed = RetentionPolicy::parse_inputs("0", "7", "128", true).unwrap();
+    assert_eq!(
+        parsed,
+        RetentionPolicy {
+            max_entries: 0,
+            max_age_days: 7,
+            max_image_storage_mb: 128,
+            protect_favorites: true,
+        }
+    );
+    assert!(RetentionPolicy::parse_inputs("", "7", "0", true).is_err());
+    assert!(RetentionPolicy::parse_inputs("-1", "7", "0", true).is_err());
+    assert!(RetentionPolicy::parse_inputs("100", "-5", "0", true).is_err());
+    assert!(RetentionPolicy::parse_inputs("100", "7", "-2", true).is_err());
+    assert!(RetentionPolicy::parse_inputs("abc", "7", "0", true).is_err());
+    assert!(RetentionPolicy::parse_inputs("100", "99999", "0", true).is_err());
+}
+
+#[test]
+fn retention_policy_persists_across_db_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clipboard.db");
+
+    {
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            db.get_retention_policy().unwrap(),
+            RetentionPolicy::default()
+        );
+
+        let updated = RetentionPolicy {
+            max_entries: 1000,
+            max_age_days: 14,
+            max_image_storage_mb: 50,
+            protect_favorites: false,
+        };
+        db.set_retention_policy(updated).unwrap();
+        assert_eq!(db.get_retention_policy().unwrap(), updated);
+    }
+
+    let reopened = Db::open(&path).unwrap();
+    assert_eq!(
+        reopened.get_retention_policy().unwrap(),
+        RetentionPolicy {
+            max_entries: 1000,
+            max_age_days: 14,
+            max_image_storage_mb: 50,
+            protect_favorites: false,
+        }
+    );
+}
+
+#[test]
+fn zero_limit_disables_specific_rule_while_enforcing_others() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+
+    // 插入 1 条过期非收藏 + 4 条近期非收藏。
+    let old_id = insert_raw(
+        &db,
+        "2020-01-01 00:00:00",
+        "TEXT",
+        "very old text",
+        None,
+        None,
+        "h-very-old",
+        0,
+    );
+    let mut recent_ids = Vec::new();
+    for i in 0..4 {
+        recent_ids.push(
+            db.add_entry(
+                "TEXT",
+                &format!("recent {i}"),
+                &format!("h-r-{i}"),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+
+    // max_entries = 0（关闭条数限制），仅启用 30 天过期限制：只删过期条目，4 条近期全部保留。
+    let report = db
+        .prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: 0,
+                max_age_days: 30,
+                max_image_storage_mb: 0,
+                protect_favorites: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(report.removed, 1);
+    assert!(db.get_by_id(old_id).unwrap().is_none());
+    assert_eq!(db.history_count().unwrap(), 4);
+
+    // 全部设为 0：不做任何清理。
+    let noop = db
+        .prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: 0,
+                max_age_days: 0,
+                max_image_storage_mb: 0,
+                protect_favorites: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(noop.removed, 0);
+    assert_eq!(db.history_count().unwrap(), 4);
+
+    // max_entries = 2, max_age_days = 0：仅保留最新的 2 条。
+    let count_report = db
+        .prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: 2,
+                max_age_days: 0,
+                max_image_storage_mb: 0,
+                protect_favorites: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(count_report.removed, 2);
+    assert!(db.get_by_id(recent_ids[0]).unwrap().is_none());
+    assert!(db.get_by_id(recent_ids[1]).unwrap().is_none());
+    assert!(db.get_by_id(recent_ids[2]).unwrap().is_some());
+    assert!(db.get_by_id(recent_ids[3]).unwrap().is_some());
+}
+
+#[test]
+fn prune_history_enforces_image_storage_cap_and_favorite_protection() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+    store.ensure_dirs().unwrap();
+
+    // 构造 3 张图片：各约 600 KiB（总计 ~1.8 MiB > 1 MiB）。
+    // 第 1 张（最旧）为收藏，第 2 张为非收藏，第 3 张（最新）为非收藏。
+    let make_sized_image =
+        |tag: &str, ts: &str, bytes: usize, fav: bool| -> (i64, PathBuf, PathBuf) {
+            let png = store.images_dir().join(format!("img_{tag}.png"));
+            let thumb = store.thumbnails_dir().join(format!("thumb_{tag}.webp"));
+            std::fs::write(&png, vec![0xABu8; bytes]).unwrap();
+            std::fs::write(&thumb, vec![0xCDu8; 4096]).unwrap();
+            let id = insert_raw(
+                &db,
+                ts,
+                "IMAGE",
+                png.to_str().unwrap(),
+                Some("[Image]"),
+                Some(thumb.to_str().unwrap()),
+                &format!("h-img-{tag}"),
+                if fav { 1 } else { 0 },
+            );
+            (id, png, thumb)
+        };
+
+    let (fav_id, fav_png, fav_thumb) =
+        make_sized_image("1_fav", "2026-01-01 00:00:01", 600 * 1024, true);
+    let (old_id, old_png, old_thumb) =
+        make_sized_image("2_old", "2026-01-01 00:00:02", 600 * 1024, false);
+    let (new_id, new_png, new_thumb) =
+        make_sized_image("3_new", "2026-01-01 00:00:03", 600 * 1024, false);
+
+    // 统计信息应包含 3 张图片且字节数 > 1 MiB。
+    let stats_before = db.storage_stats(&store).unwrap();
+    assert_eq!(stats_before.total_entries, 3);
+    assert_eq!(stats_before.favorite_entries, 1);
+    assert_eq!(stats_before.image_entries, 3);
+    assert!(stats_before.image_dir_bytes > 1024 * 1024);
+
+    // 上限 1 MB 且开启收藏保护：应跳过最旧的收藏图，先淘汰第 2 张非收藏图，再淘汰第 3 张直至 <= 1 MB。
+    let report = db
+        .prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: 0,
+                max_age_days: 0,
+                max_image_storage_mb: 1,
+                protect_favorites: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(report.removed, 2);
+    assert_eq!(report.images_removed, 2);
+    assert!(db.get_by_id(fav_id).unwrap().is_some(), "收藏图片必须保留");
+    assert!(fav_png.exists() && fav_thumb.exists());
+    assert!(db.get_by_id(old_id).unwrap().is_none());
+    assert!(!old_png.exists() && !old_thumb.exists());
+    assert!(db.get_by_id(new_id).unwrap().is_none());
+    assert!(!new_png.exists() && !new_thumb.exists());
+
+    let stats_after = db.storage_stats(&store).unwrap();
+    assert_eq!(stats_after.image_entries, 1);
+    assert!(stats_after.image_dir_bytes <= 1024 * 1024);
+}
+
+#[test]
+fn prune_history_can_evict_favorites_when_protection_disabled() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+
+    let fav_old = insert_raw(
+        &db,
+        "2020-01-01 00:00:00",
+        "TEXT",
+        "old favorite",
+        None,
+        None,
+        "h-fav-old",
+        1,
+    );
+    let recent = db
+        .add_entry("TEXT", "recent item", "h-recent-item", None, None)
+        .unwrap();
+
+    let report = db
+        .prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: 0,
+                max_age_days: 30,
+                max_image_storage_mb: 0,
+                protect_favorites: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(report.removed, 1);
+    assert!(db.get_by_id(fav_old).unwrap().is_none());
+    assert!(db.get_by_id(recent).unwrap().is_some());
+}
+
+#[test]
+fn tiered_bulk_clear_modes_respect_scope_favorites_and_fuzzy_cache() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+
+    // 1. 构造：过期非收藏文本/图片、过期收藏文本、近期非收藏文本、近期收藏图片。
+    let old_non_fav = insert_raw(
+        &db,
+        "2020-01-01 00:00:00",
+        "TEXT",
+        "welcome old non favorite",
+        None,
+        None,
+        "h-old-nf",
+        0,
+    );
+    let old_fav = insert_raw(
+        &db,
+        "2020-01-01 00:00:00",
+        "TEXT",
+        "welcome old favorite",
+        None,
+        None,
+        "h-old-f",
+        1,
+    );
+    let old_img = crate::image::process_image(&db, &store, 4, 4, &[10u8; 4 * 4 * 4]).unwrap();
+    db.conn
+        .execute(
+            "UPDATE clipboard_history SET timestamp = '2020-01-01 00:00:00' WHERE id = ?",
+            [old_img.id],
+        )
+        .unwrap();
+    let recent_non_fav = db
+        .add_entry(
+            "TEXT",
+            "welcome recent non favorite",
+            "h-rec-nf",
+            None,
+            None,
+        )
+        .unwrap();
+    let fav_img = crate::image::process_image(&db, &store, 4, 4, &[20u8; 4 * 4 * 4]).unwrap();
+    db.toggle_favorite(fav_img.id).unwrap();
+
+    // 预热模糊缓存。
+    assert_eq!(
+        db.fuzzy_search("welocme", HistoryFilter::All, 50)
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // 模式 A：清空超过 30 天的非收藏记录（保留过期收藏、近期非收藏与收藏图片）。
+    let removed_old = db
+        .clear_history(
+            &store,
+            ClearMode::OlderThanDays {
+                days: 30,
+                protect_favorites: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(removed_old, 2);
+    assert!(db.get_by_id(old_non_fav).unwrap().is_none());
+    assert!(db.get_by_id(old_img.id).unwrap().is_none());
+    assert!(!Path::new(&old_img.content).exists());
+    assert!(!Path::new(old_img.thumbnail_path.as_deref().unwrap()).exists());
+    assert!(db.get_by_id(old_fav).unwrap().is_some());
+    assert!(db.get_by_id(recent_non_fav).unwrap().is_some());
+    assert!(db.get_by_id(fav_img.id).unwrap().is_some());
+
+    // 模糊缓存应已失效并只命中剩余两条文本。
+    assert_eq!(
+        db.fuzzy_search("welocme", HistoryFilter::All, 50)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 模式 B：清空全部非收藏（删除 recent_non_fav，保留 old_fav 与 fav_img）。
+    let removed_nf = db.clear_history(&store, ClearMode::NonFavorites).unwrap();
+    assert_eq!(removed_nf, 1);
+    assert!(db.get_by_id(recent_non_fav).unwrap().is_none());
+    assert!(db.get_by_id(old_fav).unwrap().is_some());
+    assert!(db.get_by_id(fav_img.id).unwrap().is_some());
+
+    // 模式 C：清空全部（含收藏）——删除所有剩余行与收藏图片文件。
+    let removed_all = db
+        .clear_history(&store, ClearMode::AllIncludingFavorites)
+        .unwrap();
+    assert_eq!(removed_all, 2);
+    assert_eq!(db.history_count().unwrap(), 0);
+    assert!(!Path::new(&fav_img.content).exists());
+    assert!(!Path::new(fav_img.thumbnail_path.as_deref().unwrap()).exists());
+    assert!(
+        db.fuzzy_search("welocme", HistoryFilter::All, 50)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn update_image_entry_updates_note_only_and_makes_it_searchable() {
     let (_dir, db) = temp_db();
     let img_id = db

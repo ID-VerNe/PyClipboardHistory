@@ -14,8 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pyclip_core::{
-    CaptureEvent, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntry, HistoryFilter,
-    ImageStore, MIN_FUZZY_QUERY_CHARS, run_one_shot_cleanup, score_fuzzy_candidates,
+    CaptureEvent, ClearMode, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntry, HistoryFilter,
+    ImageStore, MIN_FUZZY_QUERY_CHARS, PruneReport, RetentionPolicy, StorageStats,
+    run_one_shot_cleanup, score_fuzzy_candidates,
 };
 
 use crate::list::PAGE_SIZE;
@@ -56,8 +57,16 @@ pub enum DbRequest {
         note: Option<String>,
         copy_after_save: bool,
     },
-    /// 清空所有非收藏记录（保留收藏条目，先删图片文件再删数据库行）。
-    ClearNonFavorites,
+    /// 读取持久化保留策略与实时存储统计。
+    LoadRetentionState,
+    /// 保存保留策略并在后台立即执行一次清理，返回清理结果与最新统计。
+    SaveRetentionPolicy {
+        policy: RetentionPolicy,
+    },
+    /// 按分级模式批量清空历史，返回删除条数与最新统计。
+    BulkClear {
+        mode: ClearMode,
+    },
 }
 
 /// 查询线程 / 监听线程发回 UI 的事件。
@@ -90,8 +99,15 @@ pub enum AppEvent {
         copy_after_save: bool,
         result: Result<HistoryEntry, String>,
     },
-    HistoryCleared {
-        result: Result<usize, String>,
+    RetentionStateLoaded {
+        result: Result<(RetentionPolicy, StorageStats), String>,
+    },
+    RetentionPolicySaved {
+        result: Result<(RetentionPolicy, PruneReport, StorageStats), String>,
+    },
+    BulkCleared {
+        mode: ClearMode,
+        result: Result<(usize, StorageStats), String>,
     },
     Captured(CaptureEvent),
 }
@@ -379,12 +395,47 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                     .map_err(|err| err.to_string()),
             }
         }
-        DbRequest::ClearNonFavorites => {
+        DbRequest::LoadRetentionState => {
             let guard = lock_db(db);
-            AppEvent::HistoryCleared {
-                result: guard
-                    .clear_non_favorites(images)
-                    .map_err(|err| err.to_string()),
+            AppEvent::RetentionStateLoaded {
+                result: (|| {
+                    let policy = guard
+                        .get_retention_policy()
+                        .map_err(|err| err.to_string())?;
+                    let stats = guard.storage_stats(images).map_err(|err| err.to_string())?;
+                    Ok((policy, stats))
+                })(),
+            }
+        }
+        DbRequest::SaveRetentionPolicy { policy } => {
+            let guard = lock_db(db);
+            AppEvent::RetentionPolicySaved {
+                result: (|| {
+                    guard
+                        .set_retention_policy(policy)
+                        .map_err(|err| err.to_string())?;
+                    let report = guard
+                        .prune_history_with_policy(images, policy)
+                        .map_err(|err| err.to_string())?;
+                    let saved = guard
+                        .get_retention_policy()
+                        .map_err(|err| err.to_string())?;
+                    let stats = guard.storage_stats(images).map_err(|err| err.to_string())?;
+                    Ok((saved, report, stats))
+                })(),
+            }
+        }
+        DbRequest::BulkClear { mode } => {
+            let guard = lock_db(db);
+            AppEvent::BulkCleared {
+                mode,
+                result: (|| {
+                    let removed = guard
+                        .clear_history(images, mode)
+                        .map_err(|err| err.to_string())?;
+                    let stats = guard.storage_stats(images).map_err(|err| err.to_string())?;
+                    Ok((removed, stats))
+                })(),
             }
         }
     }
@@ -585,12 +636,19 @@ mod tests {
         .unwrap();
         db.lock().unwrap().toggle_favorite(fav_img.id).unwrap();
 
-        let event = handle_request(&db, &images, DbRequest::ClearNonFavorites);
+        let event = handle_request(
+            &db,
+            &images,
+            DbRequest::BulkClear {
+                mode: pyclip_core::ClearMode::NonFavorites,
+            },
+        );
         match event {
-            AppEvent::HistoryCleared { result } => {
-                assert_eq!(result.expect("批量清空应成功"), 2);
+            AppEvent::BulkCleared { result, .. } => {
+                let (removed, _) = result.expect("批量清空应成功");
+                assert_eq!(removed, 2);
             }
-            other => panic!("期望 HistoryCleared，实际 {other:?}"),
+            other => panic!("期望 BulkCleared，实际 {other:?}"),
         }
 
         let guard = db.lock().unwrap();
@@ -747,6 +805,105 @@ mod tests {
                 assert_eq!(entry.note.as_deref(), Some("deploy memo"));
             }
             other => panic!("期望 EntryUpdated，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_retention_policy_prunes_and_updates_storage_stats() {
+        let (_dir, db, images) = temp_db();
+        for i in 0..5 {
+            seed(&db, &format!("item {i}"), &format!("h-ret-{i}"));
+        }
+        let fav = seed(&db, "fav item", "h-ret-fav");
+        db.lock().unwrap().toggle_favorite(fav).unwrap();
+
+        let loaded = handle_request(&db, &images, DbRequest::LoadRetentionState);
+        match loaded {
+            AppEvent::RetentionStateLoaded { result } => {
+                let (policy, stats) = result.expect("读取配置应成功");
+                assert_eq!(policy, pyclip_core::RetentionPolicy::default());
+                assert_eq!(stats.total_entries, 6);
+                assert_eq!(stats.favorite_entries, 1);
+            }
+            other => panic!("期望 RetentionStateLoaded，实际 {other:?}"),
+        }
+
+        let strict = pyclip_core::RetentionPolicy {
+            max_entries: 2,
+            max_age_days: 30,
+            max_image_storage_mb: 0,
+            protect_favorites: true,
+        };
+        let saved = handle_request(
+            &db,
+            &images,
+            DbRequest::SaveRetentionPolicy { policy: strict },
+        );
+        match saved {
+            AppEvent::RetentionPolicySaved { result } => {
+                let (policy, report, stats) = result.expect("保存并清理应成功");
+                assert_eq!(policy, strict);
+                assert_eq!(report.removed, 3);
+                assert_eq!(stats.total_entries, 3);
+                assert_eq!(stats.favorite_entries, 1);
+            }
+            other => panic!("期望 RetentionPolicySaved，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bulk_clear_request_handles_all_modes_and_returns_stats() {
+        let (_dir, db, images) = temp_db();
+        let recent = seed(&db, "recent text", "h-bc-rec");
+        let fav = seed(&db, "fav text", "h-bc-fav");
+        db.lock().unwrap().toggle_favorite(fav).unwrap();
+
+        // 写一条过期非收藏记录。
+        {
+            let conn = rusqlite::Connection::open(db.lock().unwrap().path()).unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_history (timestamp, data_type, content, content_hash, is_favorite)
+                 VALUES ('2020-01-01 00:00:00', 'TEXT', 'expired', 'h-bc-old', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let old_clear = handle_request(
+            &db,
+            &images,
+            DbRequest::BulkClear {
+                mode: pyclip_core::ClearMode::OlderThanDays {
+                    days: 7,
+                    protect_favorites: true,
+                },
+            },
+        );
+        match old_clear {
+            AppEvent::BulkCleared { result, .. } => {
+                let (removed, stats) = result.expect("按天数清空应成功");
+                assert_eq!(removed, 1);
+                assert_eq!(stats.total_entries, 2);
+            }
+            other => panic!("期望 BulkCleared，实际 {other:?}"),
+        }
+        assert!(db.lock().unwrap().get_by_id(recent).unwrap().is_some());
+
+        let all_clear = handle_request(
+            &db,
+            &images,
+            DbRequest::BulkClear {
+                mode: pyclip_core::ClearMode::AllIncludingFavorites,
+            },
+        );
+        match all_clear {
+            AppEvent::BulkCleared { result, .. } => {
+                let (removed, stats) = result.expect("清空全部应成功");
+                assert_eq!(removed, 2);
+                assert_eq!(stats.total_entries, 0);
+                assert_eq!(stats.favorite_entries, 0);
+            }
+            other => panic!("期望 BulkCleared，实际 {other:?}"),
         }
     }
 }
