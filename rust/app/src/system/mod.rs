@@ -204,6 +204,8 @@ pub fn hotkey_from_env() -> ResolvedHotkey {
 pub struct WindowController {
     ctx: OnceLock<Context>,
     main_hwnd: AtomicIsize,
+    /// 面板弹出前的前台外部窗口句柄，用于回车/快捷键回贴后恢复焦点并自动粘贴。
+    previous_foreground_hwnd: AtomicIsize,
     events: Mutex<Vec<SystemEvent>>,
     activation_pending: AtomicBool,
     quit_requested: AtomicBool,
@@ -216,6 +218,7 @@ impl WindowController {
         let controller = Self {
             ctx: OnceLock::new(),
             main_hwnd: AtomicIsize::new(0),
+            previous_foreground_hwnd: AtomicIsize::new(0),
             events: Mutex::new(Vec::new()),
             activation_pending: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
@@ -271,13 +274,32 @@ impl WindowController {
         self.activation_pending.swap(false, Ordering::SeqCst)
     }
 
-    /// 显示窗口：光标附近定位、置顶、聚焦，并同步 winit 的可见状态。
+    /// 取出并清空面板弹出前记录的外部前台窗口句柄。
+    pub fn take_previous_foreground_hwnd(&self) -> Option<isize> {
+        let hwnd = self.previous_foreground_hwnd.swap(0, Ordering::SeqCst);
+        (hwnd != 0).then_some(hwnd)
+    }
+
+    /// 清空已记录的外部前台窗口句柄（例如仅复制不粘贴时）。
+    pub fn clear_previous_foreground_hwnd(&self) {
+        self.previous_foreground_hwnd.store(0, Ordering::SeqCst);
+    }
+
+    /// 显示窗口：先记录外部前台窗口，再光标附近定位、置顶、聚焦并同步 winit 可见状态。
     pub fn show_window(&self, reason: &str) {
         let hwnd = self.main_hwnd();
         if hwnd == 0 {
             self.activation_pending.store(true, Ordering::SeqCst);
             println!("[system] 收到显示请求（{reason}），窗口句柄尚未就绪");
             return;
+        }
+        // 在 Visible(true) / Focus 之前抓取外部前台窗口句柄，并忽略本应用主窗口自身。
+        let captured = crate::platform::capture_foreground_window(hwnd);
+        if !crate::platform::is_window_visible(hwnd) {
+            self.previous_foreground_hwnd
+                .store(captured.unwrap_or(0), Ordering::SeqCst);
+        } else if let Some(prev) = captured {
+            self.previous_foreground_hwnd.store(prev, Ordering::SeqCst);
         }
         match crate::platform::position_near_cursor(hwnd) {
             Ok((x, y)) => println!("[system] 显示窗口（{reason}），位置=({x}, {y})"),
@@ -414,6 +436,16 @@ impl SystemIntegration {
     /// 是否需要在窗口显示后重置搜索/筛选。
     pub fn take_activation(&self) -> bool {
         self.controller.take_activation()
+    }
+
+    /// 取出面板弹出前记录的外部前台窗口句柄。
+    pub fn take_previous_foreground_hwnd(&self) -> Option<isize> {
+        self.controller.take_previous_foreground_hwnd()
+    }
+
+    /// 清空面板弹出前记录的外部前台窗口句柄。
+    pub fn clear_previous_foreground_hwnd(&self) {
+        self.controller.clear_previous_foreground_hwnd();
     }
 
     /// 用于 UI 展示的快捷键文本。
@@ -577,5 +609,24 @@ mod tests {
             vec![SystemEvent::TrayActivate, SystemEvent::HotkeyPressed]
         );
         assert!(controller.drain_events().is_empty());
+    }
+
+    #[test]
+    fn controller_takes_and_clears_previous_foreground_hwnd() {
+        let ctx = Context::default();
+        let controller = WindowController::new(ctx);
+        assert_eq!(controller.take_previous_foreground_hwnd(), None);
+
+        controller
+            .previous_foreground_hwnd
+            .store(0x1234, Ordering::SeqCst);
+        assert_eq!(controller.take_previous_foreground_hwnd(), Some(0x1234));
+        assert_eq!(controller.take_previous_foreground_hwnd(), None);
+
+        controller
+            .previous_foreground_hwnd
+            .store(0x5678, Ordering::SeqCst);
+        controller.clear_previous_foreground_hwnd();
+        assert_eq!(controller.take_previous_foreground_hwnd(), None);
     }
 }
