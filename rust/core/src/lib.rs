@@ -30,8 +30,14 @@ pub use search::{
 };
 
 /// 返回核心库的版本号。
+///
+/// 自动发布构建由工作流通过 `PYCLIP_RELEASE_VERSION` 注入时间戳版本
+/// （`yyyy.MMdd.HHmmss`，UTC+8）；本地开发构建回退到 workspace 包版本。
 pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    option_env!("PYCLIP_RELEASE_VERSION")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]

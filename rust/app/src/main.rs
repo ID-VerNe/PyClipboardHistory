@@ -19,6 +19,7 @@ mod system;
 mod texture_cache;
 mod theme;
 mod thumbnails;
+mod updater;
 
 use std::path::PathBuf;
 use std::process;
@@ -37,18 +38,23 @@ const USAGE: &str = "\
   （无参数）         启动 GUI（历史列表、搜索、筛选、回贴）
   --probe            启动无头文本剪贴板探针
   --backfill-pinyin  为含中文的旧文本条目一次性回填拼音搜索列（默认不执行）
+  --check-update     无头检查一次更新并打印结果（退出码 0 成功 / 1 失败）
   --db <path>        指定数据库路径（默认 ~/.pyclipboard-history/storage/clipboard.db）
   --interval-ms <n>  探针轮询间隔（毫秒，默认 200）
   --no-auto-hide     GUI 失焦与 Esc 均不隐藏（测试用；点击条目回贴仍会隐藏）
   -h, --help         显示帮助
 
 环境变量:
-  PYCLIP_HOTKEY      全局快捷键，默认 ctrl+alt+v（仅测试/诊断用途，如 ctrl+alt+shift+v）";
+  PYCLIP_HOTKEY          全局快捷键，默认 ctrl+alt+v（仅测试/诊断用途，如 ctrl+alt+shift+v）
+  PYCLIP_DISABLE_UPDATE  设为 1 禁用应用内自动更新检查
+  PYCLIP_UPDATE_BASE     覆盖 GitHub 基址（仅测试/诊断用途）
+  PYCLIP_UPDATE_DIR      覆盖更新器数据目录（默认 %LOCALAPPDATA%\\PyClipboardHistory）";
 
 /// 命令行参数。
 struct Options {
     probe: bool,
     backfill_pinyin: bool,
+    check_update: bool,
     db_path: Option<PathBuf>,
     interval_ms: u64,
     no_auto_hide: bool,
@@ -58,6 +64,7 @@ fn main() {
     let mut options = Options {
         probe: false,
         backfill_pinyin: false,
+        check_update: false,
         db_path: None,
         interval_ms: DEFAULT_INTERVAL_MS,
         no_auto_hide: false,
@@ -69,6 +76,7 @@ fn main() {
         match args[index].as_str() {
             "--probe" => options.probe = true,
             "--backfill-pinyin" => options.backfill_pinyin = true,
+            "--check-update" => options.check_update = true,
             "--no-auto-hide" => options.no_auto_hide = true,
             "--db" => {
                 index += 1;
@@ -104,6 +112,9 @@ fn main() {
         index += 1;
     }
 
+    if options.check_update {
+        process::exit(updater::run_cli_check());
+    }
     if options.backfill_pinyin {
         run_backfill(&options);
         return;

@@ -10,6 +10,8 @@
     - 产物目录每次执行都会重建，脚本可重复执行（幂等）；
     - 默认使用静态 CRT（-C target-feature=+crt-static），使 exe 不依赖
       VC++ 2015-2022 Redistributable，便于单文件分发；
+    - 版本号默认取当前 UTC+8 时间戳（yyyy.MMdd.HHmmss），可用
+      PYCLIP_RELEASE_VERSION 覆盖；自动发布由 .github/workflows/release.yml 完成；
     - Windows 图标与版本资源由 rust/app/build.rs 在编译期嵌入。
 
 .EXAMPLE
@@ -45,14 +47,14 @@ elseif ($existing -notmatch 'crt-static') {
 }
 Write-Host "==> RUSTFLAGS=$env:RUSTFLAGS"
 
-# 日期版本（yyyyMMdd-HHmmss）；可通过 PYCLIP_BUILD_VERSION 覆盖以复现同一版本。
-$buildVersion = if ([string]::IsNullOrWhiteSpace($env:PYCLIP_BUILD_VERSION)) {
-    Get-Date -Format 'yyyyMMdd-HHmmss'
+# 时间戳版本（yyyy.MMdd.HHmmss，中国标准时间 UTC+8）；可通过 PYCLIP_RELEASE_VERSION 覆盖以复现同一版本。
+$buildVersion = if ([string]::IsNullOrWhiteSpace($env:PYCLIP_RELEASE_VERSION)) {
+    [DateTime]::UtcNow.AddHours(8).ToString('yyyy.MMdd.HHmmss')
 }
 else {
-    $env:PYCLIP_BUILD_VERSION
+    $env:PYCLIP_RELEASE_VERSION.Trim()
 }
-$env:PYCLIP_BUILD_VERSION = $buildVersion
+$env:PYCLIP_RELEASE_VERSION = $buildVersion
 Write-Host "==> 版本: $buildVersion"
 
 Write-Host '==> cargo clean -p pyclip-app（确保版本资源重新嵌入）'

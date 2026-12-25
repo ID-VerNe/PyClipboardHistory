@@ -3,7 +3,9 @@ members = ["core", "app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+# 发布时间戳版本基线（yyyy.MMdd.HHmmss，UTC+8）。自动发布工作流会按推送时刻
+# 重新计算版本并通过 PYCLIP_RELEASE_VERSION 注入编译，这里仅作为本地开发构建的回退值。
+version = "2026.1225.180733"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ID-VerNe/PyClipboardHistory"

@@ -12,7 +12,7 @@ rust/
 ├── Cargo.toml          # Cargo workspace（resolver = "2"）
 ├── rustfmt.toml        # rustfmt 配置（edition 2024）
 ├── scripts/
-│   └── package.ps1     # portable 打包脚本
+│   └── package.ps1     # 本地 portable 打包脚本（时间戳版本 + 静态 CRT）
 ├── core/               # pyclip-core：与 GUI 无关的核心逻辑
 │   └── src/            # Db/FTS5、剪贴板监听、图片管线、搜索
 └── app/                # pyclip-app：桌面应用可执行入口
@@ -20,7 +20,7 @@ rust/
     ├── assets/
     │   ├── icon.png    # 托盘图标（include_bytes! 编进二进制）
     │   └── icon.ico    # Windows exe 图标（winres 嵌入）
-    └── src/            # GUI、平台集成（托盘 / 快捷键 / 单实例）
+    └── src/            # GUI、平台集成（托盘 / 快捷键 / 单实例）、updater/ 自动更新
 ```
 
 - `pyclip-core`：数据库、剪贴板捕获、图片处理、搜索评分等可测试逻辑。
@@ -124,7 +124,7 @@ pwsh -File rust/scripts/package.ps1
 脚本行为（幂等）：
 
 1. 清理并重建 `rust/dist/`；
-2. 生成日期版本（默认 `yyyyMMdd-HHmmss`，可用 `PYCLIP_BUILD_VERSION` 覆盖），
+2. 生成 UTC+8 时间戳版本（默认 `yyyy.MMdd.HHmmss`，可用 `PYCLIP_RELEASE_VERSION` 覆盖），
    设置静态 CRT 后清理并重新构建 `pyclip-app`，把版本写入 exe 资源；
 3. 复制为 `rust/dist/PyClipboardHistory.exe`；
 4. 附带 `rust/dist/icon.png`（来自 `app/assets/icon.png`）；
@@ -133,8 +133,45 @@ pwsh -File rust/scripts/package.ps1
 `rust/dist/` 已加入根 `.gitignore`。图标与版本信息由 `app/build.rs` 在编译期
 通过 `winres` 嵌入（ProductName / FileDescription / FileVersion / ProductVersion /
 OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` 在打包时
-使用日期版本，直接 `cargo build` 时回退到 Cargo 包版本。静态 CRT 版本可用
-`dumpbin /dependents` 确认不引用 `vcruntime140.dll`。
+使用时间戳版本（固定数值版本为四段 ≤65535 的编码），直接 `cargo build` 时回退到
+Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 `vcruntime140.dll`。
+
+## 自动更新与自动发布
+
+- 推送 `master`（或手动触发 `Release` 工作流，见 `.github/workflows/release.yml`）时，
+  CI 按 UTC+8 当前时刻计算版本号 `yyyy.MMdd.HHmmss`（若 tag 已存在则逐秒递增），
+  Tag 为 `v<version>`，并通过编译期环境变量 `PYCLIP_RELEASE_VERSION` 注入 exe。
+- 工作流在 `rust/` 下执行 `cargo fmt --all -- --check`、clippy（`-D warnings`）、
+  `cargo test --workspace --locked`，以静态 CRT 构建 `pyclip-app`，产出：
+  - `PyClipboardHistory-<version>-x64.exe`（单文件便携版，更新器下载对象）
+  - `PyClipboardHistory-<version>-portable-x64.zip`（exe + icon.png + README + LICENSE）
+  - `SHA256SUMS`、`SHA256SUMS.sig`、`update.json`
+  随后由 `scripts/generate_update_manifest.py` 使用仓库 Secret `UPDATE_SIGNING_KEY`
+  （Ed25519 PKCS#8 PEM 私钥）对 `"PyClipboardHistory release <version>\n<sums>"` 签名，
+  并发布 GitHub Release。
+- 更新器模块 `app/src/updater/`：
+  - `feed.rs`：内置 Ed25519 公钥 `EMBEDDED_PUBLIC_KEY_B64`（与 `UPDATE_SIGNING_KEY`
+    配对，轮换时必须同时更新），优先读取
+    `releases/latest/download/update.json` 并验签 `signed.sums/sig`；仅当清单不可用
+    （网络错误 / 非 2xx）才回退 GitHub Releases API，且回退路径仍下载并校验
+    `SHA256SUMS` + `SHA256SUMS.sig`；验签或校验失败视为安全错误，绝不降级为无签名下载。
+  - `download.rs`：流式下载到 `.part` 并按 64 KiB 分块报告进度，完成后校验大小与
+    SHA-256，通过后才重命名为最终文件。
+  - `install.rs`：便携 exe 自替换。应用退出前启动隐藏的 PowerShell 辅助脚本
+    `apply-update.ps1`，等待当前 PID 退出后重试覆盖目标 exe 并重启；脚本完成后自删。
+  - `state.rs`：`update-state.json` 持久化（原子写入），记录上次检查/下载时间、
+    72 小时忽略期与 30 分钟失败重试；启动时清理 `.part` 与不高于当前版本的旧下载。
+  - `mod.rs`：后台调度线程。启动约 8 秒后检查一次，之后每 6 小时检查；新版本在
+    24 小时下载节流内自动后台下载（已忽略该版本时只展示横幅不自动下载）；
+    手动检查（托盘 `Check for Updates`）只展示横幅，由用户点击“下载更新”。
+- UI：头部副标题展示当前版本号；更新横幅展示检查中 / 已是最新 / 发现新版本 /
+  下载进度与速度 / 已就绪 / 失败，可执行下载更新、忽略、重试、打开发布页、
+  重启并更新等操作。
+- 诊断环境变量：`PYCLIP_DISABLE_UPDATE=1` 禁用更新检查；`PYCLIP_UPDATE_DIR`
+  覆盖更新器数据目录（默认 `%LOCALAPPDATA%\PyClipboardHistory`）；
+  `PYCLIP_UPDATE_BASE` 覆盖 GitHub 基址（仅测试用途）。
+- 命令行诊断：`pyclip-app --check-update` 无头同步检查一次并打印结果，
+  退出码 0 表示检查成功（有新版本或已是最新），1 表示失败。
 
 ## 运行时行为
 
@@ -147,7 +184,8 @@ OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` �
   点击其他位置同样能关闭面板。
 - 主题：跟随系统 `AppsUseLightTheme`，窗口重新获得焦点时刷新；读不到默认暗色。
 - 中文：优先加载 `msyh.ttc` 等系统字体；IME 组合期间暂停搜索防抖。
-- 托盘：左键单击显示窗口；右键菜单 `Show` / `Quit`（Quit 走正常退出清理）。
+- 托盘：左键单击显示窗口；右键菜单 `Show` / `Pause capture` / `Clear History` /
+  `Check for Updates` / `Quit`（Quit 走正常退出清理）。
 - 全局快捷键：默认 `Ctrl+Alt+V` 切换显示/隐藏；注册失败（例如旧 Electron
   版仍在运行）只记录日志并禁用，不影响启动；可用 `PYCLIP_HOTKEY` 覆盖。
 - 单实例：Windows 命名互斥量，第二实例唤起首实例窗口后以 0 退出；
@@ -166,8 +204,9 @@ OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` �
   当前仓库只维护 Rust 版本。
 - 如果机器上仍安装着旧 Electron 版，两版独立进程、独立单实例锁，不要同时
   运行捕获；切换前请先退出另一个。
-- Rust 版目前不实现：AI 分类、独立设置页、FILES 类型、自动更新、安装器、
-  代码签名、内置开机自启（Windows 计划任务可自行配置）。
+- Rust 版目前不实现：AI 分类、独立设置页、FILES 类型、传统安装器、
+  代码签名、内置开机自启（Windows 计划任务可自行配置）；应用内自动更新通过
+  签名清单与便携 exe 自替换实现（见上文“自动更新与自动发布”）。
 
 ## 已知差异与限制
 
@@ -185,8 +224,8 @@ OriginalFilename / LegalCopyright），其中 `FileVersion` / `ProductVersion` �
   `PYCLIP_HOTKEY` 覆盖键完成。
 - **数据副本中的图片**：DB 内是绝对路径，复制 DB 需同时准备对应 images 文件，
   否则缩略图显示「图片」占位符。
-- **静态 CRT**：仅打包脚本产出静态 CRT；手动 `cargo build --release` 为动态 CRT，
-  目标机需安装 VC++ 2015-2022 Redistributable。
+- **静态 CRT**：仅打包脚本与 Release 工作流产出的 exe 使用静态 CRT；手动
+  `cargo build --release` 为动态 CRT，目标机需安装 VC++ 2015-2022 Redistributable。
 - **非 Windows**：`system/stub.rs` 仅保证编译，托盘/快捷键/单实例不可用；
   未在 macOS / Linux 实机验证。
 - **人工验证项**：IME 候选框的实际中文输入、托盘右键菜单 `Quit`、多显示器

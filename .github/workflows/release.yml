@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-master
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Timestamp version in China Standard Time (UTC+8): <yyyy>.<MMdd>.<HHmmss>, e.g. 2026.1225.180733.
+          # Zero-padded MMDD / HHmmss keep numeric component ordering chronological for the updater.
+          $dt = [DateTime]::UtcNow.AddHours(8)
+          while ($true) {
+            $stamp = $dt
+            $version = '{0:yyyy}.{0:MMdd}.{0:HHmmss}' -f $stamp
+            if (-not (git tag --list ("v" + $version))) { break }
+            $dt = $dt.AddSeconds(1)
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Next release: v$version (UTC+8 timestamp)"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        working-directory: rust
+        shell: pwsh
+        env:
+          PYCLIP_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release -p pyclip-app --locked
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exeName = "PyClipboardHistory-$version-x64.exe"
+          Copy-Item 'rust\target\release\pyclip-app.exe' "dist\$exeName"
+          $stage = "dist\portable\PyClipboardHistory-$version"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'rust\target\release\pyclip-app.exe' (Join-Path $stage 'PyClipboardHistory.exe')
+          Copy-Item 'rust\app\assets\icon.png' $stage
+          Copy-Item 'README.md', 'LICENSE' $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\PyClipboardHistory-$version-portable-x64.zip" -Force
+          Remove-Item -Recurse -Force 'dist\portable'
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Generate signed update manifest
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:UPDATE_SIGNING_KEY) {
+            throw 'Repository secret UPDATE_SIGNING_KEY is required to sign update manifests.'
+          }
+          $prevTag = git describe --tags --abbrev=0 2>$null
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { 'HEAD' }
+          $lines = git log $range --pretty=format:'- %s (%h)'
+          if (-not $lines) { $lines = '- Maintenance release' }
+          $notes = "## Changes`n`n$lines`n"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Set-Content -Path 'dist\release-notes.md' -Value $notes -Encoding utf8
+          python -m pip install --quiet cryptography
+          python scripts/generate_update_manifest.py `
+            --version '${{ steps.version.outputs.version }}' `
+            --tag '${{ steps.version.outputs.tag }}' `
+            --dist-dir dist `
+            --notes-file 'dist\release-notes.md'
+          if ($LASTEXITCODE -ne 0) { throw "update manifest generation failed with exit code $LASTEXITCODE" }
+          Get-Content dist\update.json -TotalCount 14
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-x64.exe
+            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-portable-x64.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: PyClipboardHistory ${{ needs.build.outputs.tag }}
+          body_path: dist/release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-x64.exe
+            dist/PyClipboardHistory-${{ needs.build.outputs.version }}-portable-x64.zip
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+            dist/update.json

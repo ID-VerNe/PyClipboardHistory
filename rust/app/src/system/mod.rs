@@ -35,6 +35,7 @@ pub const HOTKEY_ENV: &str = "PYCLIP_HOTKEY";
 pub(crate) const MENU_SHOW: &str = "show";
 pub(crate) const MENU_CLEAR_HISTORY: &str = "clear_history";
 pub(crate) const MENU_TOGGLE_PAUSE: &str = "toggle_pause";
+pub(crate) const MENU_CHECK_UPDATES: &str = "check_updates";
 pub(crate) const MENU_QUIT: &str = "quit";
 
 /// 托盘悬停提示文本（正常监听与暂停捕获）。
@@ -72,6 +73,8 @@ pub enum SystemEvent {
     SecondInstance,
     /// 托盘菜单暂停/恢复捕获切换。
     TogglePause,
+    /// 托盘菜单 Check for Updates：唤起窗口并手动检查更新。
+    CheckUpdates,
     /// 托盘菜单 Quit。
     Quit,
 }
@@ -85,6 +88,7 @@ impl SystemEvent {
             Self::ClearHistory => "托盘清空历史",
             Self::SecondInstance => "第二实例",
             Self::TogglePause => "托盘暂停切换",
+            Self::CheckUpdates => "托盘检查更新",
             Self::Quit => "托盘退出",
         }
     }
@@ -105,6 +109,7 @@ pub fn plan_action(event: SystemEvent, visible: bool) -> SystemAction {
         SystemEvent::TrayActivate | SystemEvent::SecondInstance => SystemAction::ShowWindow,
         SystemEvent::ClearHistory => SystemAction::ShowClearConfirm,
         SystemEvent::TogglePause => SystemAction::TogglePause,
+        SystemEvent::CheckUpdates => SystemAction::ShowCheckUpdates,
         SystemEvent::Quit => SystemAction::RequestClose,
     }
 }
@@ -116,6 +121,7 @@ pub enum SystemAction {
     HideWindow,
     ShowClearConfirm,
     TogglePause,
+    ShowCheckUpdates,
     RequestClose,
 }
 
@@ -368,7 +374,7 @@ impl SystemIntegration {
         let tray = match imp::install_tray(Arc::clone(&controller)) {
             Ok(handle) => {
                 println!(
-                    "[tray] 托盘图标与菜单已创建（Show / Clear History / Pause capture / Quit）"
+                    "[tray] 托盘图标与菜单已创建（Show / Clear History / Pause capture / Check for Updates / Quit）"
                 );
                 Some(handle)
             }
@@ -576,6 +582,14 @@ mod tests {
         assert_eq!(
             plan_action(SystemEvent::TogglePause, false),
             SystemAction::TogglePause
+        );
+        assert_eq!(
+            plan_action(SystemEvent::CheckUpdates, false),
+            SystemAction::ShowCheckUpdates
+        );
+        assert_eq!(
+            plan_action(SystemEvent::CheckUpdates, true),
+            SystemAction::ShowCheckUpdates
         );
         assert_eq!(
             plan_action(SystemEvent::Quit, true),

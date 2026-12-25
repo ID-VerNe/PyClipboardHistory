@@ -29,7 +29,7 @@ Portable 打包（在仓库根目录执行）：
 
 ```powershell
 pwsh -File rust/scripts/package.ps1
-# 产物：rust/dist/PyClipboardHistory.exe（日期版本，静态 CRT）
+# 产物：rust/dist/PyClipboardHistory.exe（UTC+8 时间戳版本，静态 CRT）
 ```
 
 详细构建、CLI 参数、数据兼容、系统行为与已知限制见 [`rust/README.md`](rust/README.md)。
@@ -45,13 +45,33 @@ pwsh -File rust/scripts/package.ps1
 ```
 rust/
 ├── core/               # pyclip-core：数据库、剪贴板监听、图片管线、搜索
-├── app/                # pyclip-app：GUI、托盘、快捷键、单实例
-└── scripts/package.ps1 # portable 打包脚本
+├── app/                # pyclip-app：GUI、托盘、快捷键、单实例、自动更新
+└── scripts/package.ps1 # 本地 portable 打包脚本
+scripts/
+└── generate_update_manifest.py # 生成并签名 update.json
+.github/workflows/
+├── ci.yml              # fmt / clippy / test
+└── release.yml         # 推送 master 自动构建、签名并发布 Release
 ```
 
-## 版本与发布
+## 版本与自动发布
 
-发布版本采用日期时间格式 `yyyyMMdd-HHmmss`，打包脚本会自动写入 exe 的 `FileVersion` / `ProductVersion` 资源。Release 页面：<https://github.com/ID-VerNe/PyClipboardHistory/releases>。
+- 版本号采用 UTC+8 时间戳 `yyyy.MMdd.HHmmss`（如 `2026.1225.180733`），Tag 为 `v<version>`。
+- 每次推送到 `master`（或手动触发 `Release` 工作流）都会自动计算版本、执行 fmt/clippy/test、以静态 CRT 构建 exe 与 portable zip，并用仓库 Secret `UPDATE_SIGNING_KEY`（Ed25519 私钥）签名生成 `SHA256SUMS` / `SHA256SUMS.sig` / `update.json`，随后发布 GitHub Release。
+- Release 资产：`PyClipboardHistory-<version>-x64.exe`（单文件便携版，更新器下载对象）、`PyClipboardHistory-<version>-portable-x64.zip`（含 exe、图标与文档）、`SHA256SUMS`、`SHA256SUMS.sig`、`update.json`。
+- 版本号通过编译期环境变量 `PYCLIP_RELEASE_VERSION` 注入；本地构建回退到 `rust/Cargo.toml` 的 workspace 版本。
+
+## 应用内自动更新
+
+- 应用启动约 8 秒后自动检查，之后每 6 小时检查一次；托盘右键菜单亦可选 **Check for Updates** 手动检查；错误横幅可点“重试”。
+- 更新源优先使用签名清单 `releases/latest/download/update.json`：内置 Ed25519 公钥（`rust/app/src/updater/feed.rs`）验证签名后才信任版本号与 SHA-256；仅当清单不可用（网络错误 / 非 2xx）时才回退 GitHub API，并且仍强制校验 `SHA256SUMS` 与签名，验签失败不会降级。
+- 发现新版本后在后台自动下载（24 小时内最多自动下载一次），下载到 `.part` 后校验大小与 SHA-256，校验通过才转为 `.exe`；点击“重启并更新”后由隐藏的 PowerShell 辅助脚本等待当前进程退出、替换 exe 并重启（便携版自替换，无需安装器）。
+- 忽略某个版本后 72 小时内不再提示；下载失败 30 分钟后最多自动重试一次。
+- 状态保存在 `%LOCALAPPDATA%\PyClipboardHistory\update-state.json`，下载缓存位于同目录 `updates/`；可用环境变量 `PYCLIP_DISABLE_UPDATE=1` 禁用检查，`PYCLIP_UPDATE_DIR` 覆盖数据目录。
+- 命令行 `pyclip-app --check-update` 可无头检查一次并输出结果（退出码 0 成功 / 1 失败）。
+- 安全约束：仓库 Secret `UPDATE_SIGNING_KEY` 仅存于 GitHub，禁止写入仓库；轮换密钥时必须同时更新 Secret 与 `feed.rs` 中的 `EMBEDDED_PUBLIC_KEY_B64`，并保持签名上下文 `PyClipboardHistory release ` 与 `scripts/generate_update_manifest.py` 一致。
+
+Release 页面：<https://github.com/ID-VerNe/PyClipboardHistory/releases>。
 
 ## 许可证
 

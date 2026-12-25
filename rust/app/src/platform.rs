@@ -580,6 +580,38 @@ pub fn capture_foreground_window(_ignore_hwnd: isize) -> Option<isize> {
 #[cfg(not(windows))]
 pub fn spawn_auto_paste(_target_hwnd: isize) {}
 
+/// 在系统默认浏览器中打开 URL（用于更新横幅“查看发布页”）。
+#[cfg(windows)]
+pub fn open_url(url: &str) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let result = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if result.0 as isize <= 32 {
+            return Err(format!(
+                "ShellExecuteW 打开链接失败（返回值 {}）",
+                result.0 as isize
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_url(_url: &str) -> Result<(), String> {
+    Err("打开链接仅支持 Windows".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::filter_foreground_hwnd;

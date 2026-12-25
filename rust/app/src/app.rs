@@ -26,6 +26,7 @@ use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::system::{self, SystemAction};
 use crate::theme;
 use crate::thumbnails::{ThumbnailCache, ThumbnailState};
+use crate::updater::{self, CheckTrigger, UpdateInfo, UpdateState, Updater};
 
 pub const WINDOW_WIDTH: f32 = 420.0;
 pub const WINDOW_HEIGHT: f32 = 800.0;
@@ -156,6 +157,16 @@ enum ClearConfirmAction {
     Cancel,
 }
 
+/// 更新横幅上可触发的动作（绘制阶段只记录，绘制结束后统一处理以避开借用冲突）。
+enum UpdateBannerAction {
+    Download(UpdateInfo),
+    Dismiss(String),
+    ResetIdle,
+    RetryCheck,
+    OpenReleasePage(String),
+    Install { exe: PathBuf, version: String },
+}
+
 /// GUI 应用状态。
 pub struct PyClipApp {
     db_path: Option<PathBuf>,
@@ -212,6 +223,8 @@ pub struct PyClipApp {
     pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
+    /// 应用内自动更新状态与后台调度。
+    updater: Updater,
     /// 是否处于暂停剪贴板捕获状态（由托盘菜单或窗口横幅切换）。
     capture_paused: bool,
     shutdown_done: bool,
@@ -281,6 +294,11 @@ impl PyClipApp {
             clearing_history: false,
             pending_delete: None,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
+            updater: {
+                let updater = Updater::new();
+                updater.start_scheduler(cc.egui_ctx.clone());
+                updater
+            },
             capture_paused: false,
             shutdown_done: false,
             startup_frame_logged: false,
@@ -564,6 +582,20 @@ impl PyClipApp {
         });
     }
 
+    /// 手动触发一次更新检查（托盘“检查更新”或横幅“重试”）。
+    fn spawn_manual_update_check(&mut self, ctx: &egui::Context) {
+        if !self.updater.is_enabled() {
+            self.set_info_notice("自动更新已禁用（PYCLIP_DISABLE_UPDATE）");
+            return;
+        }
+        if self.updater.state().is_busy() {
+            self.set_info_notice("正在检查或下载更新…");
+            return;
+        }
+        self.updater
+            .spawn_check(ctx.clone(), CheckTrigger::Manual, false);
+    }
+
     /// 提交后台批量清空非收藏记录请求。
     fn request_clear_non_favorites(&mut self) {
         if self.clearing_history {
@@ -711,7 +743,16 @@ impl PyClipApp {
     /// 返回本帧是否执行了“显示窗口”。调用方用它在同一帧排除自动隐藏，
     /// 否则会紧接着下发 `Visible(false)` 抵消刚发出的显示命令。
     fn poll_system(&mut self, ctx: &egui::Context) -> bool {
-        let (activation, was_visible, was_focused, shown, open_clear_confirm, hid, toggle_pause) = {
+        let (
+            activation,
+            was_visible,
+            was_focused,
+            shown,
+            open_clear_confirm,
+            hid,
+            toggle_pause,
+            check_updates,
+        ) = {
             let Some(system) = self.system.as_ref() else {
                 return false;
             };
@@ -726,6 +767,7 @@ impl PyClipApp {
             let mut open_clear_confirm = false;
             let mut hid = false;
             let mut toggle_pause = false;
+            let mut check_updates = false;
             for event in events {
                 match system::plan_action(event, visible) {
                     SystemAction::ShowWindow => {
@@ -747,6 +789,12 @@ impl PyClipApp {
                     SystemAction::TogglePause => {
                         toggle_pause = !toggle_pause;
                     }
+                    SystemAction::ShowCheckUpdates => {
+                        system.show_window(event.label());
+                        visible = true;
+                        shown = true;
+                        check_updates = true;
+                    }
                     SystemAction::RequestClose => system.request_quit(event.label()),
                 }
             }
@@ -758,6 +806,7 @@ impl PyClipApp {
                 open_clear_confirm,
                 hid,
                 toggle_pause,
+                check_updates,
             )
         };
 
@@ -772,6 +821,9 @@ impl PyClipApp {
             self.pending_clear_confirm = true;
         } else if shown {
             self.pending_clear_confirm = false;
+        }
+        if check_updates {
+            self.spawn_manual_update_check(ctx);
         }
 
         // 窗口本来可见且聚焦时不会产生焦点切换，需要在这里主动重置；
@@ -1194,9 +1246,10 @@ impl PyClipApp {
         } else {
             format!("{hotkey} 注册失败")
         };
+        let version = self.updater.current_version();
         let subtitle = match &self.font_name {
-            Some(font) => format!("Rust 原生 GUI · {hotkey_text} · 字体 {font}"),
-            None => format!("Rust 原生 GUI · {hotkey_text}"),
+            Some(font) => format!("v{version} · Rust 原生 GUI · {hotkey_text} · 字体 {font}"),
+            None => format!("v{version} · Rust 原生 GUI · {hotkey_text}"),
         };
         ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
     }
@@ -1213,6 +1266,270 @@ impl PyClipApp {
             "恢复捕获",
         ) {
             self.set_capture_paused(false);
+        }
+    }
+
+    fn render_update_banner(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
+        let state = self.updater.state();
+        if matches!(state, UpdateState::Idle) {
+            return;
+        }
+        if let UpdateState::Available(info) = &state {
+            if self.updater.is_dismissed(&info.version) {
+                return;
+            }
+        }
+        let current = self.updater.current_version().to_owned();
+        let mut action: Option<UpdateBannerAction> = None;
+        ui.add_space(8.0);
+        match &state {
+            UpdateState::Idle => {}
+            UpdateState::Checking => {
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("正在检查更新…")
+                                .size(11.0)
+                                .color(palette.text),
+                        );
+                    });
+            }
+            UpdateState::UpToDate => {
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("当前已是最新版本 v{current}"))
+                                    .size(11.0)
+                                    .color(palette.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if update_banner_button(ui, palette, "关闭", false).clicked()
+                                    {
+                                        action = Some(UpdateBannerAction::ResetIdle);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+            UpdateState::Available(info) => {
+                let can_download = info.download_url.is_some() && info.sha256.is_some();
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("发现新版本 v{}", info.version))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if can_download {
+                                        if update_banner_button(ui, palette, "下载更新", true)
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(UpdateBannerAction::Download(info.clone()));
+                                        }
+                                    } else if update_banner_button(ui, palette, "打开发布页", true)
+                                        .clicked()
+                                    {
+                                        action = Some(UpdateBannerAction::OpenReleasePage(
+                                            info.html_url.clone(),
+                                        ));
+                                    }
+                                    if update_banner_button(ui, palette, "忽略", false).clicked()
+                                    {
+                                        action =
+                                            Some(UpdateBannerAction::Dismiss(info.version.clone()));
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+            UpdateState::Downloading {
+                info,
+                downloaded,
+                total,
+                speed_bps,
+            } => {
+                let detail = match total {
+                    Some(total) if *total > 0 => format!(
+                        "{} / {} · {}",
+                        format_bytes(*downloaded),
+                        format_bytes(*total),
+                        format_speed(*speed_bps)
+                    ),
+                    _ => format!(
+                        "{} · {}",
+                        format_bytes(*downloaded),
+                        format_speed(*speed_bps)
+                    ),
+                };
+                let fraction = match total {
+                    Some(total) if *total > 0 => {
+                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                    }
+                    _ => 0.0,
+                };
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("正在下载新版本 v{}", info.version))
+                                    .size(11.0)
+                                    .color(palette.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(RichText::new(detail).size(10.0).color(palette.muted));
+                                },
+                            );
+                        });
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_width(ui.available_width())
+                                .fill(palette.accent)
+                                .text(format!("{:.0}%", fraction * 100.0)),
+                        );
+                    });
+            }
+            UpdateState::Ready { info, exe } => {
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("新版本 v{} 已就绪", info.version))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if update_banner_button(ui, palette, "重启并更新", true)
+                                        .clicked()
+                                    {
+                                        action = Some(UpdateBannerAction::Install {
+                                            exe: exe.clone(),
+                                            version: info.version.clone(),
+                                        });
+                                    }
+                                    if update_banner_button(ui, palette, "稍后", false).clicked()
+                                    {
+                                        action = Some(UpdateBannerAction::ResetIdle);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+            UpdateState::Failed(message) => {
+                egui::Frame::NONE
+                    .fill(palette.warning_bg)
+                    .stroke(Stroke::new(1.0, palette.warning_text))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("更新失败：{message}"))
+                                    .size(11.0)
+                                    .color(palette.warning_text),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if update_banner_button(ui, palette, "重试", true).clicked()
+                                        {
+                                            action = Some(UpdateBannerAction::RetryCheck);
+                                        }
+                                        if update_banner_button(ui, palette, "关闭", false)
+                                            .clicked()
+                                        {
+                                            action = Some(UpdateBannerAction::ResetIdle);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    });
+            }
+        }
+        match action {
+            Some(UpdateBannerAction::Download(info)) => {
+                self.updater.spawn_download(ctx.clone(), info);
+            }
+            Some(UpdateBannerAction::Dismiss(version)) => self.updater.dismiss(&version),
+            Some(UpdateBannerAction::ResetIdle) => self.updater.reset_idle(),
+            Some(UpdateBannerAction::RetryCheck) => self.spawn_manual_update_check(ctx),
+            Some(UpdateBannerAction::OpenReleasePage(url)) => {
+                if let Err(err) = platform::open_url(&url) {
+                    self.set_notice(format!("打开发布页失败：{err}"));
+                }
+            }
+            Some(UpdateBannerAction::Install { exe, version }) => {
+                let target = match std::env::current_exe() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.set_notice(format!("无法确定当前程序路径：{err}"));
+                        return;
+                    }
+                };
+                match updater::apply_update(&exe, &target) {
+                    Ok(()) => {
+                        println!(
+                            "[update] 已启动更新安装脚本（新版本 v{version}），准备退出当前进程"
+                        );
+                        self.updater.reset_idle();
+                        if let Some(system) = &self.system {
+                            system.request_quit("安装更新");
+                        } else {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        ctx.request_repaint();
+                    }
+                    Err(err) => {
+                        eprintln!("[update] 启动更新安装失败: {err}");
+                        self.set_notice(format!("无法安装更新：{err}"));
+                    }
+                }
+            }
+            None => {}
         }
     }
 
@@ -1778,6 +2095,7 @@ impl eframe::App for PyClipApp {
                         self.render_header(ui, &palette);
                         self.render_paused_banner(ui, &palette);
                         self.render_font_warning(ui, &palette);
+                        self.render_update_banner(ui, &palette, &ctx);
                         ui.add_space(10.0);
                         self.render_search(ui, &palette, &ctx);
                         ui.add_space(8.0);
@@ -2322,6 +2640,46 @@ fn render_clear_confirm_bar(
             });
         });
     action
+}
+
+fn update_banner_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    primary: bool,
+) -> egui::Response {
+    let (fill, text_color, border) = if primary {
+        (palette.accent, palette.on_accent, palette.accent)
+    } else {
+        (palette.card, palette.text, palette.border)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.0).color(text_color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(6.0),
+    )
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        "0 KB/s".to_owned()
+    } else {
+        format!("{}/s", format_bytes(bytes_per_sec))
+    }
 }
 
 fn banner(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> bool {
@@ -3200,6 +3558,7 @@ mod tests {
             clearing_history: false,
             pending_delete: None,
             system: None,
+            updater: crate::updater::Updater::in_memory(),
             capture_paused: false,
             shutdown_done: false,
             startup_frame_logged: true,

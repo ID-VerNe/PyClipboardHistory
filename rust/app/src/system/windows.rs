@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::{
-    MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SHOW, MENU_TOGGLE_PAUSE, SystemEvent, WindowController,
-    pause_menu_label, tray_tooltip,
+    MENU_CHECK_UPDATES, MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SHOW, MENU_TOGGLE_PAUSE, SystemEvent,
+    WindowController, pause_menu_label, tray_tooltip,
 };
 
 /// 单实例互斥量名称（会话内唯一，与 `--db` 无关）。
@@ -176,7 +176,7 @@ impl TrayHandle {
     }
 }
 
-/// 创建托盘图标与 Show / Pause capture / Clear History / Quit 菜单，并安装事件处理器。
+/// 创建托盘图标与 Show / Pause capture / Clear History / Check for Updates / Quit 菜单，并安装事件处理器。
 pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, String> {
     let show = MenuItem::with_id(MENU_SHOW, "Show", true, None);
     let pause_item = CheckMenuItem::with_id(
@@ -187,10 +187,18 @@ pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, Str
         None,
     );
     let clear_history = MenuItem::with_id(MENU_CLEAR_HISTORY, "Clear History", true, None);
+    let check_updates = MenuItem::with_id(MENU_CHECK_UPDATES, "Check for Updates", true, None);
     let separator = PredefinedMenuItem::separator();
     let quit = MenuItem::with_id(MENU_QUIT, "Quit", true, None);
-    let menu = Menu::with_items(&[&show, &pause_item, &clear_history, &separator, &quit])
-        .map_err(|err| format!("创建托盘菜单失败: {err}"))?;
+    let menu = Menu::with_items(&[
+        &show,
+        &pause_item,
+        &clear_history,
+        &check_updates,
+        &separator,
+        &quit,
+    ])
+    .map_err(|err| format!("创建托盘菜单失败: {err}"))?;
 
     let icon = load_icon()?;
     let tray = TrayIconBuilder::new()
@@ -223,6 +231,7 @@ pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, Str
         MENU_SHOW => controller.push(SystemEvent::TrayActivate),
         MENU_CLEAR_HISTORY => controller.push(SystemEvent::ClearHistory),
         MENU_TOGGLE_PAUSE => controller.push(SystemEvent::TogglePause),
+        MENU_CHECK_UPDATES => controller.push(SystemEvent::CheckUpdates),
         MENU_QUIT => controller.push(SystemEvent::Quit),
         _ => {}
     }));

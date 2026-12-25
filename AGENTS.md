@@ -9,8 +9,9 @@ The active implementation is a pure Rust workspace under `rust/` (edition 2024, 
 - `rust/Cargo.toml`: workspace manifest (`members = ["core", "app"]`).
 - `rust/rustfmt.toml`: Rust formatting configuration (`edition = "2024"`).
 - `rust/core/` (`pyclip-core`): GUI-independent core logic (SQLite/FTS5 storage, clipboard monitor, image/thumbnail pipeline, pinyin & fuzzy search).
-- `rust/app/` (`pyclip-app`): `eframe`/`egui` desktop GUI, tray icon, global hotkey (`Ctrl+Alt+V`), single-instance lock, and Windows resource embedding (`build.rs`).
-- `rust/scripts/package.ps1`: idempotent portable packaging script producing `rust/dist/PyClipboardHistory.exe` with static CRT.
+- `rust/app/` (`pyclip-app`): `eframe`/`egui` desktop GUI, tray icon, global hotkey (`Ctrl+Alt+V`), single-instance lock, Windows resource embedding (`build.rs`), and in-app auto-updater (`src/updater/`).
+- `rust/scripts/package.ps1`: idempotent local portable packaging script producing `rust/dist/PyClipboardHistory.exe` with static CRT and UTC+8 timestamp version (`PYCLIP_RELEASE_VERSION` override).
+- `scripts/generate_update_manifest.py` + `.github/workflows/release.yml`: push to `master` computes a UTC+8 timestamp version (`yyyy.MMdd.HHmmss`, tag `v<version>`), runs fmt/clippy/test, builds static-CRT exe + portable zip, signs `SHA256SUMS` / `update.json` with secret `UPDATE_SIGNING_KEY`, and publishes a GitHub Release.
 
 ## Toolchain & Platform Requirements
 
@@ -23,6 +24,7 @@ The active implementation is a pure Rust workspace under `rust/` (edition 2024, 
 1. **Database compatibility**: Keep `~/.pyclipboard-history/storage/clipboard.db` schema backward-compatible with additive migrations (`ALTER TABLE ADD COLUMN`) only; never drop existing columns.
 2. **Cross-platform compilation**: Target platform is Windows 10/11, while non-Windows builds must continue to compile cleanly via `system/stub.rs`.
 3. **Never commit secrets or build artifacts**: Do not commit private keys, `rust/target/`, `rust/dist/`, or local SQLite databases.
+4. **Update security**: Never bypass Ed25519 manifest signature verification or SHA-256 verification. Signature/checksum failures must abort, never fall back to unsigned downloads. The signing context `PyClipboardHistory release ` must stay identical in `rust/app/src/updater/feed.rs` and `scripts/generate_update_manifest.py`; rotating `UPDATE_SIGNING_KEY` requires updating both the GitHub secret and `EMBEDDED_PUBLIC_KEY_B64`.
 
 ## Pre-Commit Hooks
 
@@ -68,4 +70,5 @@ All three commands must exit with status `0`:
 
 - Do not weaken or disable clippy lints, formatting rules in `rust/rustfmt.toml`, or existing unit tests.
 - Keep `rust/Cargo.lock` updated whenever dependencies change so `--locked` passes in CI.
-- Portable release packaging is manual (`pwsh -File rust/scripts/package.ps1` from the repository root) and is not part of CI.
+- Releases are published automatically by `.github/workflows/release.yml` on every push to `master` (requires the `UPDATE_SIGNING_KEY` repository secret). Local portable packaging remains available via `pwsh -File rust/scripts/package.ps1` from the repository root and is not part of CI.
+- Release assets are `PyClipboardHistory-<version>-x64.exe`, `PyClipboardHistory-<version>-portable-x64.zip`, `SHA256SUMS`, `SHA256SUMS.sig`, and `update.json`; the in-app updater downloads the standalone exe, verifies it, and self-replaces the portable exe via a hidden PowerShell helper on restart.
