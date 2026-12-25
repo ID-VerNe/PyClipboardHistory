@@ -52,6 +52,9 @@ const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 struct Palette {
     bg: Color32,
     card: Color32,
+    card_selected: Color32,
+    badge_bg: Color32,
+    badge_text: Color32,
     field: Color32,
     border: Color32,
     text: Color32,
@@ -70,6 +73,9 @@ impl Palette {
             egui::Theme::Dark => Self {
                 bg: Color32::from_rgb(24, 24, 28),
                 card: Color32::from_rgb(37, 37, 43),
+                card_selected: Color32::from_rgb(47, 43, 66),
+                badge_bg: Color32::from_rgb(50, 50, 62),
+                badge_text: Color32::from_rgb(184, 184, 200),
                 field: Color32::from_rgb(31, 31, 36),
                 border: Color32::from_rgb(58, 58, 68),
                 text: Color32::from_rgb(236, 236, 242),
@@ -84,6 +90,9 @@ impl Palette {
             egui::Theme::Light => Self {
                 bg: Color32::from_rgb(245, 245, 248),
                 card: Color32::from_rgb(255, 255, 255),
+                card_selected: Color32::from_rgb(239, 235, 255),
+                badge_bg: Color32::from_rgb(235, 235, 244),
+                badge_text: Color32::from_rgb(92, 92, 110),
                 field: Color32::from_rgb(255, 255, 255),
                 border: Color32::from_rgb(220, 220, 228),
                 text: Color32::from_rgb(32, 32, 38),
@@ -110,6 +119,18 @@ enum NoticeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoticeAction {
     UndoDelete,
+}
+
+/// 键盘导航与快捷操作命令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardAction {
+    MoveSelection(isize),
+    SelectFirst,
+    SelectLast,
+    PasteSelected,
+    CopySelectedOnly,
+    DeleteSelected,
+    PasteSlot(usize),
 }
 
 /// 一条短暂提示（普通提示 4 秒消失，删除撤销提示 5 秒消失）。
@@ -173,6 +194,14 @@ pub struct PyClipApp {
     window_configured: bool,
     flags_reapplied: bool,
     scroll_to_top: bool,
+    /// 键盘移动选中行后，下一帧将选中行滚入可视区域。
+    scroll_to_selected: bool,
+    /// 上一帧历史列表的垂直滚动偏移。
+    list_scroll_offset: f32,
+    /// 上一帧历史列表可视区域可容纳的行数（用于 PageUp/PageDown 步长）。
+    list_visible_rows: usize,
+    /// 搜索框的 egui 控件 id，用于判断焦点状态。
+    search_id: Option<egui::Id>,
     notice: Option<Notice>,
     /// 内联批量清空确认条是否展开（留在主窗口内，避免失焦自动隐藏）。
     clear_confirm_open: bool,
@@ -242,6 +271,10 @@ impl PyClipApp {
             window_configured: false,
             flags_reapplied: false,
             scroll_to_top: true,
+            scroll_to_selected: false,
+            list_scroll_offset: 0.0,
+            list_visible_rows: 8,
+            search_id: None,
             notice: None,
             clear_confirm_open: false,
             pending_clear_confirm: false,
@@ -503,7 +536,9 @@ impl PyClipApp {
         self.debounce.reset();
         self.list.filter = Filter::All;
         self.list.query.clear();
+        self.list.reset_selection();
         self.scroll_to_top = true;
+        self.scroll_to_selected = false;
         self.pending_focus = true;
         self.notice = None;
         self.clear_confirm_open = std::mem::take(&mut self.pending_clear_confirm);
@@ -902,9 +937,65 @@ impl PyClipApp {
         } else if escape_hides_window(self.auto_hide, escape_pressed) {
             // Esc 只在自动隐藏模式下隐藏窗口；`--no-auto-hide` 用于调试/常驻可见，不应被 Esc 关闭。
             self.hide_window(ctx);
+            return;
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.pending_focus = true;
+            return;
+        }
+
+        let ime_busy = self.ime_composing || self.ime_commit_frame;
+        let search_focused = self
+            .search_id
+            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
+        let allow_bare_delete = !search_focused && self.query.is_empty();
+
+        if let Some(action) = consume_list_keyboard_action(
+            ctx,
+            ime_busy,
+            self.list_visible_rows,
+            search_focused,
+            allow_bare_delete,
+        ) {
+            match action {
+                KeyboardAction::MoveSelection(delta) => {
+                    if self.list.move_selection(delta).is_some() {
+                        self.scroll_to_selected = true;
+                    }
+                }
+                KeyboardAction::SelectFirst => {
+                    if self.list.select_first().is_some() {
+                        self.scroll_to_selected = true;
+                    }
+                }
+                KeyboardAction::SelectLast => {
+                    if self.list.select_last().is_some() {
+                        self.scroll_to_selected = true;
+                    }
+                }
+                KeyboardAction::PasteSelected => {
+                    if let Some(id) = self.list.selected_id() {
+                        self.handle_row_action(ctx, RowAction::PasteAuto(id));
+                    }
+                }
+                KeyboardAction::CopySelectedOnly => {
+                    if let Some(id) = self.list.selected_id() {
+                        self.handle_row_action(ctx, RowAction::Paste(id));
+                    }
+                }
+                KeyboardAction::DeleteSelected => {
+                    if let Some(id) = self.list.selected_id() {
+                        self.handle_row_action(ctx, RowAction::Delete(id));
+                        self.scroll_to_selected = true;
+                    }
+                }
+                KeyboardAction::PasteSlot(slot) => {
+                    if let Some(id) = self.list.entry_id_at(slot) {
+                        self.list.select_index(slot);
+                        self.handle_row_action(ctx, RowAction::PasteAuto(id));
+                    }
+                }
+            }
         }
         if should_undo_delete(
             self.pending_delete.is_some(),
@@ -961,30 +1052,8 @@ impl PyClipApp {
 
     fn handle_row_action(&mut self, ctx: &egui::Context, action: RowAction) {
         match action {
-            RowAction::Paste(id) => {
-                let Some(entry) = self
-                    .list
-                    .entries
-                    .iter()
-                    .find(|entry| entry.id == id)
-                    .cloned()
-                else {
-                    return;
-                };
-                if entry.data_type == "IMAGE" {
-                    self.paste_image(ctx, &entry);
-                    return;
-                }
-                match arboard::Clipboard::new()
-                    .and_then(|mut clipboard| clipboard.set_text(entry.content.clone()))
-                {
-                    Ok(()) => {
-                        println!("[paste] 已写回剪贴板并隐藏窗口: #{}", entry.id);
-                        self.hide_window(ctx);
-                    }
-                    Err(err) => self.set_notice(format!("写入剪贴板失败：{err}")),
-                }
-            }
+            RowAction::Paste(id) => self.copy_entry_to_clipboard(ctx, id, false),
+            RowAction::PasteAuto(id) => self.copy_entry_to_clipboard(ctx, id, true),
             RowAction::ToggleFavorite(id) => {
                 let Some(current) = self
                     .list
@@ -1012,8 +1081,61 @@ impl PyClipApp {
         }
     }
 
+    /// 将指定条目写回系统剪贴板并隐藏窗口；`auto_paste` 为 true 时在支持环境下恢复焦点并发送 `Ctrl+V`。
+    fn copy_entry_to_clipboard(&mut self, ctx: &egui::Context, id: i64, auto_paste: bool) {
+        let Some(entry) = self
+            .list
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if entry.data_type == "IMAGE" {
+            self.paste_image(ctx, &entry, auto_paste);
+            return;
+        }
+        match arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(entry.content.clone()))
+        {
+            Ok(()) => self.finish_clipboard_write(ctx, entry.id, auto_paste),
+            Err(err) => self.set_notice(format!("写入剪贴板失败：{err}")),
+        }
+    }
+
+    /// 剪贴板写入成功后隐藏窗口，并在允许自动粘贴时恢复先前焦点并发送 `Ctrl+V`。
+    fn finish_clipboard_write(&mut self, ctx: &egui::Context, entry_id: i64, auto_paste: bool) {
+        if !auto_paste {
+            if let Some(system) = &self.system {
+                system.clear_previous_foreground_hwnd();
+            }
+            println!("[paste] 已仅复制到剪贴板并隐藏窗口: #{entry_id}");
+            self.hide_window(ctx);
+            return;
+        }
+
+        let target_hwnd = self
+            .system
+            .as_ref()
+            .and_then(|system| system.take_previous_foreground_hwnd());
+        println!("[paste] 已写回剪贴板并隐藏窗口: #{entry_id}");
+        // 走统一隐藏流程：提交待删除条目并下发隐藏命令。
+        self.hide_window(ctx);
+
+        if !self.auto_hide {
+            println!("[paste] --no-auto-hide 已启用，跳过自动粘贴");
+            return;
+        }
+        if let Some(hwnd) = target_hwnd {
+            platform::spawn_auto_paste(hwnd);
+        } else {
+            println!("[paste] 未记录有效的外部前台窗口，跳过自动粘贴");
+        }
+    }
+
     /// 图片回贴：路径必须位于当前数据库的 images 目录内，读取原图后写入剪贴板。
-    fn paste_image(&mut self, ctx: &egui::Context, entry: &HistoryEntry) {
+    fn paste_image(&mut self, ctx: &egui::Context, entry: &HistoryEntry, auto_paste: bool) {
         let Some(session) = self.session.as_ref() else {
             self.set_notice("数据库尚未打开，无法回贴图片");
             return;
@@ -1029,10 +1151,7 @@ impl PyClipApp {
                 };
                 match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(image))
                 {
-                    Ok(()) => {
-                        println!("[paste] 已写回图片并隐藏窗口: #{}", entry.id);
-                        self.hide_window(ctx);
-                    }
+                    Ok(()) => self.finish_clipboard_write(ctx, entry.id, auto_paste),
                     Err(err) => self.set_notice(format!("写入剪贴板图片失败：{err}")),
                 }
             }
@@ -1117,6 +1236,7 @@ impl PyClipApp {
                         }),
                 ),
         );
+        self.search_id = Some(response.id);
         if response.changed() {
             self.debounce.note_change(&self.query, Instant::now());
             // 输入事件所在帧的 logic 已经跑过，这里主动安排下一次轮询。
@@ -1330,17 +1450,35 @@ impl PyClipApp {
         let mut hovered_card: Option<(i64, Rect)> = None;
 
         let total = self.list.entries.len();
+        let selected_index = self.list.selected_index();
         let footer_height = 24.0;
         let available = (ui.available_height() - footer_height).max(120.0);
+        let spacing_y = ui.spacing().item_spacing.y;
+        self.list_visible_rows = ((available / (ROW_HEIGHT + spacing_y)).floor() as usize).max(1);
+
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("history-list")
             .auto_shrink([false, false])
             .max_height(available);
         if self.scroll_to_top {
             scroll = scroll.vertical_scroll_offset(0.0);
+            self.list_scroll_offset = 0.0;
+        } else if self.scroll_to_selected {
+            if let Some(selected) = selected_index {
+                if let Some(target_offset) = scroll_offset_for_row(
+                    selected,
+                    ROW_HEIGHT,
+                    spacing_y,
+                    self.list_scroll_offset,
+                    available,
+                ) {
+                    scroll = scroll.vertical_scroll_offset(target_offset);
+                    self.list_scroll_offset = target_offset;
+                }
+            }
         }
 
-        {
+        let scroll_output = {
             let entries = &self.list.entries;
             let mut thumbnails = self.thumbnails.as_mut();
             let line_counts = &mut self.line_counts;
@@ -1352,6 +1490,8 @@ impl PyClipApp {
                             ui,
                             palette,
                             entry,
+                            index,
+                            selected_index == Some(index),
                             &formatter,
                             &mut actions,
                             thumbnails.as_deref_mut(),
@@ -1364,10 +1504,12 @@ impl PyClipApp {
                 if end + PREFETCH_ROWS >= total {
                     want_more = true;
                 }
-            });
-        }
+            })
+        };
 
+        self.list_scroll_offset = scroll_output.state.clamped_offset().y;
         self.scroll_to_top = false;
+        self.scroll_to_selected = false;
         if want_more && self.list.has_more {
             self.load_more();
         }
@@ -1577,9 +1719,10 @@ impl eframe::App for PyClipApp {
         }
 
         self.follow_focus_and_theme(ctx);
-        self.handle_input(ctx);
+        // 先同步本帧 IME 组合/提交状态，再处理键盘导航与激活，避免误吞 IME 候选键或回车。
         self.track_ime(ctx);
         self.poll_events();
+        self.handle_input(ctx);
         self.poll_search(ctx);
         self.expire_notice(ctx);
         if let Some(thumbnails) = &mut self.thumbnails {
@@ -1658,10 +1801,13 @@ impl Drop for PyClipApp {
 
 /// 渲染单行卡片。返回 `Some(rect)` 表示这是一张正被指针悬停且需要悬停预览的卡片
 /// （`rect` 为卡片矩形），供上层绘制悬停预览浮层。
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     ui: &mut egui::Ui,
     palette: &Palette,
     entry: &HistoryEntry,
+    index: usize,
+    selected: bool,
     formatter: &TimestampFormatter,
     actions: &mut Vec<RowAction>,
     thumbnails: Option<&mut ThumbnailCache>,
@@ -1686,18 +1832,32 @@ fn render_row(
     };
     let mut needs_text_preview = false;
 
-    ui.painter().rect_filled(rect, 12.0, palette.card);
-    let border = if hovered {
-        palette.accent
+    let fill = if selected {
+        palette.card_selected
     } else {
-        palette.border
+        palette.card
+    };
+    ui.painter().rect_filled(rect, 12.0, fill);
+    let (stroke_width, border) = if selected {
+        (2.0, palette.accent)
+    } else if hovered {
+        (1.0, palette.accent)
+    } else {
+        (1.0, palette.border)
     };
     ui.painter().rect_stroke(
         rect,
         12.0,
-        Stroke::new(1.0, border),
+        Stroke::new(stroke_width, border),
         egui::StrokeKind::Inside,
     );
+    if selected {
+        let indicator = Rect::from_min_max(
+            pos2(rect.left() + 3.0, rect.top() + 10.0),
+            pos2(rect.left() + 6.0, rect.bottom() - 10.0),
+        );
+        ui.painter().rect_filled(indicator, 1.5, palette.accent);
+    }
 
     let inner = rect.shrink2(Vec2::new(12.0, 8.0));
     let mut child = ui.new_child(
@@ -1717,6 +1877,25 @@ fn render_row(
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                if let Some(slot) = slot_badge_label(index) {
+                    let (badge_fill, badge_text) = if selected {
+                        (palette.accent, palette.on_accent)
+                    } else {
+                        (palette.badge_bg, palette.badge_text)
+                    };
+                    egui::Frame::NONE
+                        .fill(badge_fill)
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(slot).size(10.0).strong().color(badge_text),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                }
                 // 卡片内的展示文字必须关闭文本选区（selectable(false)）：
                 // egui 0.38 默认可选中 Label 会注册 click_and_drag，在命中测试中
                 // 盖过整行的点击响应，导致点在文字上时卡片不触发回贴。
@@ -2178,6 +2357,109 @@ fn banner(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> 
     clicked
 }
 
+/// 前 10 条可见卡片的快捷槽位数字（`1`..`9` 对应第 1..9 条，`0` 对应第 10 条）。
+fn slot_badge_label(index: usize) -> Option<&'static str> {
+    match index {
+        0 => Some("1"),
+        1 => Some("2"),
+        2 => Some("3"),
+        3 => Some("4"),
+        4 => Some("5"),
+        5 => Some("6"),
+        6 => Some("7"),
+        7 => Some("8"),
+        8 => Some("9"),
+        9 => Some("0"),
+        _ => None,
+    }
+}
+
+/// 计算让目标行滚入可视区域所需的垂直偏移；已在可视区域内时返回 `None`。
+fn scroll_offset_for_row(
+    row_index: usize,
+    row_height: f32,
+    spacing_y: f32,
+    current_offset: f32,
+    viewport_height: f32,
+) -> Option<f32> {
+    let stride = row_height + spacing_y;
+    let row_top = row_index as f32 * stride;
+    let row_bottom = row_top + row_height;
+    if row_top < current_offset {
+        Some(row_top.max(0.0))
+    } else if row_bottom > current_offset + viewport_height {
+        Some((row_bottom - viewport_height).max(0.0))
+    } else {
+        None
+    }
+}
+
+/// 解析并消费列表键盘导航/激活/删除/快捷槽位按键；IME 组合或提交帧直接放行。
+fn consume_list_keyboard_action(
+    ctx: &egui::Context,
+    ime_busy: bool,
+    page_step: usize,
+    search_focused: bool,
+    allow_bare_delete: bool,
+) -> Option<KeyboardAction> {
+    if ime_busy {
+        return None;
+    }
+
+    const SLOT_KEYS: [(egui::Key, usize); 10] = [
+        (egui::Key::Num1, 0),
+        (egui::Key::Num2, 1),
+        (egui::Key::Num3, 2),
+        (egui::Key::Num4, 3),
+        (egui::Key::Num5, 4),
+        (egui::Key::Num6, 5),
+        (egui::Key::Num7, 6),
+        (egui::Key::Num8, 7),
+        (egui::Key::Num9, 8),
+        (egui::Key::Num0, 9),
+    ];
+
+    ctx.input_mut(|input| {
+        for (key, slot) in SLOT_KEYS {
+            if input.consume_key(egui::Modifiers::COMMAND, key) {
+                return Some(KeyboardAction::PasteSlot(slot));
+            }
+        }
+        if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter) {
+            return Some(KeyboardAction::CopySelectedOnly);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            return Some(KeyboardAction::PasteSelected);
+        }
+        if !search_focused && input.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete) {
+            return Some(KeyboardAction::DeleteSelected);
+        }
+        if allow_bare_delete && input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
+            return Some(KeyboardAction::DeleteSelected);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            return Some(KeyboardAction::MoveSelection(1));
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            return Some(KeyboardAction::MoveSelection(-1));
+        }
+        let step = page_step.max(1) as isize;
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+            return Some(KeyboardAction::MoveSelection(step));
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+            return Some(KeyboardAction::MoveSelection(-step));
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+            return Some(KeyboardAction::SelectFirst);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+            return Some(KeyboardAction::SelectLast);
+        }
+        None
+    })
+}
+
 /// 判断 Esc 是否应隐藏窗口：仅当自动隐藏开启时生效。
 ///
 /// `--no-auto-hide` 用于调试/常驻可见，此时 Esc 既不隐藏也不退出。
@@ -2255,9 +2537,10 @@ fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClearConfirmAction, Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2,
-        escape_hides_window, paint_failed_image_hover_preview, paint_text_hover_preview, pos2,
-        render_clear_confirm_bar, render_row, should_auto_hide,
+        ClearConfirmAction, KeyboardAction, Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2,
+        consume_list_keyboard_action, escape_hides_window, paint_failed_image_hover_preview,
+        paint_text_hover_preview, pos2, render_clear_confirm_bar, render_row,
+        scroll_offset_for_row, should_auto_hide, slot_badge_label,
     };
     use crate::format::TimestampFormatter;
     use crate::preview::{
@@ -2297,6 +2580,8 @@ mod tests {
                                     ui,
                                     &palette,
                                     entry,
+                                    0,
+                                    false,
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
@@ -2371,6 +2656,8 @@ mod tests {
                                     ui,
                                     &palette,
                                     entry,
+                                    0,
+                                    false,
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
@@ -2593,6 +2880,8 @@ mod tests {
                                     ui,
                                     &palette,
                                     &entry,
+                                    0,
+                                    false,
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
@@ -2901,6 +3190,10 @@ mod tests {
             window_configured: true,
             flags_reapplied: false,
             scroll_to_top: false,
+            scroll_to_selected: false,
+            list_scroll_offset: 0.0,
+            list_visible_rows: 8,
+            search_id: None,
             notice: None,
             clear_confirm_open: false,
             pending_clear_confirm: false,
@@ -3417,5 +3710,283 @@ mod tests {
             gap >= super::DELETE_FAVORITE_GAP + 4.0,
             "收藏与删除按钮间距过小: gap={gap}px"
         );
+    }
+    #[test]
+    fn slot_badge_maps_first_ten_rows_to_1_through_0() {
+        let labels: Vec<Option<&str>> = (0..12).map(slot_badge_label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                Some("1"),
+                Some("2"),
+                Some("3"),
+                Some("4"),
+                Some("5"),
+                Some("6"),
+                Some("7"),
+                Some("8"),
+                Some("9"),
+                Some("0"),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn scroll_offset_keeps_selected_row_in_viewport() {
+        let row_h = 68.0;
+        let spacing = 8.0;
+        let viewport = 300.0;
+
+        // 第 0 行在偏移 0 时已可见。
+        assert_eq!(
+            scroll_offset_for_row(0, row_h, spacing, 0.0, viewport),
+            None
+        );
+        // 第 5 行超出底部（top=380, bottom=448 > 300），应滚到 148。
+        assert_eq!(
+            scroll_offset_for_row(5, row_h, spacing, 0.0, viewport),
+            Some(148.0)
+        );
+        // 第 1 行在当前偏移 200 之上（top=76 < 200），应滚回 76。
+        assert_eq!(
+            scroll_offset_for_row(1, row_h, spacing, 200.0, viewport),
+            Some(76.0)
+        );
+    }
+
+    fn run_key_frame(
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        ime_busy: bool,
+        page_step: usize,
+        search_focused: bool,
+        allow_bare_delete: bool,
+    ) -> (Option<KeyboardAction>, bool) {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut action = None;
+        let mut key_still_present = false;
+        let output = ctx.run_ui(raw, |ui| {
+            action = consume_list_keyboard_action(
+                ui.ctx(),
+                ime_busy,
+                page_step,
+                search_focused,
+                allow_bare_delete,
+            );
+            key_still_present = ui.ctx().input(|input| input.key_pressed(key));
+        });
+        output.drop_without_applying_deltas();
+        (action, key_still_present)
+    }
+
+    #[test]
+    fn keyboard_shortcuts_dispatch_navigation_paste_copy_delete_and_slots() {
+        assert_eq!(
+            run_key_frame(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::MoveSelection(1))
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::ArrowUp,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::MoveSelection(-1))
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::PageDown,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::MoveSelection(6))
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::PageUp,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::MoveSelection(-6))
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Home,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::SelectFirst)
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::End,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::SelectLast)
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Enter,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::PasteSelected)
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Enter,
+                egui::Modifiers::SHIFT,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::CopySelectedOnly)
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Delete,
+                egui::Modifiers::SHIFT,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::DeleteSelected)
+        );
+        // 搜索框聚焦时，Shift+Delete 属于搜索框编辑（剪切选中文字），不能被列表删条目截走。
+        let (action, still_present) = run_key_frame(
+            egui::Key::Delete,
+            egui::Modifiers::SHIFT,
+            false,
+            6,
+            true,
+            false,
+        );
+        assert_eq!(action, None);
+        assert!(still_present, "搜索框聚焦时 Shift+Delete 必须透传");
+        // 搜索框聚焦或非空时，单独 Delete 留给搜索框编辑。
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Delete,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            None
+        );
+        // 搜索框为空且未聚焦时，单独 Delete 删除选中行。
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Delete,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                true
+            )
+            .0,
+            Some(KeyboardAction::DeleteSelected)
+        );
+        // Ctrl+1..0 映射到槽位 0..9。
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Num1,
+                egui::Modifiers::COMMAND,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::PasteSlot(0))
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Num0,
+                egui::Modifiers::COMMAND,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::PasteSlot(9))
+        );
+    }
+
+    #[test]
+    fn ime_composition_passes_arrow_and_enter_keys_through() {
+        let (action, still_present) = run_key_frame(
+            egui::Key::Enter,
+            egui::Modifiers::NONE,
+            true,
+            6,
+            false,
+            true,
+        );
+        assert_eq!(action, None);
+        assert!(still_present, "IME 组合/提交期间 Enter 必须透传给输入法");
+
+        let (action, still_present) = run_key_frame(
+            egui::Key::ArrowDown,
+            egui::Modifiers::NONE,
+            true,
+            6,
+            false,
+            true,
+        );
+        assert_eq!(action, None);
+        assert!(still_present, "IME 组合/提交期间方向键必须透传给输入法");
     }
 }

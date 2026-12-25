@@ -325,6 +325,182 @@ pub fn is_window_visible(hwnd: isize) -> bool {
     unsafe { IsWindowVisible(HWND(hwnd as *mut core::ffi::c_void)).as_bool() }
 }
 
+/// 过滤前台窗口句柄：忽略空句柄与本应用主窗口自身句柄。
+pub(crate) fn filter_foreground_hwnd(candidate: isize, ignore_hwnd: isize) -> Option<isize> {
+    if candidate == 0 || candidate == ignore_hwnd {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// 记录当前外部前台窗口句柄（忽略本应用主窗口自身）。
+#[cfg(windows)]
+pub fn capture_foreground_window(ignore_hwnd: isize) -> Option<isize> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        let raw = filter_foreground_hwnd(fg.0 as isize, ignore_hwnd)?;
+        if IsWindow(Some(HWND(raw as *mut core::ffi::c_void))).as_bool() {
+            Some(raw)
+        } else {
+            None
+        }
+    }
+}
+
+/// 在后台轻量线程中恢复先前前台窗口焦点并发送模拟 `Ctrl+V`。
+///
+/// 绝不阻塞 `eframe` UI 线程；目标窗口无效、焦点恢复被拒绝或 UIPI 提权边界拦截时
+/// 会静默回退并记录日志，剪贴板内容仍保持可用。
+#[cfg(windows)]
+pub fn spawn_auto_paste(target_hwnd: isize) {
+    if target_hwnd == 0 {
+        return;
+    }
+    let result = std::thread::Builder::new()
+        .name("pyclip-auto-paste".to_owned())
+        .spawn(move || match restore_focus_and_paste(target_hwnd) {
+            Ok(()) => println!("[paste] 已恢复焦点并发送自动粘贴（hwnd=0x{target_hwnd:X}）"),
+            Err(err) => eprintln!("[paste] 自动粘贴已跳过（仅保留剪贴板内容）: {err}"),
+        });
+    if let Err(err) = result {
+        eprintln!("[paste] 启动自动粘贴线程失败（仅保留剪贴板内容）: {err}");
+    }
+}
+
+#[cfg(windows)]
+fn restore_focus_and_paste(target_hwnd: isize) -> std::io::Result<()> {
+    use std::mem::size_of;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+        VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsWindow, SetForegroundWindow,
+    };
+
+    const HIDE_SETTLE_DELAY: Duration = Duration::from_millis(40);
+    const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(30);
+    const MODIFIER_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
+    const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    const MODIFIER_KEYS: [VIRTUAL_KEY; 11] = [
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+    const RELEASE_KEYS: [VIRTUAL_KEY; 8] = [
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+
+    let target = HWND(target_hwnd as *mut core::ffi::c_void);
+
+    // 等待本应用面板完成隐藏，避免与 winit 的 Visible(false) 竞态。
+    std::thread::sleep(HIDE_SETTLE_DELAY);
+
+    unsafe {
+        if !IsWindow(Some(target)).as_bool() {
+            return Err(std::io::Error::other("目标窗口已关闭或句柄无效"));
+        }
+
+        // 等待用户松开 Ctrl / Alt / Shift / Win，避免 Ctrl+1..0 或全局快捷键残留修饰键。
+        let deadline = Instant::now() + MODIFIER_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            let any_pressed = MODIFIER_KEYS
+                .iter()
+                .any(|&vk| GetAsyncKeyState(i32::from(vk.0)) < 0);
+            if !any_pressed {
+                break;
+            }
+            std::thread::sleep(MODIFIER_POLL_INTERVAL);
+        }
+
+        // 若超时后仍有修饰键处于按下状态，显式补发抬起事件防止合成畸形组合键。
+        let mut release_inputs = Vec::new();
+        for &vk in &RELEASE_KEYS {
+            if GetAsyncKeyState(i32::from(vk.0)) < 0 {
+                release_inputs.push(key_input(vk, KEYEVENTF_KEYUP));
+            }
+        }
+        if !release_inputs.is_empty() {
+            let _ = SendInput(&release_inputs, size_of::<INPUT>() as i32);
+        }
+
+        if !SetForegroundWindow(target).as_bool() {
+            return Err(std::io::Error::other(
+                "SetForegroundWindow 失败（可能受前台焦点限制或提权窗口隔离）",
+            ));
+        }
+
+        std::thread::sleep(FOCUS_SETTLE_DELAY);
+
+        if GetForegroundWindow() != target {
+            return Err(std::io::Error::other(
+                "焦点未落回目标窗口（可能受提权窗口隔离或窗口切换影响）",
+            ));
+        }
+
+        let paste_inputs = [
+            key_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+            key_input(VK_V, KEYBD_EVENT_FLAGS(0)),
+            key_input(VK_V, KEYEVENTF_KEYUP),
+            key_input(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        let sent = SendInput(&paste_inputs, size_of::<INPUT>() as i32);
+        if sent != paste_inputs.len() as u32 {
+            return Err(std::io::Error::other(format!(
+                "SendInput 仅发送 {sent}/{} 个按键事件（可能被 UIPI 拦截）",
+                paste_inputs.len()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn key_input(
+    vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
+) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT};
+
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
 /// 进程启动至今的毫秒数（用于冷启动测量）。
 #[cfg(windows)]
 pub fn process_age_ms() -> Option<u128> {
@@ -394,4 +570,25 @@ pub fn is_window_visible(_hwnd: isize) -> bool {
 #[cfg(not(windows))]
 pub fn process_age_ms() -> Option<u128> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn capture_foreground_window(_ignore_hwnd: isize) -> Option<isize> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn spawn_auto_paste(_target_hwnd: isize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_foreground_hwnd;
+
+    #[test]
+    fn filter_foreground_ignores_null_and_own_hwnd() {
+        assert_eq!(filter_foreground_hwnd(0, 100), None);
+        assert_eq!(filter_foreground_hwnd(100, 100), None);
+        assert_eq!(filter_foreground_hwnd(200, 100), Some(200));
+        assert_eq!(filter_foreground_hwnd(200, 0), Some(200));
+    }
 }
