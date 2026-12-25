@@ -1,11 +1,12 @@
-//! 图片卡片的悬停放大预览：悬停意图状态机、后台解码与 LRU 纹理缓存。
+//! 卡片的悬停预览：悬停意图状态机、图片后台解码与 LRU 纹理缓存、文本预览格式化与浮层布局。
 //!
 //! 设计要点：
 //! - 悬停状态机（[`HoverState`]）与 egui 解耦：指针停留超过 [`HOVER_DELAY`]
 //!   才展开预览，快速掠过列表时既不弹窗也不提交解码；
-//! - 解码线程读取原图 PNG，把最长边缩到 [`PREVIEW_MAX_PX`] 以内再回传，
-//!   布局尺寸由 [`panel_layout`] 等纯函数计算，便于单测；
-//! - 预览纹理按 LRU 缓存（条目数/字节双上限），来回悬停同一张图不重复解码。
+//! - 图片解码线程读取原图 PNG，把最长边缩到 [`PREVIEW_MAX_PX`] 以内再回传，
+//!   布局尺寸由 [`panel_layout`] / [`text_panel_layout`] 等纯函数计算，便于单测；
+//! - 预览纹理按 LRU 缓存（条目数/字节双上限），来回悬停同一张图不重复解码；
+//! - 文本预览保留原始换行、展开制表符并施加字符/行数上限，避免超大剪贴板卡顿渲染。
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use pyclip_core::ImageStore;
 
 use crate::texture_cache::{AsyncTextureCache, DecodedTexture, TextureCacheConfig, TextureState};
 
-/// 指针在图片卡片上停留多久后展开放大预览。
+/// 指针在卡片上停留多久后展开悬停预览。
 pub const HOVER_DELAY: Duration = Duration::from_millis(300);
 /// 预览纹理最长边（像素）：覆盖 360 逻辑像素在 125% 缩放下的物理像素需求。
 pub const PREVIEW_MAX_PX: u32 = 480;
@@ -24,18 +25,37 @@ pub const MAX_ENTRIES: usize = 8;
 /// 预览缓存估算字节上限（32MB）。
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 
+/// 行内单行预览的最大字符数（与 `app::preview_text` 一致）。
+pub const INLINE_PREVIEW_MAX_CHARS: usize = 240;
+/// 文本悬停预览展示的字符上限，防止多 MB 剪贴板条目拖慢渲染。
+pub const TEXT_PREVIEW_MAX_CHARS: usize = 1_500;
+/// 文本悬停预览展示的行数上限。
+pub const TEXT_PREVIEW_MAX_LINES: usize = 24;
+/// 文本悬停预览中制表符展开的固定空格数。
+pub const TAB_SPACES: usize = 4;
+
 /// 放大预览展示尺寸的下限（逻辑像素，最长边）。
 pub const MIN_DISPLAY_SIDE: f32 = 160.0;
 /// 放大预览展示尺寸的上限（逻辑像素，最长边）。
 pub const MAX_DISPLAY_SIDE: f32 = 360.0;
+/// 文本/错误浮层宽度下限（逻辑像素）。
+pub const TEXT_PANEL_MIN_WIDTH: f32 = 180.0;
+/// 文本/错误浮层宽度上限（逻辑像素）。
+pub const TEXT_PANEL_MAX_WIDTH: f32 = 388.0;
+/// 文本/错误浮层高度上限（逻辑像素）。
+pub const TEXT_PANEL_MAX_HEIGHT: f32 = 420.0;
 /// 预览浮层内边距（逻辑像素）。
 const PANEL_PADDING: f32 = 6.0;
+/// 文本/错误浮层内边距（逻辑像素）。
+pub const TEXT_PANEL_PADDING: f32 = 10.0;
 /// 预览浮层与悬停卡片之间的间距（逻辑像素）。
 const PANEL_GAP: f32 = 8.0;
 /// 预览浮层距窗口边缘的最小留白（逻辑像素）。
-const SCREEN_MARGIN: f32 = 8.0;
-/// 原图尺寸说明文字所占高度（逻辑像素）。
+pub const SCREEN_MARGIN: f32 = 8.0;
+/// 底部说明文字所占高度（逻辑像素）。
 const CAPTION_HEIGHT: f32 = 18.0;
+/// 文本正文与底部说明文字之间的间距（逻辑像素）。
+const CAPTION_GAP: f32 = 4.0;
 
 /// 一帧悬停状态机的输出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,19 +67,19 @@ pub enum HoverOutcome {
     Show(i64),
 }
 
-/// 图片卡片悬停状态机：记录开始悬停的条目与时刻，决定何时展开预览。
+/// 卡片悬停状态机：记录开始悬停的条目与时刻，决定何时展开预览。
 #[derive(Debug, Default)]
 pub struct HoverState {
-    /// 当前悬停的图片条目 id 与开始悬停时刻。
+    /// 当前悬停的条目 id 与开始悬停时刻。
     hovered: Option<(i64, Instant)>,
     /// 已展开预览的条目 id。
     active: Option<i64>,
 }
 
 impl HoverState {
-    /// 每帧调用：`hovered_image` 为本帧指针所在的图片条目 id。
-    pub fn update(&mut self, hovered_image: Option<i64>, now: Instant) -> HoverOutcome {
-        let Some(id) = hovered_image else {
+    /// 每帧调用：`hovered_entry` 为本帧指针所在的可预览条目 id。
+    pub fn update(&mut self, hovered_entry: Option<i64>, now: Instant) -> HoverOutcome {
+        let Some(id) = hovered_entry else {
             self.hovered = None;
             self.active = None;
             return HoverOutcome::Hidden { wake_in: None };
@@ -225,6 +245,206 @@ pub fn panel_layout(
     PanelLayout {
         panel,
         image,
+        caption_pos,
+    }
+}
+
+/// 文本悬停预览的格式化结果与统计信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextPreviewContent {
+    /// 保留 `\n`、制表符展开为空格、并受字符与行数上限约束的正文。
+    pub body: String,
+    /// 原始文本的总行数。
+    pub total_lines: usize,
+    /// 原始文本的总字符数（Unicode 标量值个数）。
+    pub total_chars: usize,
+    /// 是否因超出字符或行数上限而被截断。
+    pub truncated: bool,
+}
+
+impl TextPreviewContent {
+    /// 生成浮层底部说明文字（总行数、字符数与截断提示）。
+    pub fn caption(&self) -> String {
+        if self.truncated {
+            format!(
+                "{} 行 · {} 字符 · 预览已截断",
+                self.total_lines, self.total_chars
+            )
+        } else {
+            format!("{} 行 · {} 字符", self.total_lines, self.total_chars)
+        }
+    }
+}
+
+/// 统计文本的逻辑行数：同时兼容 `\r\n`、`\n` 与单独的 `\r`，末尾单个换行不额外计一行。
+pub fn count_lines(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut lines = 1usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if next < bytes.len() {
+                    lines += 1;
+                }
+                i = next;
+            }
+            b'\n' => {
+                let next = i + 1;
+                if next < bytes.len() {
+                    lines += 1;
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    lines
+}
+
+/// 判断文本/文件卡片在悬停时是否需要展开文本预览浮层。
+///
+/// 当完整条目无换行、无制表符、未超过行内字符上限，且单行渲染宽度能完整放入
+/// 卡片可用宽度内时返回 `false`，避免为短单行条目弹出冗余浮层。
+pub fn should_show_text_preview(raw: &str, single_line_width: f32, available_width: f32) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    for (idx, ch) in raw.chars().enumerate() {
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            return true;
+        }
+        if idx >= INLINE_PREVIEW_MAX_CHARS {
+            return true;
+        }
+    }
+    single_line_width > available_width
+}
+
+/// 格式化文本悬停预览内容：统一换行符为 `\n`，将 `\t` 展开为 [`TAB_SPACES`] 个空格，
+/// 并在达到 `max_chars` 或 `max_lines` 时截断。
+pub fn format_text_preview(raw: &str, max_chars: usize, max_lines: usize) -> TextPreviewContent {
+    let total_lines = count_lines(raw);
+    let total_chars = raw.chars().count();
+    let max_lines = max_lines.max(1);
+
+    let mut body = String::with_capacity(raw.len().min(max_chars.saturating_mul(2)));
+    let mut chars_emitted = 0usize;
+    let mut lines_emitted = if raw.is_empty() { 0 } else { 1 };
+    let mut truncated = false;
+
+    let mut iter = raw.chars().peekable();
+    while let Some(ch) = iter.next() {
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && iter.peek() == Some(&'\n') {
+                iter.next();
+            }
+            // 末尾换行直接结束，不追加多余空行也不标记截断。
+            if iter.peek().is_none() {
+                break;
+            }
+            if lines_emitted >= max_lines || chars_emitted + 1 > max_chars {
+                truncated = true;
+                break;
+            }
+            body.push('\n');
+            lines_emitted += 1;
+            chars_emitted += 1;
+        } else if ch == '\t' {
+            if chars_emitted + TAB_SPACES > max_chars {
+                truncated = true;
+                break;
+            }
+            for _ in 0..TAB_SPACES {
+                body.push(' ');
+            }
+            chars_emitted += TAB_SPACES;
+        } else {
+            if chars_emitted >= max_chars {
+                truncated = true;
+                break;
+            }
+            body.push(ch);
+            chars_emitted += 1;
+        }
+    }
+
+    if truncated {
+        body.push('…');
+    }
+
+    TextPreviewContent {
+        body,
+        total_lines,
+        total_chars,
+        truncated,
+    }
+}
+
+/// 文本/错误提示浮层的几何布局（逻辑像素、屏幕坐标）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextPanelLayout {
+    /// 整个浮层面板矩形（夹紧在 `screen` 内）。
+    pub panel: Rect,
+    /// 正文绘制与裁剪矩形（位于内边距之内、说明文字之上）。
+    pub content: Rect,
+    /// 底部说明文字的绘制中心点；不显示说明文字时为 `None`。
+    pub caption_pos: Option<Pos2>,
+}
+
+/// 计算文本或错误提示浮层的最大可用正文宽度（逻辑像素）。
+pub fn text_panel_max_content_width(screen: Rect) -> f32 {
+    let max_panel_width = (screen.width() - 2.0 * SCREEN_MARGIN).clamp(0.0, TEXT_PANEL_MAX_WIDTH);
+    (max_panel_width - 2.0 * TEXT_PANEL_PADDING).max(40.0)
+}
+
+/// 计算文本或错误提示浮层的布局：优先放在卡片正下方，放不下时翻到正上方，
+/// 最终尺寸与位置均夹紧在 `screen` 范围内（四周留 [`SCREEN_MARGIN`]）。
+pub fn text_panel_layout(
+    card: Rect,
+    content_size: Vec2,
+    screen: Rect,
+    with_caption: bool,
+) -> TextPanelLayout {
+    let max_panel_width = (screen.width() - 2.0 * SCREEN_MARGIN).clamp(0.0, TEXT_PANEL_MAX_WIDTH);
+    let max_panel_height =
+        (screen.height() - 2.0 * SCREEN_MARGIN).clamp(0.0, TEXT_PANEL_MAX_HEIGHT);
+    let caption_block = if with_caption {
+        CAPTION_HEIGHT + CAPTION_GAP
+    } else {
+        0.0
+    };
+    let min_width = TEXT_PANEL_MIN_WIDTH.min(max_panel_width);
+    let panel_width = (content_size.x + 2.0 * TEXT_PANEL_PADDING).clamp(min_width, max_panel_width);
+    let panel_height =
+        (content_size.y + 2.0 * TEXT_PANEL_PADDING + caption_block).min(max_panel_height);
+    let panel_size = Vec2::new(panel_width, panel_height);
+
+    let pos = place_panel(card, panel_size, screen, PANEL_GAP, SCREEN_MARGIN);
+    let panel = Rect::from_min_size(pos, panel_size);
+    let content_min = pos + Vec2::splat(TEXT_PANEL_PADDING);
+    let content_max = Pos2::new(
+        (panel.right() - TEXT_PANEL_PADDING).max(content_min.x),
+        (panel.bottom() - TEXT_PANEL_PADDING - caption_block).max(content_min.y),
+    );
+    let content = Rect::from_min_max(content_min, content_max);
+    let caption_pos = with_caption.then(|| {
+        Pos2::new(
+            panel.center().x,
+            panel.bottom() - TEXT_PANEL_PADDING - CAPTION_HEIGHT / 2.0,
+        )
+    });
+    TextPanelLayout {
+        panel,
+        content,
         caption_pos,
     }
 }
@@ -452,5 +672,112 @@ mod tests {
         assert!(plain.caption_pos.is_none());
         assert!((layout.panel.height() - plain.panel.height() - CAPTION_HEIGHT).abs() < 0.01);
         assert!(plain.panel.contains_rect(plain.image));
+    }
+
+    #[test]
+    fn count_lines_handles_lf_crlf_cr_and_trailing_newlines() {
+        assert_eq!(count_lines(""), 0);
+        assert_eq!(count_lines("single line"), 1);
+        assert_eq!(count_lines("single line\n"), 1);
+        assert_eq!(count_lines("single line\r\n"), 1);
+        assert_eq!(count_lines("a\nb"), 2);
+        assert_eq!(count_lines("a\nb\n"), 2);
+        assert_eq!(count_lines("a\n\nb"), 3);
+        assert_eq!(count_lines("a\r\nb\r\nc"), 3);
+        assert_eq!(count_lines("a\rb\rc"), 3);
+        assert_eq!(count_lines("\n"), 1);
+    }
+
+    #[test]
+    fn format_text_preview_preserves_newlines_expands_tabs_and_caps_output() {
+        let sample = "fn main() {\r\n\tprintln!(\"hi\");\n}\n";
+        let formatted = format_text_preview(sample, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES);
+        assert_eq!(formatted.body, "fn main() {\n    println!(\"hi\");\n}");
+        assert_eq!(formatted.total_lines, 3);
+        assert_eq!(formatted.total_chars, sample.chars().count());
+        assert!(!formatted.truncated);
+        assert_eq!(
+            formatted.caption(),
+            format!("3 行 · {} 字符", sample.chars().count())
+        );
+
+        // 超出行数上限时截断并标注。
+        let many_lines = (1..=30)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped_lines = format_text_preview(&many_lines, TEXT_PREVIEW_MAX_CHARS, 5);
+        assert!(capped_lines.truncated);
+        assert_eq!(capped_lines.total_lines, 30);
+        assert_eq!(capped_lines.body.lines().count(), 5);
+        assert!(capped_lines.body.ends_with('…'));
+        assert!(capped_lines.caption().contains("30 行"));
+        assert!(capped_lines.caption().contains("预览已截断"));
+
+        // 超出字符上限时截断并标注。
+        let long_text = "x".repeat(2_000);
+        let capped_chars = format_text_preview(&long_text, 100, TEXT_PREVIEW_MAX_LINES);
+        assert!(capped_chars.truncated);
+        assert_eq!(capped_chars.total_lines, 1);
+        assert_eq!(capped_chars.total_chars, 2_000);
+        assert_eq!(capped_chars.body.chars().count(), 101);
+        assert!(capped_chars.body.ends_with('…'));
+        assert!(capped_chars.caption().contains("2000 字符"));
+        assert!(capped_chars.caption().contains("预览已截断"));
+    }
+
+    #[test]
+    fn should_show_text_preview_suppresses_short_fitting_single_line() {
+        // 空文本不展示。
+        assert!(!should_show_text_preview("", 0.0, 360.0));
+        // 短单行且完整显示在卡片内：不展示冗余浮层。
+        assert!(!should_show_text_preview("hello world", 72.0, 360.0));
+        assert!(!should_show_text_preview("exact fit", 360.0, 360.0));
+
+        // 单行超宽被截断：展示。
+        assert!(should_show_text_preview(
+            "a long url or command",
+            420.0,
+            360.0
+        ));
+        // 含换行符：即使很短也展示。
+        assert!(should_show_text_preview("a\nb", 20.0, 360.0));
+        assert!(should_show_text_preview("a\rb", 20.0, 360.0));
+        // 含制表符：展示（恢复缩进）。
+        assert!(should_show_text_preview("a\tb", 20.0, 360.0));
+        // 超过行内 240 字符上限：展示。
+        let over_inline = "a".repeat(INLINE_PREVIEW_MAX_CHARS + 1);
+        assert!(should_show_text_preview(&over_inline, 100.0, 360.0));
+    }
+
+    #[test]
+    fn text_panel_layout_clamps_inside_viewport_and_flips_near_bottom() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+
+        // 卡片靠上：浮层出现在卡片下方且包含正文与说明文字。
+        let top_card = Rect::from_min_size(Pos2::new(16.0, 140.0), Vec2::new(388.0, 68.0));
+        let layout = text_panel_layout(top_card, Vec2::new(320.0, 120.0), screen, true);
+        assert!((layout.panel.top() - (top_card.bottom() + PANEL_GAP)).abs() < 0.01);
+        assert!(layout.panel.left() >= SCREEN_MARGIN);
+        assert!(layout.panel.right() <= screen.right() - SCREEN_MARGIN + 0.01);
+        assert!(layout.panel.contains_rect(layout.content));
+        let caption = layout.caption_pos.expect("应包含底部说明位置");
+        assert!(caption.y > layout.content.bottom() && caption.y < layout.panel.bottom());
+
+        // 卡片靠近底部：浮层翻转到卡片上方，不超出 420x800 视口。
+        let bottom_card = Rect::from_min_size(Pos2::new(16.0, 710.0), Vec2::new(388.0, 68.0));
+        let flipped = text_panel_layout(bottom_card, Vec2::new(360.0, 200.0), screen, true);
+        assert!(flipped.panel.bottom() <= bottom_card.top() - PANEL_GAP + 0.01);
+        assert!(flipped.panel.top() >= SCREEN_MARGIN);
+        assert!(flipped.panel.right() <= screen.right() - SCREEN_MARGIN + 0.01);
+
+        // 超大内容：面板尺寸被夹紧在上限与视口范围内。
+        let oversized = text_panel_layout(top_card, Vec2::new(900.0, 1200.0), screen, true);
+        assert!(oversized.panel.width() <= TEXT_PANEL_MAX_WIDTH + 0.01);
+        assert!(oversized.panel.height() <= TEXT_PANEL_MAX_HEIGHT + 0.01);
+        assert!(oversized.panel.left() >= SCREEN_MARGIN);
+        assert!(oversized.panel.right() <= screen.right() - SCREEN_MARGIN + 0.01);
+        assert!(oversized.panel.top() >= SCREEN_MARGIN);
+        assert!(oversized.panel.bottom() <= screen.bottom() - SCREEN_MARGIN + 0.01);
     }
 }
