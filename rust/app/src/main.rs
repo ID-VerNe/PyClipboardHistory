@@ -16,6 +16,7 @@ mod platform;
 mod preview;
 mod session;
 mod system;
+mod texture_cache;
 mod theme;
 mod thumbnails;
 

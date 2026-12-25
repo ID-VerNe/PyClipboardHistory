@@ -7,14 +7,13 @@
 //!   布局尺寸由 [`panel_layout`] 等纯函数计算，便于单测；
 //! - 预览纹理按 LRU 缓存（条目数/字节双上限），来回悬停同一张图不重复解码。
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
-use pyclip_core::{ImageStore, PreviewImage};
+use eframe::egui::{self, Pos2, Rect, TextureHandle, Vec2};
+use pyclip_core::ImageStore;
+
+use crate::texture_cache::{AsyncTextureCache, DecodedTexture, TextureCacheConfig, TextureState};
 
 /// 指针在图片卡片上停留多久后展开放大预览。
 pub const HOVER_DELAY: Duration = Duration::from_millis(300);
@@ -105,181 +104,59 @@ pub enum PreviewState {
     Failed,
 }
 
-struct Entry {
-    state: EntryState,
-    bytes: usize,
-}
-
-enum EntryState {
-    Loading,
-    Ready {
-        texture: TextureHandle,
-        original_width: u32,
-        original_height: u32,
-    },
-    Failed,
-}
-
-/// 解码线程回传的结果。
-struct DecodeResult {
-    path: PathBuf,
-    result: Result<PreviewImage, String>,
-}
-
 /// 有界 LRU 放大预览缓存。
 pub struct PreviewCache {
-    entries: HashMap<PathBuf, Entry>,
-    /// 最近使用的在队尾，头部队列最先淘汰。
-    order: VecDeque<PathBuf>,
-    bytes: usize,
-    decode_tx: Option<Sender<PathBuf>>,
-    result_rx: Receiver<DecodeResult>,
-    pending: HashSet<PathBuf>,
+    inner: AsyncTextureCache<(u32, u32)>,
 }
 
 impl PreviewCache {
     /// 创建缓存并启动预览解码线程。
     pub fn new(store: ImageStore, ctx: egui::Context) -> Self {
-        let (decode_tx, job_rx) = mpsc::channel::<PathBuf>();
-        let (result_tx, result_rx) = mpsc::channel::<DecodeResult>();
-        let spawned = thread::Builder::new()
-            .name("pyclip-preview-decode".to_owned())
-            .spawn(move || {
-                while let Ok(path) = job_rx.recv() {
-                    let result = store
-                        .decode_preview_rgba(&path, PREVIEW_MAX_PX)
-                        .map_err(|err| err.to_string());
-                    if result_tx.send(DecodeResult { path, result }).is_err() {
-                        break;
-                    }
-                    // 解码完成后唤醒 UI 上传纹理。
-                    ctx.request_repaint();
-                }
-            });
-        if let Err(err) = spawned {
-            eprintln!("[preview] 无法启动预览解码线程: {err}");
-        }
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            bytes: 0,
-            decode_tx: Some(decode_tx),
-            result_rx,
-            pending: HashSet::new(),
-        }
+        let inner = AsyncTextureCache::new(
+            TextureCacheConfig {
+                max_entries: MAX_ENTRIES,
+                max_bytes: MAX_BYTES,
+                thread_name: "pyclip-preview-decode",
+                texture_prefix: "preview:",
+                log_tag: "preview",
+                spawn_error_label: "无法启动预览解码线程",
+                decode_error_label: "解码原图失败",
+                decode: move |path: &Path| {
+                    store
+                        .decode_preview_rgba(path, PREVIEW_MAX_PX)
+                        .map(|preview| DecodedTexture {
+                            width: preview.width,
+                            height: preview.height,
+                            rgba: preview.rgba,
+                            metadata: (preview.original_width, preview.original_height),
+                        })
+                        .map_err(|err| err.to_string())
+                },
+            },
+            ctx,
+        );
+        Self { inner }
     }
 
     /// 查询放大预览；未命中时提交后台解码并返回 `Loading`。
     pub fn get(&mut self, path: &str) -> PreviewState {
-        if path.is_empty() {
-            return PreviewState::Failed;
-        }
-        let key = PathBuf::from(path);
-
-        if let Some(entry) = self.entries.get(&key) {
-            let state = match &entry.state {
-                EntryState::Ready {
-                    texture,
-                    original_width,
-                    original_height,
-                } => PreviewState::Ready {
-                    texture: texture.clone(),
-                    original_width: *original_width,
-                    original_height: *original_height,
-                },
-                EntryState::Loading => PreviewState::Loading,
-                EntryState::Failed => PreviewState::Failed,
-            };
-            self.touch(&key);
-            return state;
-        }
-
-        self.entries.insert(
-            key.clone(),
-            Entry {
-                state: EntryState::Loading,
-                bytes: 0,
+        match self.inner.get(path) {
+            TextureState::Ready {
+                texture,
+                metadata: (original_width, original_height),
+            } => PreviewState::Ready {
+                texture,
+                original_width,
+                original_height,
             },
-        );
-        self.order.push_back(key.clone());
-        self.pending.insert(key.clone());
-        if let Some(tx) = &self.decode_tx {
-            if tx.send(key).is_err() {
-                self.mark_failed(&PathBuf::from(path));
-            }
-        } else {
-            self.mark_failed(&PathBuf::from(path));
+            TextureState::Loading => PreviewState::Loading,
+            TextureState::Failed => PreviewState::Failed,
         }
-        self.evict();
-        PreviewState::Loading
     }
 
     /// 排空解码结果并上传纹理；每帧在 logic 中调用。
     pub fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.result_rx.try_recv() {
-            self.pending.remove(&result.path);
-            match result.result {
-                Ok(preview) => {
-                    let bytes = preview.rgba.len();
-                    let image = ColorImage::from_rgba_unmultiplied(
-                        [preview.width as usize, preview.height as usize],
-                        &preview.rgba,
-                    );
-                    let texture = ctx.load_texture(
-                        format!("preview:{}", result.path.display()),
-                        image,
-                        TextureOptions::LINEAR,
-                    );
-                    if let Some(entry) = self.entries.get_mut(&result.path) {
-                        self.bytes = self.bytes.saturating_sub(entry.bytes) + bytes;
-                        entry.state = EntryState::Ready {
-                            texture,
-                            original_width: preview.original_width,
-                            original_height: preview.original_height,
-                        };
-                        entry.bytes = bytes;
-                    } else {
-                        // 解码期间条目可能已被淘汰，直接丢弃纹理。
-                        drop(texture);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("[preview] 解码原图失败 {}: {err}", result.path.display());
-                    self.mark_failed(&result.path);
-                }
-            }
-        }
-        self.evict();
-    }
-
-    /// 把 key 移到 LRU 队尾。
-    fn touch(&mut self, key: &PathBuf) {
-        if let Some(position) = self.order.iter().position(|item| item == key) {
-            self.order.remove(position);
-            self.order.push_back(key.clone());
-        }
-    }
-
-    fn mark_failed(&mut self, key: &PathBuf) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            self.bytes = self.bytes.saturating_sub(entry.bytes);
-            entry.bytes = 0;
-            entry.state = EntryState::Failed;
-        }
-        self.pending.remove(key);
-    }
-
-    /// 超过条目数或字节上限时从队头淘汰。
-    fn evict(&mut self) {
-        while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
-            let Some(key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&key) {
-                self.bytes = self.bytes.saturating_sub(entry.bytes);
-            }
-            self.pending.remove(&key);
-        }
+        self.inner.poll(ctx);
     }
 }
 
@@ -375,20 +252,9 @@ fn place_panel(card: Rect, panel_size: Vec2, screen: Rect, gap: f32, margin: f32
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
 
-    /// 不挂解码线程的缓存：`get` 只登记条目（随后立即标记为失败），不涉及纹理上传。
-    fn cache_without_decoder() -> PreviewCache {
-        let (_result_tx, result_rx) = mpsc::channel::<DecodeResult>();
-        PreviewCache {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            bytes: 0,
-            decode_tx: None,
-            result_rx,
-            pending: HashSet::new(),
-        }
-    }
+    use super::*;
 
     fn key(index: usize) -> PathBuf {
         PathBuf::from(format!("C:/images/img_{index:03}.png"))
@@ -482,25 +348,27 @@ mod tests {
 
     #[test]
     fn cache_capacity_holds_a_full_hover_window_and_evicts_lru() {
-        let mut cache = cache_without_decoder();
+        let mut cache = PreviewCache {
+            inner: AsyncTextureCache::without_decoder(MAX_ENTRIES, MAX_BYTES),
+        };
         for index in 0..MAX_ENTRIES {
             assert!(matches!(
                 cache.get(&key(index).to_string_lossy()),
                 PreviewState::Loading
             ));
         }
-        assert_eq!(cache.entries.len(), MAX_ENTRIES);
+        assert_eq!(cache.inner.len(), MAX_ENTRIES);
 
         // 重新访问最早的一条：它应被移到 MRU 端，不再最先淘汰。
         cache.get(&key(0).to_string_lossy());
         cache.get("C:/images/img_over.png");
-        assert_eq!(cache.entries.len(), MAX_ENTRIES);
-        assert!(cache.entries.contains_key(&key(0)));
-        assert!(!cache.entries.contains_key(&key(1)));
+        assert_eq!(cache.inner.len(), MAX_ENTRIES);
+        assert!(cache.inner.contains(&key(0)));
+        assert!(!cache.inner.contains(&key(1)));
         assert!(
             cache
-                .entries
-                .contains_key(&PathBuf::from("C:/images/img_over.png"))
+                .inner
+                .contains(&PathBuf::from("C:/images/img_over.png"))
         );
 
         // 已命中缓存的失败条目不会再次提交解码（保持 Failed）。
