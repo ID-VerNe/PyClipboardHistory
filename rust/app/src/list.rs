@@ -51,9 +51,9 @@ impl Filter {
 /// 行内操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
-    /// 点击整行或按 Shift+Enter：仅写回剪贴板并隐藏窗口，不发送自动粘贴。
+    /// Shift+点击整行或按 Shift+Enter：仅写回剪贴板并隐藏窗口，不发送自动粘贴。
     Paste(i64),
-    /// 按 Enter / Ctrl+1..0：写回剪贴板、隐藏窗口并在支持时自动粘贴。
+    /// 点击整行或按 Enter / Ctrl+1..0：写回剪贴板、隐藏窗口并在支持时自动粘贴。
     PasteAuto(i64),
     /// 切换收藏。
     ToggleFavorite(i64),

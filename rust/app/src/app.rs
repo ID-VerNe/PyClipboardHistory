@@ -46,6 +46,11 @@ const NOTICE_DURATION: Duration = Duration::from_secs(4);
 const UNDO_DELETE_WINDOW: Duration = Duration::from_secs(5);
 /// 卡片内“删除”与“收藏”按钮之间的额外水平间距，降低误触概率。
 const DELETE_FAVORITE_GAP: f32 = 8.0;
+/// 底部两行状态与快捷键提示区域的预留高度。
+const FOOTER_HEIGHT: f32 = 42.0;
+/// 底部快捷键速览文案。
+const FOOTER_SHORTCUT_HINT: &str =
+    "点击/Enter 粘贴 · Shift 仅复制 · Ctrl+1~0 快贴 · ↑↓ 选择 · Del 删除";
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 
@@ -1768,7 +1773,7 @@ impl PyClipApp {
 
         let total = self.list.entries.len();
         let selected_index = self.list.selected_index();
-        let footer_height = 24.0;
+        let footer_height = FOOTER_HEIGHT;
         let available = (ui.available_height() - footer_height).max(120.0);
         let spacing_y = ui.spacing().item_spacing.y;
         self.list_visible_rows = ((available / (ROW_HEIGHT + spacing_y)).floor() as usize).max(1);
@@ -1964,31 +1969,20 @@ impl PyClipApp {
     }
 
     fn render_footer(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        ui.add_space(4.0);
         let count = self.list.entries.len();
         let (text, retry) = if self.list.loading_more {
-            ("正在加载更多…".to_owned(), false)
+            ("正在加载更多…", false)
         } else if self.list.more_error.is_some() {
-            ("加载更多失败，点击重试".to_owned(), true)
+            ("加载更多失败，点击重试", true)
         } else if self.list.has_more {
-            ("滚动加载更多".to_owned(), false)
+            ("滚动加载更多", false)
         } else {
-            ("已加载全部".to_owned(), false)
+            ("已加载全部", false)
         };
-        ui.horizontal(|ui| {
-            let label = ui.add(
-                egui::Label::new(
-                    RichText::new(format!("已加载 {count} 条 · {text}"))
-                        .size(10.5)
-                        .color(palette.muted),
-                )
-                .sense(egui::Sense::click()),
-            );
-            if retry && label.clicked() {
-                self.list.retry_more();
-                self.load_more();
-            }
-        });
+        if render_footer_contents(ui, palette, count, text, retry) {
+            self.list.retry_more();
+            self.load_more();
+        }
     }
 }
 
@@ -2149,6 +2143,8 @@ fn render_row(
             .or_insert_with(|| count_lines(raw_text))
     };
     let mut needs_text_preview = false;
+    let mut badge_clicked = false;
+    let mut badge_hovered = false;
 
     let fill = if selected {
         palette.card_selected
@@ -2201,18 +2197,28 @@ fn render_row(
                     } else {
                         (palette.badge_bg, palette.badge_text)
                     };
-                    egui::Frame::NONE
+                    let badge = egui::Frame::NONE
                         .fill(badge_fill)
                         .corner_radius(4.0)
-                        .inner_margin(Margin::symmetric(5, 1))
+                        .inner_margin(Margin::symmetric(4, 1))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(slot).size(10.0).strong().color(badge_text),
+                                    RichText::new(slot).size(9.5).strong().color(badge_text),
                                 )
                                 .selectable(false),
                             );
                         });
+                    let badge_response = badge
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_text(format!("按 {slot} 直接粘贴"));
+                    if badge_response.clicked() {
+                        badge_clicked = true;
+                    }
+                    if badge_response.hovered() {
+                        badge_hovered = true;
+                    }
                 }
                 // 卡片内的展示文字必须关闭文本选区（selectable(false)）：
                 // egui 0.38 默认可选中 Label 会注册 click_and_drag，在命中测试中
@@ -2299,12 +2305,17 @@ fn render_row(
         });
     });
 
-    if response.clicked() {
-        actions.push(RowAction::Paste(entry.id));
+    if response.clicked() || badge_clicked {
+        let shift_held = ui.input(|input| input.modifiers.shift);
+        if shift_held {
+            actions.push(RowAction::Paste(entry.id));
+        } else {
+            actions.push(RowAction::PasteAuto(entry.id));
+        }
     }
-    if hovered {
+    if hovered || badge_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        if is_image || needs_text_preview {
+        if hovered && (is_image || needs_text_preview) {
             return Some(rect);
         }
     }
@@ -2715,19 +2726,57 @@ fn banner(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> 
     clicked
 }
 
-/// 前 10 条可见卡片的快捷槽位数字（`1`..`9` 对应第 1..9 条，`0` 对应第 10 条）。
+/// 绘制底部两行信息（已加载状态 + 快捷键速览）；当处于可重试错误态且用户点击状态行时返回 `true`。
+fn render_footer_contents(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    count: usize,
+    status_text: &str,
+    retry: bool,
+) -> bool {
+    ui.add_space(4.0);
+    let mut retry_clicked = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal(|ui| {
+            let label = ui.add(
+                egui::Label::new(
+                    RichText::new(format!("已加载 {count} 条 · {status_text}"))
+                        .size(10.5)
+                        .color(palette.muted),
+                )
+                .sense(egui::Sense::click()),
+            );
+            if retry && label.clicked() {
+                retry_clicked = true;
+            }
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(FOOTER_SHORTCUT_HINT)
+                    .size(10.0)
+                    .color(palette.muted),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    });
+    retry_clicked
+}
+
+/// 前 10 条可见卡片的快捷槽位标签（`Ctrl+1`..`Ctrl+9` 对应第 1..9 条，`Ctrl+0` 对应第 10 条）。
 fn slot_badge_label(index: usize) -> Option<&'static str> {
     match index {
-        0 => Some("1"),
-        1 => Some("2"),
-        2 => Some("3"),
-        3 => Some("4"),
-        4 => Some("5"),
-        5 => Some("6"),
-        6 => Some("7"),
-        7 => Some("8"),
-        8 => Some("9"),
-        9 => Some("0"),
+        0 => Some("Ctrl+1"),
+        1 => Some("Ctrl+2"),
+        2 => Some("Ctrl+3"),
+        3 => Some("Ctrl+4"),
+        4 => Some("Ctrl+5"),
+        5 => Some("Ctrl+6"),
+        6 => Some("Ctrl+7"),
+        7 => Some("Ctrl+8"),
+        8 => Some("Ctrl+9"),
+        9 => Some("Ctrl+0"),
         _ => None,
     }
 }
@@ -2913,6 +2962,15 @@ mod tests {
     ///
     /// `point` 接收卡片矩形并返回点击位置；返回卡片矩形与本次点击触发的行内操作。
     fn click_row(entry: &HistoryEntry, point: impl Fn(Rect) -> Pos2) -> (Rect, Vec<RowAction>) {
+        click_row_with_modifiers(entry, egui::Modifiers::NONE, point)
+    }
+
+    /// 用无头 egui 在卡片上模拟带修饰键的左键点击（移动 → 按下 → 抬起）。
+    fn click_row_with_modifiers(
+        entry: &HistoryEntry,
+        modifiers: egui::Modifiers,
+        point: impl Fn(Rect) -> Pos2,
+    ) -> (Rect, Vec<RowAction>) {
         let palette = Palette::for_theme(egui::Theme::Dark);
         let formatter = TimestampFormatter::now();
         let ctx = egui::Context::default();
@@ -2967,19 +3025,20 @@ mod tests {
         let rect = *row_rect.borrow();
         let pos = point(rect);
         render(input(vec![
+            egui::Event::ModifiersChanged(modifiers),
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
                 pressed: true,
-                modifiers: egui::Modifiers::NONE,
+                modifiers,
             },
         ]));
         render(input(vec![egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         }]));
         let triggered = actions.borrow().clone();
         (rect, triggered)
@@ -3103,7 +3162,7 @@ mod tests {
     fn clicking_card_padding_pastes() {
         let entry = long_text_entry(1);
         let (_, actions) = click_row(&entry, |r| pos2(r.left() + 4.0, r.center().y));
-        assert_eq!(actions, vec![RowAction::Paste(1)]);
+        assert_eq!(actions, vec![RowAction::PasteAuto(1)]);
     }
 
     #[test]
@@ -3112,18 +3171,28 @@ mod tests {
         // 修复前点在类型标签与预览文字上都不会触发回贴。
         let entry = long_text_entry(2);
 
-        // 顶部类型标签 "TEXT" 所在位置
-        let (_, actions) = click_row(&entry, |r| pos2(r.left() + 20.0, r.top() + 16.0));
-        assert_eq!(actions, vec![RowAction::Paste(2)], "点类型标签应触发回贴");
+        // 顶部快捷槽位徽章 "Ctrl+1" 与类型标签 "TEXT" 所在位置
+        let (_, badge_actions) = click_row(&entry, |r| pos2(r.left() + 20.0, r.top() + 16.0));
+        assert_eq!(
+            badge_actions,
+            vec![RowAction::PasteAuto(2)],
+            "点快捷槽位徽章应触发自动粘贴"
+        );
+        let (_, type_actions) = click_row(&entry, |r| pos2(r.left() + 68.0, r.top() + 16.0));
+        assert_eq!(
+            type_actions,
+            vec![RowAction::PasteAuto(2)],
+            "点类型标签应触发自动粘贴"
+        );
 
-        // 沿卡片中线纵向扫过（含顶部行与预览文字行），每一处都应触发回贴
+        // 沿卡片中线纵向扫过（含顶部行与预览文字行），每一处都应触发自动粘贴
         let mut offset = 2.0;
         while offset < ROW_HEIGHT - 2.0 {
             let (_, actions) = click_row(&entry, move |r| pos2(r.center().x, r.top() + offset));
             assert_eq!(
                 actions,
-                vec![RowAction::Paste(2)],
-                "点击卡片中线 top+{offset} 未触发回贴"
+                vec![RowAction::PasteAuto(2)],
+                "点击卡片中线 top+{offset} 未触发自动粘贴"
             );
             offset += 2.0;
         }
@@ -3136,19 +3205,40 @@ mod tests {
         let (_, actions) = click_row(&entry, |r| {
             pos2(r.left() + 12.0 + 22.0, r.top() + 8.0 + 22.0)
         });
-        assert_eq!(actions, vec![RowAction::Paste(7)]);
+        assert_eq!(actions, vec![RowAction::PasteAuto(7)]);
 
-        // 缩略图右侧：类型标签 "IMAGE" 与预览文字“图片 · 点击贴回原图”所在的竖线
+        // 缩略图右侧：快捷徽章、类型标签 "IMAGE" 与预览文字“图片 · 点击贴回原图”所在的竖线
         let mut offset = 2.0;
         while offset < ROW_HEIGHT - 2.0 {
             let (_, actions) = click_row(&entry, move |r| pos2(r.left() + 90.0, r.top() + offset));
             assert_eq!(
                 actions,
-                vec![RowAction::Paste(7)],
-                "点击图片卡片文字区 top+{offset} 未触发回贴"
+                vec![RowAction::PasteAuto(7)],
+                "点击图片卡片文字区 top+{offset} 未触发自动粘贴"
             );
             offset += 2.0;
         }
+    }
+
+    #[test]
+    fn shift_clicking_card_copies_without_auto_paste() {
+        let text_entry = long_text_entry(10);
+        let (_, text_actions) =
+            click_row_with_modifiers(&text_entry, egui::Modifiers::SHIFT, |r| r.center());
+        assert_eq!(text_actions, vec![RowAction::Paste(10)]);
+
+        // Shift+点击快捷槽位徽章同样只复制不自动粘贴
+        let (_, badge_actions) =
+            click_row_with_modifiers(&text_entry, egui::Modifiers::SHIFT, |r| {
+                pos2(r.left() + 20.0, r.top() + 16.0)
+            });
+        assert_eq!(badge_actions, vec![RowAction::Paste(10)]);
+
+        let img_entry = image_entry(11);
+        let (_, img_actions) = click_row_with_modifiers(&img_entry, egui::Modifiers::SHIFT, |r| {
+            pos2(r.left() + 90.0, r.center().y)
+        });
+        assert_eq!(img_actions, vec![RowAction::Paste(11)]);
     }
 
     #[test]
@@ -3292,7 +3382,7 @@ mod tests {
             }],
             true,
         );
-        assert_eq!(*actions.borrow(), vec![RowAction::Paste(21)]);
+        assert_eq!(*actions.borrow(), vec![RowAction::PasteAuto(21)]);
         let panel = *overlay_rect.borrow();
         assert!(panel.width() > 0.0 && panel.height() > 0.0);
         assert!(panel.left() >= SCREEN_MARGIN);
@@ -3343,7 +3433,7 @@ mod tests {
                     pos2(x, y)
                 });
                 match actions.as_slice() {
-                    [RowAction::Paste(id)] => {
+                    [RowAction::PasteAuto(id)] => {
                         assert_eq!(*id, 3);
                         paste += 1;
                     }
@@ -4071,25 +4161,237 @@ mod tests {
         );
     }
     #[test]
-    fn slot_badge_maps_first_ten_rows_to_1_through_0() {
+    fn slot_badge_maps_first_ten_rows_to_ctrl_1_through_0() {
         let labels: Vec<Option<&str>> = (0..12).map(slot_badge_label).collect();
         assert_eq!(
             labels,
             vec![
-                Some("1"),
-                Some("2"),
-                Some("3"),
-                Some("4"),
-                Some("5"),
-                Some("6"),
-                Some("7"),
-                Some("8"),
-                Some("9"),
-                Some("0"),
+                Some("Ctrl+1"),
+                Some("Ctrl+2"),
+                Some("Ctrl+3"),
+                Some("Ctrl+4"),
+                Some("Ctrl+5"),
+                Some("Ctrl+6"),
+                Some("Ctrl+7"),
+                Some("Ctrl+8"),
+                Some("Ctrl+9"),
+                Some("Ctrl+0"),
                 None,
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn narrow_favorite_image_card_keeps_buttons_clickable_with_ctrl_badge() {
+        let mut entry = image_entry(43);
+        entry.is_favorite = true;
+        let (rect, _) = click_row(&entry, |r| r.center());
+        let y = rect.top() + 18.0;
+        let mut badge_paste = 0;
+        let mut favorite = 0;
+        let mut delete = 0;
+        let mut x = rect.left() + 60.0;
+        while x < rect.right() {
+            let (_, actions) = click_row(&entry, move |_| pos2(x, y));
+            match actions.as_slice() {
+                [RowAction::PasteAuto(43)] => badge_paste += 1,
+                [RowAction::ToggleFavorite(43)] => favorite += 1,
+                [RowAction::Delete(43)] => delete += 1,
+                other => panic!("窄图片卡片顶部行 ({x:.1}, {y:.1}) 点击结果异常: {other:?}"),
+            }
+            x += 4.0;
+        }
+        assert!(badge_paste > 0, "图片卡片顶部非按钮区域应触发自动粘贴");
+        assert!(favorite > 0, "收藏按钮应保持可点击");
+        assert!(delete > 0, "删除按钮应保持可点击");
+    }
+
+    #[test]
+    fn hovering_slot_badge_opens_tooltip_without_blocking_click() {
+        fn shapes_contain_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+            fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.text().contains(needle),
+                    egui::Shape::Vec(children) => {
+                        children.iter().any(|child| shape_contains(child, needle))
+                    }
+                    _ => false,
+                }
+            }
+            shapes
+                .iter()
+                .any(|clipped| shape_contains(&clipped.shape, needle))
+        }
+
+        let entry = short_text_entry(44);
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let formatter = TimestampFormatter::now();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+            style.spacing.button_padding = Vec2::new(10.0, 4.0);
+        });
+        let row_rect = RefCell::new(Rect::NOTHING);
+        let actions = RefCell::new(Vec::new());
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(super::WINDOW_WIDTH, super::WINDOW_HEIGHT),
+        );
+
+        let run = |time: f64, events: Vec<egui::Event>| -> bool {
+            actions.borrow_mut().clear();
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(palette.bg))
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                let before = ui.cursor().min;
+                                let width = ui.available_width();
+                                let _ = render_row(
+                                    ui,
+                                    &palette,
+                                    &entry,
+                                    0,
+                                    false,
+                                    &formatter,
+                                    &mut actions.borrow_mut(),
+                                    None,
+                                    &mut std::collections::HashMap::new(),
+                                );
+                                let mut rect = row_rect.borrow_mut();
+                                if *rect == Rect::NOTHING {
+                                    *rect =
+                                        Rect::from_min_size(before, Vec2::new(width, ROW_HEIGHT));
+                                }
+                            });
+                    });
+            });
+            let has_tooltip = shapes_contain_text(&output.shapes, "按 Ctrl+1 直接粘贴");
+            output.drop_without_applying_deltas();
+            has_tooltip
+        };
+
+        run(0.0, vec![]);
+        run(0.1, vec![]);
+        let rect = *row_rect.borrow();
+        let badge_pos = pos2(rect.left() + 20.0, rect.top() + 16.0);
+        run(0.2, vec![egui::Event::PointerMoved(badge_pos)]);
+        run(1.5, vec![]);
+        let tooltip_shown = run(1.55, vec![]);
+        assert!(
+            tooltip_shown,
+            "悬停在 Ctrl+1 徽章上应弹出“按 Ctrl+1 直接粘贴”提示"
+        );
+
+        run(
+            1.6,
+            vec![egui::Event::PointerButton {
+                pos: badge_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run(
+            1.65,
+            vec![egui::Event::PointerButton {
+                pos: badge_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            *actions.borrow(),
+            vec![RowAction::PasteAuto(44)],
+            "点击带悬停提示的徽章应仍触发自动粘贴"
+        );
+    }
+
+    #[test]
+    fn footer_renders_two_lines_within_reserved_height_and_supports_retry() {
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(super::WINDOW_WIDTH, super::WINDOW_HEIGHT),
+        );
+        let footer_rect = RefCell::new(Rect::NOTHING);
+        let retried = RefCell::new(false);
+
+        let run = |events: Vec<egui::Event>| {
+            *retried.borrow_mut() = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(palette.bg))
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                let top = ui.cursor().min;
+                                let width = ui.available_width();
+                                let clicked = super::render_footer_contents(
+                                    ui,
+                                    &palette,
+                                    50,
+                                    "加载更多失败，点击重试",
+                                    true,
+                                );
+                                *retried.borrow_mut() = clicked;
+                                let bottom = ui.cursor().min.y;
+                                *footer_rect.borrow_mut() =
+                                    Rect::from_min_max(top, pos2(top.x + width, bottom));
+                            });
+                    });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        run(vec![]);
+        run(vec![]);
+        let rect = *footer_rect.borrow();
+        assert!(
+            rect.height() <= super::FOOTER_HEIGHT,
+            "两行底部区域高度 ({}) 超出预留高度 FOOTER_HEIGHT ({})",
+            rect.height(),
+            super::FOOTER_HEIGHT
+        );
+        assert!(
+            rect.right() <= screen.right() - 16.0 + 0.01,
+            "底部区域不应超出 420.0 面板宽度"
+        );
+
+        let click_pos = pos2(rect.left() + 40.0, rect.top() + 10.0);
+        run(vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        run(vec![egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(*retried.borrow(), "点击加载更多失败状态行应触发重试");
     }
 
     #[test]
