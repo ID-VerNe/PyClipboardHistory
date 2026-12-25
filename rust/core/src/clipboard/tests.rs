@@ -673,3 +673,273 @@ fn pause_gates_files_and_resume_skips_paused_files() {
     }
     monitor.stop();
 }
+
+#[test]
+fn extract_executable_name_handles_windows_unix_and_bare_names() {
+    assert_eq!(
+        extract_executable_name(r"C:\Program Files\KeePassXC\KeePassXC.exe"),
+        Some("KeePassXC.exe".to_owned())
+    );
+    assert_eq!(
+        extract_executable_name("/usr/bin/keepassxc"),
+        Some("keepassxc".to_owned())
+    );
+    assert_eq!(
+        extract_executable_name("  putty.exe  "),
+        Some("putty.exe".to_owned())
+    );
+    assert_eq!(extract_executable_name(""), None);
+    assert_eq!(extract_executable_name("   "), None);
+    assert_eq!(extract_executable_name(r"\\\"), None);
+}
+
+#[test]
+fn wildcard_process_matching_handles_exact_wildcards_case_and_paths() {
+    assert!(matches_process_pattern("KeePass.exe", "keepass.exe"));
+    assert!(matches_process_pattern(
+        r"C:\Program Files\KeePass\KeePass.exe",
+        "KEEPASS.EXE"
+    ));
+    assert!(!matches_process_pattern("notepad.exe", "keepass.exe"));
+
+    assert!(matches_process_pattern("KeePassXC.exe", "keepass*"));
+    assert!(matches_process_pattern("KeePass.exe", "keepass*"));
+    assert!(matches_process_pattern("1Password.exe", "*pass*"));
+    assert!(matches_process_pattern("Bitwarden.exe", "*.exe"));
+    assert!(matches_process_pattern("putty-64bit.exe", "putty*bit*.exe"));
+    assert!(matches_process_pattern("anything.exe", "***"));
+    assert!(!matches_process_pattern("putty.exe", "keepass*"));
+    assert!(!matches_process_pattern("keepass.exe", ""));
+    assert!(!matches_process_pattern("", "keepass*"));
+
+    // 线性复杂度回归：大量连续星号不产生指数回溯。
+    let long_name = format!("{}.exe", "a".repeat(200));
+    assert!(!matches_process_pattern(&long_name, "a*a*a*a*a*a*a*b"));
+}
+
+#[test]
+fn privacy_config_json_round_trip_ignores_unknown_and_legacy_fields() {
+    // 默认配置包含常见密码管理器。
+    let defaults = PrivacyConfig::default();
+    assert!(defaults.filter_privacy_formats);
+    assert!(defaults.is_process_excluded("KeePass.exe"));
+    assert!(defaults.is_process_excluded("1Password.exe"));
+    assert!(defaults.is_process_excluded("Bitwarden.exe"));
+
+    // 添加/去重/移除与 JSON 往返（不再落盘，持久化由 app_settings 负责）。
+    let mut custom = PrivacyConfig {
+        filter_privacy_formats: false,
+        excluded_processes: vec!["putty*".to_owned()],
+    };
+    assert!(custom.add_excluded_process("  MyApp\\Special.exe "));
+    assert!(!custom.add_excluded_process("PUTTY*"), "大小写不敏感去重");
+    assert!(!custom.add_excluded_process("   "), "空白规则应拒绝");
+
+    let loaded = PrivacyConfig::from_json(&custom.to_json()).expect("JSON 往返应成功");
+    assert_eq!(loaded, custom);
+
+    // 未知字段忽略；旧版本遗留的 paused 字段可读但不持久化。
+    let with_unknown = r#"{
+        "filter_privacy_formats": false,
+        "paused": true,
+        "future_flag": 123,
+        "future_obj": {"nested": [true, null, "ok"]},
+        "excluded_processes": ["keepass.exe", "ssh*.exe"]
+    }"#;
+    let parsed = PrivacyConfig::from_json(with_unknown).expect("含未知字段应兼容解析");
+    assert!(!parsed.filter_privacy_formats);
+    assert_eq!(
+        parsed.excluded_processes,
+        vec!["keepass.exe".to_owned(), "ssh*.exe".to_owned()]
+    );
+    assert!(!parsed.to_json().contains("paused"), "暂停状态不得被持久化");
+
+    assert!(PrivacyConfig::from_json("not-json").is_err());
+    assert!(PrivacyConfig::from_json(r#"{"paused": 123}"#).is_err());
+}
+
+struct SourceQueuedReader {
+    items: Arc<Mutex<VecDeque<CapturedItem>>>,
+    last_filter_privacy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ClipboardReader for SourceQueuedReader {
+    fn read(&mut self) -> Option<String> {
+        match self.read_capture() {
+            Some(CapturePayload::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn set_filter_privacy_formats(&mut self, enabled: bool) {
+        self.last_filter_privacy
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn read_with_source(&mut self) -> Option<(String, Option<String>)> {
+        let item = self.read_capture_with_source()?;
+        match item.payload {
+            CapturePayload::Text(text) => Some((text, item.source_process)),
+            CapturePayload::Image { .. } | CapturePayload::Files(_) => None,
+        }
+    }
+
+    fn read_capture_with_source(&mut self) -> Option<CapturedItem> {
+        self.items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+    }
+}
+
+#[test]
+fn monitor_excludes_text_and_images_from_excluded_processes_and_fails_open() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = dir.path().join("clipboard.db");
+    let db = Arc::new(Mutex::new(Db::open(&db_path).expect("打开数据库失败")));
+    let images = crate::image::ImageStore::from_db_path(&db_path);
+
+    let items = Arc::new(Mutex::new(VecDeque::from([
+        CapturedItem {
+            payload: CapturePayload::Text("keepass-master-password".to_owned()),
+            source_process: Some("KeePass.exe".to_owned()),
+        },
+        CapturedItem {
+            payload: CapturePayload::Image {
+                width: 2,
+                height: 2,
+                rgba: vec![99u8; 2 * 2 * 4],
+            },
+            source_process: Some("PuTTY-portable.exe".to_owned()),
+        },
+        CapturedItem {
+            payload: CapturePayload::Text("elevated-but-allowed".to_owned()),
+            source_process: None,
+        },
+        CapturedItem {
+            payload: CapturePayload::Text("normal-note".to_owned()),
+            source_process: Some("notepad.exe".to_owned()),
+        },
+        CapturedItem {
+            payload: CapturePayload::Image {
+                width: 2,
+                height: 2,
+                rgba: vec![123u8; 2 * 2 * 4],
+            },
+            source_process: Some("mspaint.exe".to_owned()),
+        },
+    ])));
+    let filter_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = channel();
+
+    let privacy = PrivacyConfig {
+        filter_privacy_formats: true,
+        excluded_processes: vec!["keepass.exe".to_owned(), "putty*".to_owned()],
+    };
+
+    let mut monitor = ClipboardMonitor::new(Arc::clone(&db), Duration::from_millis(5))
+        .with_images(images)
+        .with_privacy_config(privacy);
+    monitor
+        .start_with_events_reader(
+            SourceQueuedReader {
+                items,
+                last_filter_privacy: Arc::clone(&filter_flag),
+            },
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .expect("启动监听失败");
+
+    let mut captured_texts = Vec::new();
+    let mut captured_images = 0usize;
+    for _ in 0..3 {
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("应收到 3 条允许的捕获事件")
+        {
+            CaptureEvent::Text(text) => captured_texts.push(text.content),
+            CaptureEvent::Image(_) => captured_images += 1,
+            CaptureEvent::Files(_) => panic!("不应出现文件事件"),
+        }
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "被排除的文本和图片不得触发事件"
+    );
+    monitor.stop();
+
+    assert_eq!(
+        captured_texts,
+        vec!["elevated-but-allowed".to_owned(), "normal-note".to_owned()]
+    );
+    assert_eq!(captured_images, 1);
+    assert!(filter_flag.load(std::sync::atomic::Ordering::SeqCst));
+
+    let guard = db.lock().unwrap();
+    assert_eq!(guard.history_count().unwrap(), 3);
+    let leaked = guard
+        .get_history(HistoryFilter::All, Some("keepass-master-password"), 10, 0)
+        .unwrap();
+    assert!(leaked.is_empty(), "被排除进程的秘密不得进入数据库或 FTS5");
+}
+
+#[test]
+fn monitor_runtime_privacy_config_update_takes_effect_immediately() {
+    let (_dir, db) = temp_db();
+    let items = Arc::new(Mutex::new(VecDeque::new()));
+    let filter_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (tx, rx) = channel();
+
+    let mut monitor = ClipboardMonitor::new(Arc::clone(&db), Duration::from_millis(5));
+    monitor
+        .start_with_reader(
+            SourceQueuedReader {
+                items: Arc::clone(&items),
+                last_filter_privacy: Arc::clone(&filter_flag),
+            },
+            move |capture| {
+                let _ = tx.send(capture);
+            },
+        )
+        .expect("启动监听失败");
+
+    items.lock().unwrap().push_back(CapturedItem {
+        payload: CapturePayload::Text("before-rule".to_owned()),
+        source_process: Some("custom-vault.exe".to_owned()),
+    });
+    let first = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("更新规则前应捕获");
+    assert_eq!(first.content, "before-rule");
+
+    monitor.update_privacy_config(PrivacyConfig {
+        filter_privacy_formats: false,
+        excluded_processes: vec!["custom-vault*".to_owned()],
+    });
+    std::thread::sleep(Duration::from_millis(25));
+
+    items.lock().unwrap().push_back(CapturedItem {
+        payload: CapturePayload::Text("secret-after-rule".to_owned()),
+        source_process: Some("Custom-Vault.exe".to_owned()),
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "热更新规则后应立即排除匹配进程"
+    );
+    assert!(
+        !filter_flag.load(std::sync::atomic::Ordering::SeqCst),
+        "隐私格式过滤开关应实时同步给读取器"
+    );
+
+    monitor.stop();
+    let guard = db.lock().unwrap();
+    assert_eq!(guard.history_count().unwrap(), 1);
+    assert!(
+        guard
+            .get_history(HistoryFilter::Text, Some("secret-after-rule"), 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+}

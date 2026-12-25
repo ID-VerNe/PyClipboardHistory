@@ -17,11 +17,12 @@ pub use files::{
 };
 pub use monitor::{ClipboardMonitor, DEFAULT_INTERVAL, MonitorError, TextCapture};
 pub use privacy::{
-    FORMAT_CAN_INCLUDE_IN_HISTORY, FORMAT_CAN_UPLOAD_TO_CLOUD, FORMAT_CLIPBOARD_VIEWER_IGNORE,
-    FORMAT_EXCLUDE_FROM_MONITOR, PrivacyMarkers, parse_dword,
+    DEFAULT_EXCLUDED_PROCESSES, FORMAT_CAN_INCLUDE_IN_HISTORY, FORMAT_CAN_UPLOAD_TO_CLOUD,
+    FORMAT_CLIPBOARD_VIEWER_IGNORE, FORMAT_EXCLUDE_FROM_MONITOR, PrivacyConfig, PrivacyConfigError,
+    PrivacyMarkers, extract_executable_name, matches_process_pattern, parse_dword,
 };
 pub use reader::{
-    CapturePayload, ClipboardReader, DefaultClipboardReader, default_reader,
+    CapturePayload, CapturedItem, ClipboardReader, DefaultClipboardReader, default_reader,
     write_files_to_clipboard,
 };
 
