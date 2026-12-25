@@ -68,6 +68,8 @@ pub struct ListState {
     /// 已生效（防抖后）的搜索词，空串表示普通列表。
     pub query: String,
     pub entries: Vec<HistoryEntry>,
+    /// 当前键盘选中的行下标；列表为空时为 `None`。
+    pub selected_index: Option<usize>,
     pub has_more: bool,
     pub loading_first: bool,
     pub loading_more: bool,
@@ -83,6 +85,67 @@ impl ListState {
         Self::default()
     }
 
+    /// 返回当前键盘选中的条目。
+    pub fn selected_entry(&self) -> Option<&HistoryEntry> {
+        self.selected_index.and_then(|idx| self.entries.get(idx))
+    }
+
+    /// 向下移动选中项（到达末尾时钳制在最后一行）。
+    pub fn select_next(&mut self) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.selected_index = None;
+            return None;
+        }
+        let last = self.entries.len() - 1;
+        let next = self
+            .selected_index
+            .map_or(0, |idx| idx.saturating_add(1).min(last));
+        self.selected_index = Some(next);
+        Some(next)
+    }
+
+    /// 向上移动选中项（到达顶部时钳制在第 0 行）。
+    pub fn select_prev(&mut self) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.selected_index = None;
+            return None;
+        }
+        let prev = self.selected_index.map_or(0, |idx| idx.saturating_sub(1));
+        self.selected_index = Some(prev);
+        Some(prev)
+    }
+
+    /// 跳转到第一行。
+    pub fn select_first(&mut self) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.selected_index = None;
+            return None;
+        }
+        self.selected_index = Some(0);
+        Some(0)
+    }
+
+    /// 跳转到最后一行。
+    pub fn select_last(&mut self) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.selected_index = None;
+            return None;
+        }
+        let last = self.entries.len() - 1;
+        self.selected_index = Some(last);
+        Some(last)
+    }
+
+    /// 将 `selected_index` 钳制在合法范围内；列表为空时置为 `None`。
+    fn clamp_selection(&mut self) {
+        if self.entries.is_empty() {
+            self.selected_index = None;
+        } else {
+            let last = self.entries.len() - 1;
+            self.selected_index = Some(self.selected_index.map_or(0, |idx| idx.min(last)));
+        }
+    }
+
     /// 开始一次首屏查询：generation 自增并重置分页状态。
     pub fn begin_first(&mut self) -> (u64, HistoryFilter, Option<String>) {
         self.generation = self.generation.wrapping_add(1);
@@ -91,6 +154,7 @@ impl ListState {
         self.has_more = false;
         self.error = None;
         self.more_error = None;
+        self.clamp_selection();
         let query = non_empty(&self.query);
         (self.generation, self.filter.history_filter(), query)
     }
@@ -121,6 +185,7 @@ impl ListState {
         }
         self.has_more = reached_page_limit(entries.len());
         self.entries = entries;
+        self.selected_index = (!self.entries.is_empty()).then_some(0);
         self.loading_first = false;
         self.loading_more = false;
         self.error = None;
@@ -142,6 +207,7 @@ impl ListState {
         self.entries.truncate(MAX_ITEMS);
         self.has_more = reached_page_limit(page_len) && self.entries.len() < MAX_ITEMS;
         self.loading_more = false;
+        self.clamp_selection();
         true
     }
 
@@ -175,6 +241,7 @@ impl ListState {
         self.entries.truncate(MAX_ITEMS);
         // 与 Electron 一致：合并后达到一页才允许继续加载更多。
         self.has_more = self.entries.len() >= PAGE_SIZE as usize;
+        self.clamp_selection();
         true
     }
 
@@ -200,11 +267,13 @@ impl ListState {
         if !value && self.filter == Filter::Favorites {
             self.entries.retain(|entry| entry.id != id);
         }
+        self.clamp_selection();
     }
 
     /// 本地移除一条记录。
     pub fn remove_entry(&mut self, id: i64) {
         self.entries.retain(|entry| entry.id != id);
+        self.clamp_selection();
     }
 
     /// 把条目移到顶部（同 id 先移除），并截断到上限。
@@ -213,6 +282,7 @@ impl ListState {
         self.entries.retain(|existing| existing.id != id);
         self.entries.insert(0, entry);
         self.entries.truncate(MAX_ITEMS);
+        self.clamp_selection();
     }
 
     /// 处理一次捕获（文本或图片）；匹配当前筛选/搜索时增量插到顶部并返回 `true`。
@@ -647,5 +717,128 @@ mod tests {
         assert!(state.merge_fuzzy(generation, extra));
         assert!(state.has_more);
         assert_eq!(state.entries.len(), PAGE_SIZE as usize);
+    }
+
+    #[test]
+    fn selection_initializes_on_non_empty_first_page_and_resets_when_empty() {
+        let mut state = ListState::new();
+        assert_eq!(state.selected_index, None);
+        assert!(state.selected_entry().is_none());
+
+        let (gen1, _, _) = state.begin_first();
+        assert!(state.apply_first(gen1, vec![entry(10), entry(20), entry(30)]));
+        assert_eq!(state.selected_index, Some(0));
+        assert_eq!(state.selected_entry().map(|e| e.id), Some(10));
+
+        // 移动选中项后重新加载首屏应重置到第 0 行。
+        state.select_last();
+        assert_eq!(state.selected_index, Some(2));
+        let (gen2, _, _) = state.begin_first();
+        assert!(state.apply_first(gen2, vec![entry(100), entry(200)]));
+        assert_eq!(state.selected_index, Some(0));
+        assert_eq!(state.selected_entry().map(|e| e.id), Some(100));
+
+        // 过期 generation 不得覆盖选中项。
+        state.select_next();
+        assert_eq!(state.selected_index, Some(1));
+        assert!(!state.apply_first(gen1, vec![entry(1)]));
+        assert_eq!(state.selected_index, Some(1));
+
+        // 首屏为空时选中项回到 None。
+        let (gen3, _, _) = state.begin_first();
+        assert!(state.apply_first(gen3, Vec::new()));
+        assert_eq!(state.selected_index, None);
+        assert!(state.selected_entry().is_none());
+    }
+
+    #[test]
+    fn selection_stepping_clamps_at_list_bounds_and_handles_empty() {
+        let mut state = ListState::new();
+        assert_eq!(state.select_next(), None);
+        assert_eq!(state.select_prev(), None);
+        assert_eq!(state.select_first(), None);
+        assert_eq!(state.select_last(), None);
+
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, vec![entry(1), entry(2), entry(3)]);
+        assert_eq!(state.selected_index, Some(0));
+
+        // 顶部继续向上仍停留在 0。
+        assert_eq!(state.select_prev(), Some(0));
+        assert_eq!(state.select_next(), Some(1));
+        assert_eq!(state.select_next(), Some(2));
+        // 底部继续向下仍停留在末尾。
+        assert_eq!(state.select_next(), Some(2));
+        assert_eq!(state.select_first(), Some(0));
+        assert_eq!(state.select_last(), Some(2));
+        assert_eq!(state.select_prev(), Some(1));
+    }
+
+    #[test]
+    fn selection_preserves_and_clamps_across_pagination_and_fuzzy_merge() {
+        let mut state = ListState::new();
+        let (gen1, _, _) = state.begin_first();
+        state.apply_first(gen1, vec![entry(1), entry(2), entry(3)]);
+        state.has_more = true;
+        state.select_last();
+        assert_eq!(state.selected_index, Some(2));
+
+        // 加载更多保留当前选中下标。
+        let (_, _, _, offset) = state.begin_more().expect("允许加载更多");
+        assert!(state.apply_more(gen1, offset, vec![entry(4), entry(5)]));
+        assert_eq!(state.selected_index, Some(2));
+
+        // 首屏 SQL 为空时，模糊兜底并入结果后应自动选中第 0 行。
+        let (gen2, _, _) = state.begin_first();
+        state.apply_first(gen2, Vec::new());
+        assert_eq!(state.selected_index, None);
+        assert!(state.merge_fuzzy(gen2, vec![entry(11), entry(12)]));
+        assert_eq!(state.selected_index, Some(0));
+        assert_eq!(state.selected_entry().map(|e| e.id), Some(11));
+    }
+
+    #[test]
+    fn selection_clamps_on_delete_unfavorite_and_capture() {
+        // 删除末尾选中项时向前钳制，删空后变为 None。
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, vec![entry(1), entry(2), entry(3)]);
+        state.select_last();
+        assert_eq!(state.selected_index, Some(2));
+
+        state.remove_entry(3);
+        assert_eq!(state.selected_index, Some(1));
+        state.remove_entry(1);
+        assert_eq!(state.selected_index, Some(0));
+        state.remove_entry(2);
+        assert_eq!(state.selected_index, None);
+
+        // 从空列表收到新捕获时自动选中第 0 行。
+        assert!(state.on_capture(&text_capture(10, "first", true)));
+        assert_eq!(state.selected_index, Some(0));
+        assert!(state.on_capture(&text_capture(11, "second", true)));
+        state.select_last();
+        assert_eq!(state.selected_index, Some(1));
+
+        // 收藏筛选下取消收藏移出列表时钳制选中项并在清空后置为 None。
+        state.filter = Filter::Favorites;
+        state.set_favorite(10, false);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.selected_index, Some(0));
+        state.set_favorite(11, false);
+        assert!(state.entries.is_empty());
+        assert_eq!(state.selected_index, None);
+    }
+
+    #[test]
+    fn begin_first_after_clear_entries_clears_selection() {
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, vec![entry(1), entry(2)]);
+        assert_eq!(state.selected_index, Some(0));
+
+        state.entries.clear();
+        state.begin_first();
+        assert_eq!(state.selected_index, None);
     }
 }

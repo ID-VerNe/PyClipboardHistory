@@ -41,6 +41,7 @@ const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 struct Palette {
     bg: Color32,
     card: Color32,
+    card_selected: Color32,
     field: Color32,
     border: Color32,
     text: Color32,
@@ -59,6 +60,7 @@ impl Palette {
             egui::Theme::Dark => Self {
                 bg: Color32::from_rgb(24, 24, 28),
                 card: Color32::from_rgb(37, 37, 43),
+                card_selected: Color32::from_rgb(50, 44, 72),
                 field: Color32::from_rgb(31, 31, 36),
                 border: Color32::from_rgb(58, 58, 68),
                 text: Color32::from_rgb(236, 236, 242),
@@ -73,6 +75,7 @@ impl Palette {
             egui::Theme::Light => Self {
                 bg: Color32::from_rgb(245, 245, 248),
                 card: Color32::from_rgb(255, 255, 255),
+                card_selected: Color32::from_rgb(241, 236, 255),
                 field: Color32::from_rgb(255, 255, 255),
                 border: Color32::from_rgb(220, 220, 228),
                 text: Color32::from_rgb(32, 32, 38),
@@ -127,6 +130,7 @@ pub struct PyClipApp {
     window_configured: bool,
     flags_reapplied: bool,
     scroll_to_top: bool,
+    scroll_to_selected: bool,
     notice: Option<Notice>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
@@ -184,6 +188,7 @@ impl PyClipApp {
             window_configured: false,
             flags_reapplied: false,
             scroll_to_top: true,
+            scroll_to_selected: false,
             notice: None,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
             shutdown_done: false,
@@ -244,6 +249,7 @@ impl PyClipApp {
         self.hover_preview = HoverState::default();
         let (generation, filter, query) = self.list.begin_first();
         self.scroll_to_top = true;
+        self.scroll_to_selected = false;
 
         let Some(session) = self.session.as_ref() else {
             self.list
@@ -608,6 +614,14 @@ impl PyClipApp {
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.pending_focus = true;
         }
+        if let Some(action) = consume_list_keyboard_input(
+            ctx,
+            &mut self.list,
+            self.ime_composing || self.ime_commit_frame,
+            &mut self.scroll_to_selected,
+        ) {
+            self.handle_row_action(ctx, action);
+        }
     }
 
     /// 维护 IME 组合状态：Preedit 非空表示组合中，Commit/空 Preedit 表示结束。
@@ -914,15 +928,29 @@ impl PyClipApp {
 
         {
             let entries = &self.list.entries;
+            let selected_index = self.list.selected_index;
+            let scroll_to_selected = self.scroll_to_selected && !self.scroll_to_top;
             let mut thumbnails = self.thumbnails.as_mut();
             scroll.show_rows(ui, ROW_HEIGHT, total, |ui, range| {
                 let end = range.end;
+                if scroll_to_selected {
+                    if let Some(selected_idx) = selected_index {
+                        let target = row_rect_in_viewport(
+                            ui.max_rect(),
+                            range.start,
+                            selected_idx,
+                            ui.spacing().item_spacing.y,
+                        );
+                        ui.scroll_to_rect(target, None);
+                    }
+                }
                 for index in range {
                     if let Some(entry) = entries.get(index) {
                         if let Some(rect) = render_row(
                             ui,
                             palette,
                             entry,
+                            selected_index == Some(index),
                             &formatter,
                             &mut actions,
                             thumbnails.as_deref_mut(),
@@ -931,13 +959,14 @@ impl PyClipApp {
                         }
                     }
                 }
-                if end + PREFETCH_ROWS >= total {
+                if should_prefetch_more(end, selected_index, total) {
                     want_more = true;
                 }
             });
         }
 
         self.scroll_to_top = false;
+        self.scroll_to_selected = false;
         if want_more && self.list.has_more {
             self.load_more();
         }
@@ -1114,8 +1143,8 @@ impl eframe::App for PyClipApp {
         }
 
         self.follow_focus_and_theme(ctx);
-        self.handle_input(ctx);
         self.track_ime(ctx);
+        self.handle_input(ctx);
         self.poll_events();
         self.poll_search(ctx);
         self.expire_notice(ctx);
@@ -1198,6 +1227,7 @@ fn render_row(
     ui: &mut egui::Ui,
     palette: &Palette,
     entry: &HistoryEntry,
+    selected: bool,
     formatter: &TimestampFormatter,
     actions: &mut Vec<RowAction>,
     thumbnails: Option<&mut ThumbnailCache>,
@@ -1209,18 +1239,17 @@ fn render_row(
     }
 
     let hovered = response.hovered();
-    ui.painter().rect_filled(rect, 12.0, palette.card);
-    let border = if hovered {
-        palette.accent
-    } else {
-        palette.border
-    };
-    ui.painter().rect_stroke(
-        rect,
-        12.0,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
+    let (fill, stroke) = row_visuals(palette, selected, hovered);
+    ui.painter().rect_filled(rect, 12.0, fill);
+    ui.painter()
+        .rect_stroke(rect, 12.0, stroke, egui::StrokeKind::Inside);
+    if selected {
+        let indicator = Rect::from_min_max(
+            pos2(rect.left() + 3.0, rect.top() + 10.0),
+            pos2(rect.left() + 6.0, rect.bottom() - 10.0),
+        );
+        ui.painter().rect_filled(indicator, 1.5, palette.accent);
+    }
 
     let inner = rect.shrink2(Vec2::new(12.0, 8.0));
     let mut child = ui.new_child(
@@ -1528,6 +1557,82 @@ fn escape_hides_window(auto_hide: bool, escape_pressed: bool) -> bool {
     auto_hide && escape_pressed
 }
 
+/// 处理列表键盘导航与回车回贴；在 IME 组合或提交帧内完全放行，避免误触。
+fn consume_list_keyboard_input(
+    ctx: &egui::Context,
+    list: &mut ListState,
+    ime_busy: bool,
+    scroll_to_selected: &mut bool,
+) -> Option<RowAction> {
+    if ime_busy {
+        return None;
+    }
+    let (down, up, home, end, enter) = ctx.input_mut(|input| {
+        (
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Home),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::End),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+        )
+    });
+
+    let navigated = if down {
+        list.select_next().is_some()
+    } else if up {
+        list.select_prev().is_some()
+    } else if home {
+        list.select_first().is_some()
+    } else if end {
+        list.select_last().is_some()
+    } else {
+        false
+    };
+    if navigated {
+        *scroll_to_selected = true;
+    }
+
+    if enter && !list.loading_first {
+        return list
+            .selected_entry()
+            .map(|entry| RowAction::Paste(entry.id));
+    }
+    None
+}
+
+/// 计算单行卡片的背景色与描边样式：键盘选中态与指针悬停态保持明显区分。
+fn row_visuals(palette: &Palette, selected: bool, hovered: bool) -> (Color32, Stroke) {
+    if selected {
+        (palette.card_selected, Stroke::new(1.5, palette.accent))
+    } else if hovered {
+        (palette.card, Stroke::new(1.0, palette.accent))
+    } else {
+        (palette.card, Stroke::new(1.0, palette.border))
+    }
+}
+
+/// 在 `ScrollArea::show_rows` 视口坐标系中计算指定行的矩形，支持跨屏跳转到任意下标。
+fn row_rect_in_viewport(
+    viewport_max_rect: Rect,
+    visible_start: usize,
+    target_index: usize,
+    item_spacing_y: f32,
+) -> Rect {
+    let row_height_with_spacing = ROW_HEIGHT + item_spacing_y;
+    let content_top = viewport_max_rect.top() - visible_start as f32 * row_height_with_spacing;
+    let row_top = content_top + target_index as f32 * row_height_with_spacing;
+    Rect::from_min_max(
+        pos2(viewport_max_rect.left(), row_top),
+        pos2(viewport_max_rect.right(), row_top + ROW_HEIGHT),
+    )
+}
+
+/// 当可见尾部或键盘选中项进入 `PREFETCH_ROWS` 阈值时触发下一页预取。
+fn should_prefetch_more(visible_end: usize, selected_index: Option<usize>, total: usize) -> bool {
+    visible_end.saturating_add(PREFETCH_ROWS) >= total
+        || selected_index.is_some_and(|idx| idx.saturating_add(PREFETCH_ROWS + 1) >= total)
+}
+
 /// 判断当前帧是否应因失焦自动隐藏窗口（调用方只在窗口确实可见时调用）。
 ///
 /// 规则：
@@ -1570,8 +1675,9 @@ fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2, escape_hides_window, pos2, render_row,
-        should_auto_hide,
+        ListState, Margin, PREFETCH_ROWS, Palette, ROW_HEIGHT, Rect, RowAction, Vec2,
+        consume_list_keyboard_input, escape_hides_window, pos2, render_row, row_rect_in_viewport,
+        row_visuals, should_auto_hide, should_prefetch_more,
     };
     use crate::format::TimestampFormatter;
     use eframe::egui::Pos2;
@@ -1608,6 +1714,7 @@ mod tests {
                                     ui,
                                     &palette,
                                     entry,
+                                    false,
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
@@ -1681,6 +1788,7 @@ mod tests {
                                     ui,
                                     &palette,
                                     entry,
+                                    false,
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
@@ -1922,5 +2030,351 @@ mod tests {
             now + Duration::from_secs(10),
             Some(now)
         ));
+    }
+
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn run_ime_and_keys(
+        ctx: &egui::Context,
+        list: &mut ListState,
+        ime_composing: &mut bool,
+        ime_commit_frame: &mut bool,
+        scroll_to_selected: &mut bool,
+        events: Vec<egui::Event>,
+    ) -> Option<RowAction> {
+        let mut action = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx();
+            // 复现 PyClipApp::logic 中的顺序：先 track_ime 再 handle_input。
+            let mut preedit_active: Option<bool> = None;
+            let mut committed = false;
+            ctx.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Ime(ime) = event {
+                        match ime {
+                            egui::ImeEvent::Preedit { text, .. } => {
+                                preedit_active = Some(!text.is_empty());
+                            }
+                            egui::ImeEvent::Commit(_) => {
+                                preedit_active = Some(false);
+                                committed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            if let Some(active) = preedit_active {
+                *ime_composing = active;
+            }
+            *ime_commit_frame = committed;
+
+            action = consume_list_keyboard_input(
+                ctx,
+                list,
+                *ime_composing || *ime_commit_frame,
+                scroll_to_selected,
+            );
+        });
+        output.drop_without_applying_deltas();
+        action
+    }
+
+    #[test]
+    fn keyboard_navigation_and_enter_paste_work_and_ignore_empty_or_loading() {
+        let ctx = egui::Context::default();
+        let mut list = ListState::new();
+        let mut ime_composing = false;
+        let mut ime_commit_frame = false;
+        let mut scroll_to_selected = false;
+
+        // 空列表时按回车不触发回贴。
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::Enter)],
+        );
+        assert_eq!(action, None);
+        assert!(!scroll_to_selected);
+
+        // 加载首屏列表：默认选中第 0 行。
+        let (generation, _, _) = list.begin_first();
+        list.apply_first(
+            generation,
+            vec![long_text_entry(10), long_text_entry(20), image_entry(30)],
+        );
+        assert_eq!(list.selected_index, Some(0));
+
+        // ArrowDown -> 第 1 行，并请求滚动到选中项。
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::ArrowDown)],
+        );
+        assert_eq!(action, None);
+        assert_eq!(list.selected_index, Some(1));
+        assert!(scroll_to_selected);
+
+        // End -> 最后一行（图片条目）。
+        scroll_to_selected = false;
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::End)],
+        );
+        assert_eq!(action, None);
+        assert_eq!(list.selected_index, Some(2));
+        assert!(scroll_to_selected);
+
+        // Enter -> 回贴当前选中行（图片或文本均走 RowAction::Paste(id)）。
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::Enter)],
+        );
+        assert_eq!(action, Some(RowAction::Paste(30)));
+
+        // Home -> 回到第 0 行；ArrowUp 保持在 0。
+        run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::Home)],
+        );
+        assert_eq!(list.selected_index, Some(0));
+        run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::ArrowUp)],
+        );
+        assert_eq!(list.selected_index, Some(0));
+
+        // 首屏搜索加载中时按回车应被忽略。
+        list.begin_first();
+        assert!(list.loading_first);
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::Enter)],
+        );
+        assert_eq!(action, None);
+    }
+
+    #[test]
+    fn ime_preedit_and_same_frame_commit_block_navigation_and_enter() {
+        let ctx = egui::Context::default();
+        let mut list = ListState::new();
+        let (generation, _, _) = list.begin_first();
+        list.apply_first(generation, vec![long_text_entry(1), long_text_entry(2)]);
+
+        let mut ime_composing = false;
+        let mut ime_commit_frame = false;
+        let mut scroll_to_selected = false;
+
+        // 中文输入法组合中：方向键与回车均不得移动选中项或触发回贴。
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "ni".to_owned(),
+                    active_range_chars: None,
+                }),
+                key_press(egui::Key::ArrowDown),
+                key_press(egui::Key::Enter),
+            ],
+        );
+        assert!(ime_composing);
+        assert_eq!(list.selected_index, Some(0));
+        assert_eq!(action, None);
+        assert!(!scroll_to_selected);
+
+        // 组合提交帧：Commit 与 Enter 同帧到达，因先 track_ime 后 handle_input，必须拦截回车。
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("你".to_owned())),
+                key_press(egui::Key::Enter),
+            ],
+        );
+        assert!(!ime_composing);
+        assert!(ime_commit_frame);
+        assert_eq!(action, None);
+
+        // 下一帧无 IME 事件：回车恢复正常回贴。
+        let action = run_ime_and_keys(
+            &ctx,
+            &mut list,
+            &mut ime_composing,
+            &mut ime_commit_frame,
+            &mut scroll_to_selected,
+            vec![key_press(egui::Key::Enter)],
+        );
+        assert!(!ime_commit_frame);
+        assert_eq!(action, Some(RowAction::Paste(1)));
+    }
+
+    #[test]
+    fn arrow_navigation_keeps_search_input_focused() {
+        let ctx = egui::Context::default();
+        let mut list = ListState::new();
+        let (generation, _, _) = list.begin_first();
+        list.apply_first(generation, vec![long_text_entry(1), long_text_entry(2)]);
+
+        let mut query = "hello".to_owned();
+        let mut scroll_to_selected = false;
+        let mut pending_focus = true;
+
+        let mut step = |events: Vec<egui::Event>| -> (bool, Option<usize>) {
+            let mut search_focused = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                consume_list_keyboard_input(ui.ctx(), &mut list, false, &mut scroll_to_selected);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let response =
+                        ui.add(egui::TextEdit::singleline(&mut query).id_salt("clipboard-search"));
+                    if pending_focus {
+                        response.request_focus();
+                        pending_focus = false;
+                    }
+                    search_focused = response.has_focus();
+                });
+            });
+            output.drop_without_applying_deltas();
+            (search_focused, list.selected_index)
+        };
+
+        step(vec![]);
+        let (focused, _) = step(vec![]);
+        assert!(focused, "搜索框应自动获得焦点");
+
+        let (focused, selected) = step(vec![key_press(egui::Key::ArrowDown)]);
+        assert_eq!(selected, Some(1));
+        assert!(focused, "方向键导航后搜索框必须保持焦点");
+    }
+
+    #[test]
+    fn scrolling_to_offscreen_selected_row_moves_scroll_viewport_and_prefetches() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        });
+        let total = 30;
+        let target_index = 26;
+        let mut scroll_to_selected = true;
+        let mut last_range = 0..0;
+        let mut last_offset_y = 0.0_f32;
+
+        for frame in 0..8 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 400.0))),
+                time: Some(frame as f64 * 0.1),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let out = egui::ScrollArea::vertical()
+                        .id_salt("test-history-list")
+                        .auto_shrink([false, false])
+                        .max_height(300.0)
+                        .show_rows(ui, ROW_HEIGHT, total, |ui, range| {
+                            if scroll_to_selected {
+                                let target = row_rect_in_viewport(
+                                    ui.max_rect(),
+                                    range.start,
+                                    target_index,
+                                    ui.spacing().item_spacing.y,
+                                );
+                                ui.scroll_to_rect(target, None);
+                            }
+                            for _ in range.clone() {
+                                ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), ROW_HEIGHT),
+                                    egui::Sense::hover(),
+                                );
+                            }
+                            last_range = range;
+                        });
+                    last_offset_y = out.state.clamped_offset().y;
+                });
+            });
+            output.drop_without_applying_deltas();
+            scroll_to_selected = false;
+        }
+
+        assert!(last_offset_y > 0.0, "滚动容器应向下滚动以展示选中行");
+        assert!(
+            last_range.contains(&target_index),
+            "选中行 {target_index} 应进入可见范围 {last_range:?}"
+        );
+
+        // 即使视口尚未滚到底部，选中项进入 PREFETCH_ROWS 阈值也应触发预取。
+        assert!(!should_prefetch_more(10, Some(20), total));
+        assert!(should_prefetch_more(
+            10,
+            Some(total - PREFETCH_ROWS - 1),
+            total
+        ));
+        assert!(should_prefetch_more(10, Some(total - 1), total));
+    }
+
+    #[test]
+    fn selected_row_visuals_are_distinct_from_hover_in_both_themes() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let palette = Palette::for_theme(theme);
+            let normal = row_visuals(&palette, false, false);
+            let hovered = row_visuals(&palette, false, true);
+            let selected = row_visuals(&palette, true, false);
+            assert_ne!(selected, normal);
+            assert_ne!(selected, hovered);
+            assert_ne!(selected.0, hovered.0, "选中态与悬停态背景色应明显区分");
+            assert!(selected.1.width > hovered.1.width);
+        }
     }
 }
