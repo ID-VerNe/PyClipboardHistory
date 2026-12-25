@@ -144,8 +144,10 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
 - 工作流在 `rust/` 下执行 `cargo fmt --all -- --check`、clippy（`-D warnings`）、
   `cargo test --workspace --locked`，以静态 CRT 构建 `pyclip-app`，再通过
   `installer/PyClipboardHistory.iss`（Inno Setup）生成安装器，产出：
-  - `PyClipboardHistory-<version>-setup.exe`（Inno Setup 安装包，per-user 安装到
-    `%LOCALAPPDATA%\Programs\PyClipboardHistory`，无需管理员权限，更新器下载对象）
+  - `PyClipboardHistory-<version>-setup.exe`（Inno Setup 安装包，需管理员权限，per-user 安装到
+    `%LOCALAPPDATA%\Programs\PyClipboardHistory`，默认注册登录时启动的计划任务
+    `PyClipboardHistory`（最高权限、允许电池启动，安装向导中可取消，卸载时删除），
+    并清理旧版 per-user 安装残留，更新器下载对象）
   - `PyClipboardHistory-<version>-portable-x64.zip`（免安装便携包：exe + icon.png + README + LICENSE）
   - `SHA256SUMS`、`SHA256SUMS.sig`、`update.json`
   随后由 `scripts/generate_update_manifest.py` 使用仓库 Secret `UPDATE_SIGNING_KEY`
@@ -159,9 +161,11 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
     `SHA256SUMS` + `SHA256SUMS.sig`；验签或校验失败视为安全错误，绝不降级为无签名下载。
   - `download.rs`：流式下载到 `.part` 并按 64 KiB 分块报告进度，完成后校验大小与
     SHA-256，通过后才重命名为最终文件。
-  - `install.rs`：Inno Setup 安装器静默安装。校验暂存安装器存在后以
-    `/VERYSILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART` 拉起，
-    随后调用方退出当前进程，由安装器替换文件并自动重启新版本（与 `abdm-rs` 一致）。
+  - `install.rs`：Inno Setup 安装器静默安装。校验暂存安装器存在后通过
+    `ShellExecuteW("runas")` 以
+    `/VERYSILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART` 启动
+    （未提权时会触发 UAC），随后调用方退出当前进程，由安装器替换文件并自动重启新版本
+    （与 `abdm-rs` 一致）。
   - `state.rs`：`update-state.json` 持久化（原子写入），记录上次检查/下载时间、
     72 小时忽略期与 30 分钟失败重试；启动时清理 `.part` 与不高于当前版本的旧下载。
   - `mod.rs`：后台调度线程。启动约 8 秒后检查一次，之后每 6 小时检查；新版本在
@@ -207,8 +211,11 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
   当前仓库只维护 Rust 版本。
 - 如果机器上仍安装着旧 Electron 版，两版独立进程、独立单实例锁，不要同时
   运行捕获；切换前请先退出另一个。
-- Rust 版目前不实现：AI 分类、独立设置页、FILES 类型、
-  代码签名、内置开机自启（Windows 计划任务可自行配置）；应用内自动更新通过
+- 安装版开机自启：Inno Setup 安装器默认勾选 `autostart` 任务，由管理员权限调用
+  `installer/autostart.ps1` 注册 Windows 计划任务 `PyClipboardHistory`（当前用户登录触发、
+  最高权限、允许电池启动、忽略重复实例，工作目录为安装目录）；会顺带移除指向本程序 exe 的
+  旧手动任务 `13-剪贴板`。取消勾选则不注册；卸载时自动删除该计划任务。便携版不写自启。
+- Rust 版目前不实现：AI 分类、独立设置页、FILES 类型、代码签名；应用内自动更新通过
   签名清单与 Inno Setup 安装器静默安装实现（见上文“自动更新与自动发布”）。
 
 ## 已知差异与限制

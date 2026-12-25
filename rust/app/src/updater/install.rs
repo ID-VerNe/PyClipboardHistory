@@ -42,26 +42,51 @@ pub const INSTALLER_ARGS: [&str; 5] = [
 
 /// 拉起已下载的 Inno Setup 安装器（静默安装并自动重启更新后的应用）。
 ///
+/// 安装器需要管理员权限注册开机自启计划任务；`runas` 会在当前进程未提权时
+/// 触发 UAC 提权，当前进程已提权（例如由计划任务启动）时则直接静默启动。
 /// 成功只代表安装器进程已启动；调用方随后应立即正常退出应用，让安装器替换文件。
 #[cfg(windows)]
 pub fn launch_installer(installer: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::{PCWSTR, w};
 
     if !installer.is_file() {
         return Err(format!("暂存的安装器不存在: {}", installer.display()));
     }
-    let child = Command::new(installer)
-        .args(INSTALLER_ARGS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|err| format!("启动更新安装器失败: {err}"))?;
-    println!("[update] 已启动更新安装器（pid={}）", child.id());
+    let file: Vec<u16> = installer
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = INSTALLER_ARGS
+        .join(" ")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        let hint = if code == 5 {
+            "（可能缺少管理员权限或取消了 UAC 授权）"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "启动更新安装器失败（ShellExecuteW 返回 {code}）{hint}"
+        ));
+    }
+    println!("[update] 已启动更新安装器（runas）");
     Ok(())
 }
 
