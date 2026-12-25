@@ -38,6 +38,10 @@ pub fn create_activator(_controller: Weak<WindowController>) -> Result<Activator
 /// 非 Windows：托盘占位。
 pub struct TrayHandle;
 
+impl TrayHandle {
+    pub fn set_paused(&self, _paused: bool) {}
+}
+
 /// 非 Windows：不创建托盘。
 pub fn install_tray(_controller: Arc<WindowController>) -> Result<TrayHandle, String> {
     Err("托盘仅支持 Windows".to_owned())

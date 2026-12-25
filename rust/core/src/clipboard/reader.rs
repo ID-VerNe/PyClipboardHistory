@@ -27,6 +27,14 @@ pub trait ClipboardReader {
     fn read_capture(&mut self) -> Option<CapturePayload> {
         self.read().map(CapturePayload::Text)
     }
+
+    /// 推进读取器状态以跳过当前剪贴板内容（例如暂停后恢复监听时）。
+    ///
+    /// Windows 实现仅更新剪贴板序号而不打开剪贴板；默认实现通过读取当前内容
+    /// 交由监听器更新内存去重状态，不持久化也不触发回调。
+    fn skip_current(&mut self) -> Option<CapturePayload> {
+        self.read_capture()
+    }
 }
 
 #[cfg(windows)]
