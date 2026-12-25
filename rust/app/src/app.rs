@@ -1541,12 +1541,7 @@ fn action_button(
 }
 
 fn type_label(data_type: &str) -> &str {
-    match data_type {
-        "TEXT" => "TEXT",
-        "IMAGE" => "IMAGE",
-        "FILES" => "FILES",
-        other => other,
-    }
+    data_type
 }
 
 /// 行内预览：单行显示，换行/制表符折叠为空格，最多 240 个字符。

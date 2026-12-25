@@ -450,16 +450,16 @@ mod tests {
     #[test]
     fn prefilter_and_scratch_match_reference_osa_exactly() {
         let queries = [
-            "abcd",             // m=4, max_errors=1
-            "nihoa",            // m=5, max_errors=1, transposition
-            "welcom",           // m=6, max_errors=1
-            "welocme",          // m=7, max_errors=2, transposition
-            "welcome!",         // m=8, max_errors=2
-            "nihaoshij",        // m=9, max_errors=2, pinyin
-            "authentcaton_c",   // m=14, max_errors=4, deletions + suffix
-            "你好世界",          // m=4 CJK, max_errors=1
+            "abcd",               // m=4, max_errors=1
+            "nihoa",              // m=5, max_errors=1, transposition
+            "welcom",             // m=6, max_errors=1
+            "welocme",            // m=7, max_errors=2, transposition
+            "welcome!",           // m=8, max_errors=2
+            "nihaoshij",          // m=9, max_errors=2, pinyin
+            "authentcaton_c",     // m=14, max_errors=4, deletions + suffix
+            "你好世界",           // m=4 CJK, max_errors=1
             "剪贴板历史记录搜索", // m=9 CJK, max_errors=2
-            "rust_async_2026",  // m=15 mixed digits/symbols
+            "rust_async_2026",    // m=15 mixed digits/symbols
         ];
 
         // 覆盖 ASCII、CJK、拼音、换位边界、阈值边界与 4096 字符边界。
@@ -508,7 +508,8 @@ mod tests {
                     None
                 };
                 assert_eq!(
-                    actual, expected,
+                    actual,
+                    expected,
                     "query={query:?}, candidate_len={} 评分不一致",
                     norm.len()
                 );
