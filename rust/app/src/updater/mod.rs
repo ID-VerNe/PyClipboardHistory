@@ -16,8 +16,8 @@ use std::time::Duration;
 
 /// 启动后多久做第一次后台检查更新。
 const STARTUP_CHECK_DELAY_SECS: u64 = 8;
-/// 调度线程单次最长休眠时长（秒）；期间若有手动检查/状态变化，最多 1 小时内重新评估。
-const SCHEDULER_MAX_SLEEP_SECS: u64 = 3600;
+/// 调度线程单次最长休眠时长（秒）；短轮询以便及时发现新安排的失败重试。
+const SCHEDULER_MAX_SLEEP_SECS: u64 = 60;
 /// 刚完成检查后跳过启动检查的时间窗口（秒）。
 const STARTUP_CHECK_DEBOUNCE_SECS: u64 = 300;
 
