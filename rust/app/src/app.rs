@@ -34,6 +34,12 @@ const PREFETCH_ROWS: usize = 5;
 /// egui 在同一帧读到的是隐藏时的旧焦点状态，且 winit 的 Focus 命令要下一两帧
 /// 才生效；显示后短暂抑制可避免窗口被立即再次隐藏。
 const AUTO_HIDE_SUPPRESS_AFTER_SHOW: Duration = Duration::from_millis(300);
+/// 普通提示的自动消失时长。
+const NOTICE_DURATION: Duration = Duration::from_secs(4);
+/// 删除操作的撤销窗口时长；到期后才真正提交 `DbRequest::Delete`。
+const UNDO_DELETE_WINDOW: Duration = Duration::from_secs(5);
+/// 卡片内“删除”与“收藏”按钮之间的额外水平间距，降低误触概率。
+const DELETE_FAVORITE_GAP: f32 = 8.0;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 
@@ -95,10 +101,25 @@ enum NoticeKind {
     Error,
 }
 
-/// 一条短暂提示（4 秒后自动消失）。
+/// 提示栏附带的交互动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeAction {
+    UndoDelete,
+}
+
+/// 一条短暂提示（普通提示 4 秒消失，删除撤销提示 5 秒消失）。
 struct Notice {
     text: String,
     kind: NoticeKind,
+    until: Instant,
+    action: Option<NoticeAction>,
+}
+
+/// 待提交的延迟删除记录：5 秒窗口内保留原条目与索引，期间不触碰数据库与磁盘文件。
+#[derive(Debug, Clone)]
+struct PendingDelete {
+    entry: HistoryEntry,
+    index: usize,
     until: Instant,
 }
 
@@ -132,6 +153,7 @@ pub struct PyClipApp {
     /// 等待窗口真正获得焦点后再聚焦搜索框。
     pending_focus: bool,
     was_focused: bool,
+    was_visible: bool,
     /// 至少获得过一次焦点后才允许失焦隐藏，也用于区分“首次显示”与“重新显示”。
     ever_focused: bool,
     /// 在此之前不允许失焦自动隐藏（程序化显示后的抑制期）。
@@ -149,6 +171,7 @@ pub struct PyClipApp {
     pending_clear_confirm: bool,
     /// 后台正在执行批量清空，防止重复提交。
     clearing_history: bool,
+    pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
     shutdown_done: bool,
@@ -199,6 +222,7 @@ impl PyClipApp {
             font_warning: font.warning,
             pending_focus: true,
             was_focused: false,
+            was_visible: false,
             ever_focused: false,
             suppress_auto_hide_until: None,
             startup_hide_pending: true,
@@ -209,6 +233,7 @@ impl PyClipApp {
             clear_confirm_open: false,
             pending_clear_confirm: false,
             clearing_history: false,
+            pending_delete: None,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
             shutdown_done: false,
             startup_frame_logged: false,
@@ -221,6 +246,8 @@ impl PyClipApp {
 
     /// 打开（或重新打开）数据库并启动后台会话。
     fn try_open_db(&mut self, ctx: &egui::Context) {
+        // 先提交旧会话中尚未落盘的延迟删除，再释放旧会话。
+        self.commit_pending_delete(false);
         // 先释放旧会话（停止监听与查询线程），再重新打开。
         self.session = None;
         self.thumbnails = None;
@@ -261,6 +288,8 @@ impl PyClipApp {
 
     /// 重置分页并查询第一页（使用已生效的筛选与搜索词）。
     fn reload_first(&mut self, clear_entries: bool) {
+        // 切换筛选、搜索或重新加载前先提交待删除项，确保新查询结果不包含该条目。
+        self.commit_pending_delete(false);
         if clear_entries {
             self.list.entries.clear();
         }
@@ -330,6 +359,7 @@ impl PyClipApp {
                 Ok(entries) => {
                     let count = entries.len();
                     if self.list.apply_first(generation, entries) {
+                        self.filter_pending_delete_from_list();
                         println!(
                             "[list] 首屏返回 {count} 条（has_more={}，generation={generation}）",
                             self.list.has_more
@@ -347,6 +377,7 @@ impl PyClipApp {
                     }
                     let count = entries.len();
                     if self.list.merge_fuzzy(generation, entries) {
+                        self.filter_pending_delete_from_list();
                         println!(
                             "[search] 模糊兜底并入 {count} 条（共 {} 条，generation={generation}）",
                             self.list.entries.len()
@@ -364,6 +395,7 @@ impl PyClipApp {
                 Ok(entries) => {
                     let count = entries.len();
                     if self.list.apply_more(generation, offset, entries) {
+                        self.filter_pending_delete_from_list();
                         println!(
                             "[list] 追加 {count} 条（共 {} 条，has_more={}，generation={generation}）",
                             self.list.entries.len(),
@@ -464,7 +496,8 @@ impl PyClipApp {
         self.notice = Some(Notice {
             text: text.into(),
             kind: NoticeKind::Error,
-            until: Instant::now() + Duration::from_secs(4),
+            until: Instant::now() + NOTICE_DURATION,
+            action: None,
         });
     }
 
@@ -472,7 +505,8 @@ impl PyClipApp {
         self.notice = Some(Notice {
             text: text.into(),
             kind: NoticeKind::Info,
-            until: Instant::now() + Duration::from_secs(4),
+            until: Instant::now() + NOTICE_DURATION,
+            action: None,
         });
     }
 
@@ -481,6 +515,8 @@ impl PyClipApp {
         if self.clearing_history {
             return;
         }
+        // 批量清空前先把待删除项落盘，避免撤销后恢复出已被清空的条目。
+        self.commit_pending_delete(false);
         self.clear_confirm_open = false;
         self.pending_clear_confirm = false;
         let Some(session) = self.session.as_ref() else {
@@ -492,6 +528,94 @@ impl PyClipApp {
             self.clearing_history = false;
             self.set_notice(format!("清空历史失败：{err}"));
         }
+    }
+
+    /// 如果存在待删除项，确保后台加载回来的页面不会重新把它插回可见列表。
+    fn filter_pending_delete_from_list(&mut self) {
+        if let Some(pending) = &self.pending_delete {
+            self.list.remove_entry(pending.entry.id);
+        }
+    }
+
+    /// 将删除操作挂起 5 秒：立即从列表隐藏并弹出撤销横幅，暂不删库与磁盘文件。
+    fn schedule_delete(&mut self, ctx: &egui::Context, id: i64) {
+        self.schedule_delete_at(ctx, id, Instant::now());
+    }
+
+    fn schedule_delete_at(&mut self, ctx: &egui::Context, id: i64, now: Instant) {
+        if self.pending_delete.is_some() {
+            self.commit_pending_delete(true);
+        }
+        let Some((index, entry)) = self.list.remove_entry_with_index(id) else {
+            return;
+        };
+        let label = if entry.data_type == "IMAGE" {
+            "已删除图片"
+        } else {
+            "已删除记录"
+        };
+        let until = now + UNDO_DELETE_WINDOW;
+        self.pending_delete = Some(PendingDelete {
+            entry,
+            index,
+            until,
+        });
+        self.notice = Some(Notice {
+            text: label.to_owned(),
+            kind: NoticeKind::Info,
+            until,
+            action: Some(NoticeAction::UndoDelete),
+        });
+        ctx.request_repaint_after(next_countdown_repaint(UNDO_DELETE_WINDOW));
+    }
+
+    /// 撤销待删除项：恢复到原列表位置（夹紧到当前长度）并取消定时提交。
+    fn undo_pending_delete(&mut self) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        let id = pending.entry.id;
+        self.list.restore_entry(pending.index, pending.entry);
+        self.clear_undo_notice();
+        println!("[list] 已撤销删除 #{id}");
+    }
+
+    /// 提交待删除项到后台数据库线程执行物理删除。
+    fn commit_pending_delete(&mut self, reload_on_error: bool) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        self.clear_undo_notice();
+        let id = pending.entry.id;
+        let result = match self.session.as_ref() {
+            Some(session) => session.send(DbRequest::Delete { id }),
+            None => Err("数据库尚未打开".to_owned()),
+        };
+        if let Err(err) = result {
+            if self.shutdown_done {
+                eprintln!("[list] 退出时提交待删除项 #{id} 失败: {err}");
+            } else {
+                self.set_notice(format!("删除失败：{err}"));
+                if reload_on_error {
+                    self.reload_first(false);
+                }
+            }
+        }
+    }
+
+    fn clear_undo_notice(&mut self) {
+        if matches!(
+            &self.notice,
+            Some(notice) if notice.action == Some(NoticeAction::UndoDelete)
+        ) {
+            self.notice = None;
+        }
+    }
+
+    /// 隐藏窗口前先提交任何待删除项，确保敏感条目不会滞留未删。
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.commit_pending_delete(false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     /// 冷启动测量：记录首帧与窗口可见时的进程启动耗时。
@@ -515,7 +639,7 @@ impl PyClipApp {
     /// 返回本帧是否执行了“显示窗口”。调用方用它在同一帧排除自动隐藏，
     /// 否则会紧接着下发 `Visible(false)` 抵消刚发出的显示命令。
     fn poll_system(&mut self, ctx: &egui::Context) -> bool {
-        let (activation, was_visible, was_focused, shown, open_clear_confirm) = {
+        let (activation, was_visible, was_focused, shown, open_clear_confirm, hid) = {
             let Some(system) = self.system.as_ref() else {
                 return false;
             };
@@ -528,6 +652,7 @@ impl PyClipApp {
             let mut visible = was_visible;
             let mut shown = false;
             let mut open_clear_confirm = false;
+            let mut hid = false;
             for event in events {
                 match system::plan_action(event, visible) {
                     SystemAction::ShowWindow => {
@@ -544,6 +669,7 @@ impl PyClipApp {
                     SystemAction::HideWindow => {
                         system.hide_window(event.label());
                         visible = false;
+                        hid = true;
                     }
                     SystemAction::RequestClose => system.request_quit(event.label()),
                 }
@@ -554,9 +680,13 @@ impl PyClipApp {
                 was_focused,
                 shown,
                 open_clear_confirm,
+                hid,
             )
         };
 
+        if hid {
+            self.commit_pending_delete(false);
+        }
         if open_clear_confirm {
             self.clear_confirm_open = true;
             self.pending_clear_confirm = true;
@@ -581,6 +711,8 @@ impl PyClipApp {
             return;
         }
         self.shutdown_done = true;
+        // 在关闭查询线程前提交待删除项；`CloseSession` 会等待查询线程处理完队列再退出。
+        self.commit_pending_delete(false);
         println!("[system] 开始退出清理（{reason}）");
         for step in system::shutdown_plan() {
             match step {
@@ -623,14 +755,40 @@ impl PyClipApp {
     }
 
     fn expire_notice(&mut self, ctx: &egui::Context) {
-        let Some(notice) = &self.notice else {
-            return;
-        };
-        let now = Instant::now();
-        if now >= notice.until {
-            self.notice = None;
-        } else {
-            ctx.request_repaint_after(notice.until.saturating_duration_since(now));
+        self.expire_notice_at(ctx, Instant::now());
+    }
+
+    fn expire_notice_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut wake_in: Option<Duration> = None;
+
+        if let Some(pending) = &self.pending_delete {
+            if now >= pending.until {
+                self.commit_pending_delete(true);
+            } else {
+                let remaining = pending.until.saturating_duration_since(now);
+                wake_in = Some(next_countdown_repaint(remaining));
+            }
+        }
+
+        if let Some(notice) = &self.notice {
+            if now >= notice.until {
+                self.notice = None;
+            } else {
+                let remaining = notice.until.saturating_duration_since(now);
+                let delay = if notice.action == Some(NoticeAction::UndoDelete) {
+                    next_countdown_repaint(remaining)
+                } else {
+                    remaining
+                };
+                wake_in = Some(match wake_in {
+                    Some(existing) => existing.min(delay),
+                    None => delay,
+                });
+            }
+        }
+
+        if let Some(delay) = wake_in {
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -698,10 +856,18 @@ impl PyClipApp {
             self.pending_clear_confirm = false;
         } else if escape_hides_window(self.auto_hide, escape_pressed) {
             // Esc 只在自动隐藏模式下隐藏窗口；`--no-auto-hide` 用于调试/常驻可见，不应被 Esc 关闭。
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_window(ctx);
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.pending_focus = true;
+        }
+        if should_undo_delete(
+            self.pending_delete.is_some(),
+            ctx.egui_wants_keyboard_input(),
+            self.ime_composing,
+        ) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+        {
+            self.undo_pending_delete();
         }
     }
 
@@ -769,7 +935,7 @@ impl PyClipApp {
                 {
                     Ok(()) => {
                         println!("[paste] 已写回剪贴板并隐藏窗口: #{}", entry.id);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        self.hide_window(ctx);
                     }
                     Err(err) => self.set_notice(format!("写入剪贴板失败：{err}")),
                 }
@@ -796,15 +962,7 @@ impl PyClipApp {
                 }
             }
             RowAction::Delete(id) => {
-                self.list.remove_entry(id);
-                let result = match self.session.as_ref() {
-                    Some(session) => session.send(DbRequest::Delete { id }),
-                    None => Err("数据库尚未打开".to_owned()),
-                };
-                if let Err(err) = result {
-                    self.set_notice(format!("删除失败：{err}"));
-                    self.reload_first(false);
-                }
+                self.schedule_delete(ctx, id);
             }
         }
     }
@@ -828,7 +986,7 @@ impl PyClipApp {
                 {
                     Ok(()) => {
                         println!("[paste] 已写回图片并隐藏窗口: #{}", entry.id);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        self.hide_window(ctx);
                     }
                     Err(err) => self.set_notice(format!("写入剪贴板图片失败：{err}")),
                 }
@@ -982,10 +1140,18 @@ impl PyClipApp {
     }
 
     fn render_notice(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        let Some(notice) = &self.notice else {
+        let Some((message, action, kind)) = self.notice.as_ref().map(|notice| {
+            let text = if notice.action == Some(NoticeAction::UndoDelete) {
+                let secs = countdown_secs(Instant::now(), notice.until);
+                format!("{}（{secs} 秒后彻底清除）", notice.text)
+            } else {
+                notice.text.clone()
+            };
+            (text, notice.action, notice.kind)
+        }) else {
             return;
         };
-        let (fill, stroke, text_color) = match notice.kind {
+        let (fill, stroke, text_color) = match kind {
             NoticeKind::Info => (palette.card, palette.accent, palette.text),
             NoticeKind::Error => (
                 palette.warning_bg,
@@ -993,6 +1159,8 @@ impl PyClipApp {
                 palette.warning_text,
             ),
         };
+
+        let mut undo_clicked = false;
         ui.add_space(6.0);
         egui::Frame::NONE
             .fill(fill)
@@ -1001,8 +1169,40 @@ impl PyClipApp {
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(&notice.text).size(11.0).color(text_color));
+                match action {
+                    Some(NoticeAction::UndoDelete) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&message).size(11.0).color(text_color));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("撤销 (Ctrl+Z)")
+                                                    .size(11.0)
+                                                    .color(palette.on_accent),
+                                            )
+                                            .fill(palette.accent)
+                                            .corner_radius(6.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        undo_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new(&message).size(11.0).color(text_color));
+                    }
+                }
             });
+
+        if undo_clicked {
+            self.undo_pending_delete();
+        }
     }
 
     fn render_body(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
@@ -1245,6 +1445,10 @@ impl eframe::App for PyClipApp {
         }
         let shown_this_frame = self.poll_system(ctx);
         let visible = hwnd.is_some_and(platform::is_window_visible);
+        if self.was_visible && !visible {
+            self.commit_pending_delete(false);
+        }
+        self.was_visible = visible;
 
         // 启动补隐藏：eframe 会在首帧渲染后无条件显示窗口，构造参数只能控制
         // 创建时的状态。这里等窗口真正可见后再隐藏一次，保证开机自启只驻留托盘。
@@ -1253,7 +1457,7 @@ impl eframe::App for PyClipApp {
                 // 启动瞬间用户已主动唤起窗口，尊重该操作。
                 self.startup_hide_pending = false;
             } else if visible {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hide_window(ctx);
                 self.startup_hide_pending = false;
                 println!("[window] 启动完成，窗口保持隐藏（快捷键或托盘唤起）");
             } else if hwnd.is_some() {
@@ -1289,7 +1493,7 @@ impl eframe::App for PyClipApp {
                 self.suppress_auto_hide_until,
             )
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_window(ctx);
         } else if visible && !focused {
             // 显式显示后若始终收不到焦点事件（例如系统拒绝前台激活），
             // 事件循环不会再被输入事件唤醒；在抑制期内主动安排一次重绘，
@@ -1413,6 +1617,7 @@ fn render_row(
                     if action_button(ui, "删除", palette, palette.danger).clicked() {
                         actions.push(RowAction::Delete(entry.id));
                     }
+                    ui.add_space(DELETE_FAVORITE_GAP);
                     let (label, color) = if entry.is_favorite {
                         ("★", palette.favorite)
                     } else {
@@ -1729,6 +1934,34 @@ fn banner(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> 
 /// `--no-auto-hide` 用于调试/常驻可见，此时 Esc 既不隐藏也不退出。
 fn escape_hides_window(auto_hide: bool, escape_pressed: bool) -> bool {
     auto_hide && escape_pressed
+}
+
+/// 判断当前是否允许用全局 `Ctrl+Z` 撤销删除：
+/// 必须存在待删除项，且搜索框未聚焦编辑文本、也不在 IME 组合中。
+fn should_undo_delete(has_pending: bool, wants_keyboard_input: bool, ime_composing: bool) -> bool {
+    has_pending && !wants_keyboard_input && !ime_composing
+}
+
+/// 距离撤销窗口结束的剩余秒数（向上取整，最小为 1）。
+fn countdown_secs(now: Instant, until: Instant) -> u64 {
+    let remaining = until.saturating_duration_since(now);
+    let secs = remaining.as_secs();
+    if remaining.subsec_nanos() > 0 {
+        secs.saturating_add(1)
+    } else {
+        secs.max(1)
+    }
+}
+
+/// 计算倒计时下一次应唤醒重绘的等待时长：对齐到下一个整秒边界以平滑更新显示，
+/// 并在到期瞬间及时触发提交。
+fn next_countdown_repaint(remaining: Duration) -> Duration {
+    let subsec = remaining.subsec_nanos();
+    if subsec > 0 {
+        Duration::from_nanos(subsec as u64)
+    } else {
+        Duration::from_secs(1).min(remaining)
+    }
 }
 
 /// 判断当前帧是否应因失焦自动隐藏窗口（调用方只在窗口确实可见时调用）。
@@ -2199,5 +2432,548 @@ mod tests {
         }
         assert!(confirm_hits > 0, "内联确认条应可点击“确认清空”按钮");
         assert!(cancel_hits > 0, "内联确认条应可点击“取消”按钮");
+    }
+
+    fn test_app(session: Option<super::DbSession>) -> super::PyClipApp {
+        super::PyClipApp {
+            db_path: None,
+            session,
+            thumbnails: None,
+            preview: None,
+            hover_preview: super::HoverState::default(),
+            db_open_error: None,
+            list: super::ListState::new(),
+            query: String::new(),
+            debounce: super::QueryDebounce::new(super::DEFAULT_DEBOUNCE),
+            ime_composing: false,
+            ime_commit_frame: false,
+            auto_hide: true,
+            theme: egui::Theme::Dark,
+            font_name: None,
+            font_warning: None,
+            pending_focus: false,
+            was_focused: false,
+            was_visible: true,
+            ever_focused: true,
+            suppress_auto_hide_until: None,
+            startup_hide_pending: false,
+            window_configured: true,
+            flags_reapplied: false,
+            scroll_to_top: false,
+            notice: None,
+            clear_confirm_open: false,
+            pending_clear_confirm: false,
+            clearing_history: false,
+            pending_delete: None,
+            system: None,
+            shutdown_done: false,
+            startup_frame_logged: true,
+            startup_paint_logged: true,
+            startup_visible_logged: true,
+        }
+    }
+
+    fn seed_temp_db() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        i64,
+        i64,
+        String,
+        String,
+    ) {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let db_path = dir.path().join("clipboard.db");
+        let db = pyclip_core::Db::open(&db_path).expect("打开测试数据库失败");
+        let images = pyclip_core::ImageStore::from_db_path(&db_path);
+
+        let text_id = db
+            .add_entry(
+                "TEXT",
+                "keep me safe",
+                "h-text-1",
+                Some("keep me safe"),
+                None,
+            )
+            .expect("写入文本记录失败");
+        db.toggle_favorite(text_id).expect("收藏文本记录失败");
+
+        let rgba = vec![200u8; 4 * 4 * 4];
+        let image =
+            pyclip_core::image::process_image(&db, &images, 4, 4, &rgba).expect("写入图片记录失败");
+        let thumb = image.thumbnail_path.expect("图片应生成缩略图");
+        (dir, db_path, text_id, image.id, image.content, thumb)
+    }
+
+    fn load_all_from_db(db_path: &std::path::Path, allowed_ids: &[i64]) -> Vec<HistoryEntry> {
+        let db = pyclip_core::Db::open(db_path).expect("重新打开测试数据库失败");
+        let mut entries = db
+            .get_history(pyclip_core::HistoryFilter::All, None, 50, 0)
+            .expect("读取历史失败");
+        // 监听线程启动瞬间可能已把真实系统剪贴板写入临时库，只保留种子记录保证测试确定。
+        entries.retain(|entry| allowed_ids.contains(&entry.id));
+        entries
+    }
+
+    #[test]
+    fn pending_delete_can_be_undone_and_preserves_db_and_image_files() {
+        let (_dir, db_path, text_id, image_id, img_path, thumb_path) = seed_temp_db();
+        let ctx = egui::Context::default();
+        let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        // 测试直接注入列表数据，停掉监听线程避免真实系统剪贴板被异步写入临时库导致偶发失败。
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+        let original_ids: Vec<i64> = app.list.entries.iter().map(|e| e.id).collect();
+        let image_pos = app
+            .list
+            .entries
+            .iter()
+            .position(|e| e.id == image_id)
+            .expect("列表应包含图片项");
+
+        let now = Instant::now();
+        app.schedule_delete_at(&ctx, image_id, now);
+
+        // 卡片立即隐藏，但数据库行和磁盘图片/缩略图文件均未被删除。
+        assert!(app.list.entries.iter().all(|e| e.id != image_id));
+        assert!(app.pending_delete.is_some());
+        assert_eq!(
+            app.notice.as_ref().and_then(|n| n.action),
+            Some(super::NoticeAction::UndoDelete)
+        );
+        assert!(
+            std::path::Path::new(&img_path).exists(),
+            "撤销窗口内原图不应被删除"
+        );
+        assert!(
+            std::path::Path::new(&thumb_path).exists(),
+            "撤销窗口内缩略图不应被删除"
+        );
+        assert!(
+            pyclip_core::Db::open(&db_path)
+                .unwrap()
+                .get_by_id(image_id)
+                .unwrap()
+                .is_some(),
+            "撤销窗口内数据库行不应被删除"
+        );
+
+        // 撤销后恢复到原索引，且超过 5 秒后也不会再触发删除。
+        app.undo_pending_delete();
+        assert!(app.pending_delete.is_none());
+        assert!(app.notice.is_none());
+        assert_eq!(
+            app.list.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            original_ids
+        );
+        assert_eq!(app.list.entries[image_pos].content, img_path);
+        assert_eq!(
+            app.list.entries[image_pos].thumbnail_path.as_deref(),
+            Some(thumb_path.as_str())
+        );
+
+        app.expire_notice_at(
+            &ctx,
+            now + super::UNDO_DELETE_WINDOW + Duration::from_secs(1),
+        );
+        app.shutdown("测试结束");
+
+        let db = pyclip_core::Db::open(&db_path).unwrap();
+        assert!(db.get_by_id(image_id).unwrap().is_some());
+        assert!(db.get_by_id(text_id).unwrap().is_some());
+        assert!(std::path::Path::new(&img_path).exists());
+        assert!(std::path::Path::new(&thumb_path).exists());
+    }
+
+    #[test]
+    fn pending_delete_commits_after_five_seconds_and_removes_db_and_files() {
+        let (_dir, db_path, text_id, image_id, img_path, thumb_path) = seed_temp_db();
+        let ctx = egui::Context::default();
+        let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        // 测试直接注入列表数据，停掉监听线程避免真实系统剪贴板被异步写入临时库导致偶发失败。
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+
+        let now = Instant::now();
+        app.schedule_delete_at(&ctx, image_id, now);
+
+        // 4 秒时仍未到期，不提交删除。
+        app.expire_notice_at(&ctx, now + Duration::from_secs(4));
+        assert!(app.pending_delete.is_some());
+        assert!(std::path::Path::new(&img_path).exists());
+        assert!(std::path::Path::new(&thumb_path).exists());
+
+        // 5 秒到期后提交 DbRequest::Delete。
+        app.expire_notice_at(&ctx, now + super::UNDO_DELETE_WINDOW);
+        assert!(app.pending_delete.is_none());
+        assert!(app.notice.is_none());
+
+        // 关闭会话等待查询线程处理完队列并落盘。
+        app.shutdown("测试结束");
+
+        let db = pyclip_core::Db::open(&db_path).unwrap();
+        assert!(
+            db.get_by_id(image_id).unwrap().is_none(),
+            "到期后数据库行应被删除"
+        );
+        assert!(
+            !std::path::Path::new(&img_path).exists(),
+            "到期后原图应被删除"
+        );
+        assert!(
+            !std::path::Path::new(&thumb_path).exists(),
+            "到期后缩略图应被删除"
+        );
+    }
+
+    #[test]
+    fn deleting_second_item_flushes_first_pending_delete() {
+        let (_dir, db_path, text_id, image_id, img_path, thumb_path) = seed_temp_db();
+        let ctx = egui::Context::default();
+        let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        // 测试直接注入列表数据，停掉监听线程避免真实系统剪贴板被异步写入临时库导致偶发失败。
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+
+        let now = Instant::now();
+        app.schedule_delete_at(&ctx, image_id, now);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|p| p.entry.id),
+            Some(image_id)
+        );
+
+        // 删除第二条时，第一条待删除项立即提交，待删除状态切换为第二条。
+        app.schedule_delete_at(&ctx, text_id, now + Duration::from_secs(1));
+        assert_eq!(
+            app.pending_delete.as_ref().map(|p| p.entry.id),
+            Some(text_id)
+        );
+
+        // 撤销第二条后，第二条恢复且保留收藏状态，第一条已被提交删除。
+        app.undo_pending_delete();
+        assert_eq!(app.list.entries.len(), 1);
+        assert_eq!(app.list.entries[0].id, text_id);
+        assert!(app.list.entries[0].is_favorite);
+
+        app.shutdown("测试结束");
+
+        let db = pyclip_core::Db::open(&db_path).unwrap();
+        assert!(
+            db.get_by_id(image_id).unwrap().is_none(),
+            "第一条应已提交删除"
+        );
+        assert!(!std::path::Path::new(&img_path).exists());
+        assert!(!std::path::Path::new(&thumb_path).exists());
+        let restored = db.get_by_id(text_id).unwrap().expect("第二条已撤销应保留");
+        assert!(restored.is_favorite);
+    }
+
+    #[test]
+    fn hide_window_reload_and_shutdown_flush_pending_delete() {
+        // 1) 隐藏窗口立即提交
+        {
+            let (_dir, db_path, text_id, image_id, _, _) = seed_temp_db();
+            let ctx = egui::Context::default();
+            let mut session = super::DbSession::open(&db_path, &ctx).unwrap();
+            session.stop_monitor();
+            let mut app = test_app(Some(session));
+            app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+            app.schedule_delete_at(&ctx, text_id, Instant::now());
+            app.hide_window(&ctx);
+            assert!(app.pending_delete.is_none());
+            app.shutdown("hide test");
+            assert!(
+                pyclip_core::Db::open(&db_path)
+                    .unwrap()
+                    .get_by_id(text_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 2) 重新加载/切换筛选立即提交
+        {
+            let (_dir, db_path, text_id, image_id, _, _) = seed_temp_db();
+            let ctx = egui::Context::default();
+            let mut session = super::DbSession::open(&db_path, &ctx).unwrap();
+            session.stop_monitor();
+            let mut app = test_app(Some(session));
+            app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+            app.schedule_delete_at(&ctx, text_id, Instant::now());
+            app.reload_first(true);
+            assert!(app.pending_delete.is_none());
+            app.shutdown("reload test");
+            assert!(
+                pyclip_core::Db::open(&db_path)
+                    .unwrap()
+                    .get_by_id(text_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 3) 退出清理立即提交并在关闭线程前完成删库与删文件
+        {
+            let (_dir, db_path, text_id, image_id, img_path, thumb_path) = seed_temp_db();
+            let ctx = egui::Context::default();
+            let mut session = super::DbSession::open(&db_path, &ctx).unwrap();
+            session.stop_monitor();
+            let mut app = test_app(Some(session));
+            app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+            app.schedule_delete_at(&ctx, image_id, Instant::now());
+            app.shutdown("quit test");
+            assert!(app.pending_delete.is_none());
+            assert!(
+                pyclip_core::Db::open(&db_path)
+                    .unwrap()
+                    .get_by_id(image_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!std::path::Path::new(&img_path).exists());
+            assert!(!std::path::Path::new(&thumb_path).exists());
+        }
+    }
+
+    #[test]
+    fn background_pages_filter_out_pending_delete_id_while_preserving_has_more() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+        let (generation, _, _) = app.list.begin_first();
+        app.list.entries = vec![long_text_entry(1), long_text_entry(2), long_text_entry(3)];
+        app.schedule_delete_at(&ctx, 2, Instant::now());
+
+        // 满页 50 条的 FirstPage 包含待删除项 id=2：应过滤掉 id=2，但 has_more 仍为 true。
+        let full_page: Vec<HistoryEntry> =
+            (1..=crate::list::PAGE_SIZE).map(long_text_entry).collect();
+        app.handle_event(super::AppEvent::FirstPage {
+            generation,
+            result: Ok(full_page),
+        });
+        assert!(app.list.has_more, "过滤待删除项不应破坏满页 has_more 判断");
+        assert!(app.list.entries.iter().all(|e| e.id != 2));
+
+        // 后续 MorePage 即使包含 id=2 也应被过滤。
+        app.handle_event(super::AppEvent::MorePage {
+            generation,
+            offset: 50,
+            result: Ok(vec![long_text_entry(2), long_text_entry(100)]),
+        });
+        assert!(app.list.entries.iter().all(|e| e.id != 2));
+        assert!(app.list.entries.iter().any(|e| e.id == 100));
+    }
+
+    #[test]
+    fn ctrl_z_undoes_pending_delete_only_when_search_is_not_focused() {
+        assert!(super::should_undo_delete(true, false, false));
+        assert!(!super::should_undo_delete(false, false, false));
+        assert!(!super::should_undo_delete(true, true, false));
+        assert!(!super::should_undo_delete(true, false, true));
+
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let mut app = test_app(None);
+        app.list.entries = vec![long_text_entry(1), long_text_entry(2)];
+        app.schedule_delete_at(&ctx, 1, Instant::now());
+        app.pending_focus = true;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let run_frame = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                let ui_ctx = ui.ctx().clone();
+                app.handle_input(&ui_ctx);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_search(ui, &palette, &ui_ctx);
+                });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        // 首帧让搜索框获得焦点。
+        run_frame(&mut app, vec![]);
+        assert!(ctx.egui_wants_keyboard_input(), "搜索框应已获得焦点");
+
+        // 搜索框聚焦时按 Ctrl+Z，不应拦截撤销删除。
+        let ctrl_z = vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }];
+        run_frame(&mut app, ctrl_z.clone());
+        assert!(
+            app.pending_delete.is_some(),
+            "搜索框编辑时 Ctrl+Z 不应撤销删除"
+        );
+
+        // 点击搜索框外区域取消聚焦，再按 Ctrl+Z 应撤销删除并恢复条目。
+        run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos2(200.0, 400.0)),
+                egui::Event::PointerButton {
+                    pos: pos2(200.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: pos2(200.0, 400.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!ctx.egui_wants_keyboard_input(), "点击空白处后搜索框应失焦");
+
+        run_frame(&mut app, ctrl_z);
+        assert!(app.pending_delete.is_none(), "非编辑态 Ctrl+Z 应撤销删除");
+        assert_eq!(app.list.entries.len(), 2);
+        assert_eq!(app.list.entries[0].id, 1);
+    }
+
+    #[test]
+    fn undo_banner_button_click_restores_entry() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let mut app = test_app(None);
+        app.list.entries = vec![long_text_entry(10), long_text_entry(20)];
+        app.schedule_delete_at(&ctx, 10, Instant::now());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let banner_rect = RefCell::new(Rect::NOTHING);
+
+        let mut render = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            let top = ui.cursor().min;
+                            let width = ui.available_width();
+                            app.render_notice(ui, &palette);
+                            let bottom = ui.cursor().min.y;
+                            if *banner_rect.borrow() == Rect::NOTHING && bottom > top.y {
+                                *banner_rect.borrow_mut() =
+                                    Rect::from_min_max(top, pos2(top.x + width, bottom));
+                            }
+                        });
+                });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        render(vec![]);
+        render(vec![]);
+        let rect = *banner_rect.borrow();
+        assert!(rect.height() > 16.0, "撤销横幅应渲染出非空高度");
+
+        // 点击右侧“撤销 (Ctrl+Z)”按钮区域。
+        let undo_pos = pos2(rect.right() - 28.0, rect.center().y + 3.0);
+        render(vec![
+            egui::Event::PointerMoved(undo_pos),
+            egui::Event::PointerButton {
+                pos: undo_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        render(vec![egui::Event::PointerButton {
+            pos: undo_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+
+        assert!(app.pending_delete.is_none(), "点击撤销按钮应取消待删除");
+        assert!(app.notice.is_none(), "点击撤销按钮应隐藏横幅");
+        assert_eq!(
+            app.list.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+    }
+
+    #[test]
+    fn countdown_helpers_compute_seconds_and_repaint_boundaries() {
+        let base = Instant::now();
+        let until = base + Duration::from_secs(5);
+        assert_eq!(super::countdown_secs(base, until), 5);
+        assert_eq!(
+            super::countdown_secs(base + Duration::from_millis(200), until),
+            5
+        );
+        assert_eq!(
+            super::countdown_secs(base + Duration::from_secs(1), until),
+            4
+        );
+        assert_eq!(
+            super::countdown_secs(base + Duration::from_millis(4500), until),
+            1
+        );
+        assert_eq!(super::countdown_secs(until, until), 1);
+
+        assert_eq!(
+            super::next_countdown_repaint(Duration::from_secs(5)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            super::next_countdown_repaint(Duration::from_millis(4800)),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            super::next_countdown_repaint(Duration::from_millis(300)),
+            Duration::from_millis(300)
+        );
+    }
+
+    #[test]
+    fn delete_and_favorite_buttons_have_explicit_horizontal_gap() {
+        let entry = long_text_entry(42);
+        // 沿顶部按钮中心横线以 1px 步长扫描，确认删除与收藏按钮之间存在明显安全间距。
+        let mut fav_max_x: Option<f32> = None;
+        let mut del_min_x: Option<f32> = None;
+        let (rect, _) = click_row(&entry, |r| r.center());
+        let y = rect.top() + 18.0;
+        let mut x = rect.left() + 100.0;
+        while x < rect.right() {
+            let (_, actions) = click_row(&entry, move |_| pos2(x, y));
+            match actions.as_slice() {
+                [RowAction::ToggleFavorite(_)] => {
+                    fav_max_x = Some(fav_max_x.map_or(x, |cur| cur.max(x)));
+                }
+                [RowAction::Delete(_)] => {
+                    del_min_x = Some(del_min_x.map_or(x, |cur| cur.min(x)));
+                }
+                _ => {}
+            }
+            x += 1.0;
+        }
+        let fav_right = fav_max_x.expect("应扫描到收藏按钮");
+        let del_left = del_min_x.expect("应扫描到删除按钮");
+        let gap = del_left - fav_right;
+        assert!(
+            gap >= super::DELETE_FAVORITE_GAP + 4.0,
+            "收藏与删除按钮间距过小: gap={gap}px"
+        );
     }
 }

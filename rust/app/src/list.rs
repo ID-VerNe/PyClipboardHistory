@@ -207,6 +207,22 @@ impl ListState {
         self.entries.retain(|entry| entry.id != id);
     }
 
+    /// 本地移除一条记录并返回其原索引与条目，供延迟删除撤销使用。
+    pub fn remove_entry_with_index(&mut self, id: i64) -> Option<(usize, HistoryEntry)> {
+        let index = self.entries.iter().position(|entry| entry.id == id)?;
+        let entry = self.entries.remove(index);
+        Some((index, entry))
+    }
+
+    /// 在指定索引（夹紧到当前列表长度）恢复条目，按 id 去重并截断到上限。
+    pub fn restore_entry(&mut self, index: usize, entry: HistoryEntry) {
+        let id = entry.id;
+        self.entries.retain(|existing| existing.id != id);
+        let pos = index.min(self.entries.len());
+        self.entries.insert(pos, entry);
+        self.entries.truncate(MAX_ITEMS);
+    }
+
     /// 把条目移到顶部（同 id 先移除），并截断到上限。
     pub fn upsert_entry(&mut self, entry: HistoryEntry) {
         let id = entry.id;
@@ -605,6 +621,45 @@ mod tests {
         state.remove_entry(1);
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.entries[0].id, 2);
+    }
+
+    #[test]
+    fn remove_with_index_and_restore_preserves_position_and_clamps() {
+        let mut state = ListState::new();
+        let mut fav = entry(2);
+        fav.is_favorite = true;
+        state.entries = vec![entry(1), fav.clone(), entry(3)];
+
+        let (index, removed) = state.remove_entry_with_index(2).expect("应找到并移除 id=2");
+        assert_eq!(index, 1);
+        assert_eq!(removed.id, 2);
+        assert!(removed.is_favorite);
+        assert_eq!(
+            state.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(state.remove_entry_with_index(999).is_none());
+
+        // 恢复到原索引 1，保持收藏标记不变。
+        state.restore_entry(index, removed);
+        assert_eq!(
+            state.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(state.entries[1].is_favorite);
+
+        // 当列表缩短后，索引应夹紧到当前长度末尾，不越界。
+        let (_, removed) = state.remove_entry_with_index(3).unwrap();
+        state.entries.clear();
+        state.restore_entry(5, removed);
+        assert_eq!(
+            state.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+
+        // 重复 id 恢复时应去重。
+        state.restore_entry(0, entry(3));
+        assert_eq!(state.entries.len(), 1);
     }
 
     #[test]
