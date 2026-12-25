@@ -23,10 +23,9 @@ if [ -n "$staged_rs" ]; then
     fi
 
     fmt_failed=0
-    # Run cargo fmt against rust/Cargo.toml; verify each staged .rs file's
-    # indexed content using rust/rustfmt.toml so any unformatted staged .rs file
-    # (including standalone files) is reported clearly and blocked.
-    cargo fmt --manifest-path "$root/rust/Cargo.toml" --check >/dev/null 2>&1 || true
+    # Verify each staged .rs file's indexed content using rust/rustfmt.toml so
+    # any unformatted staged .rs file (including standalone files) is reported
+    # clearly and blocked.
     while IFS= read -r rs_file; do
         [ -z "$rs_file" ] && continue
         diff_out="$(git show ":$rs_file" | rustfmt --config-path "$root/rust/rustfmt.toml" --edition 2024 --check 2>&1)"
