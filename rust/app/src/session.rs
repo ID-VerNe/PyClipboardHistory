@@ -49,6 +49,8 @@ pub enum DbRequest {
     Delete {
         id: i64,
     },
+    /// 清空所有非收藏记录（保留收藏条目，先删图片文件再删数据库行）。
+    ClearNonFavorites,
 }
 
 /// 查询线程 / 监听线程发回 UI 的事件。
@@ -75,6 +77,9 @@ pub enum AppEvent {
     Deleted {
         id: i64,
         result: Result<(), String>,
+    },
+    HistoryCleared {
+        result: Result<usize, String>,
     },
     Captured(CaptureEvent),
 }
@@ -126,6 +131,10 @@ impl DbSession {
         let worker = thread::Builder::new()
             .name("pyclip-db-queries".to_owned())
             .spawn(move || {
+                // 启动自动保留策略清理放在后台工作线程首步执行：
+                // 既不阻塞 UI 线程，又能保证首屏 LoadFirst 读到已清理的数据。
+                run_startup_prune(&worker_db, &worker_images);
+
                 while let Ok(request) = request_rx.recv() {
                     let event = handle_request(&worker_db, &worker_images, request);
                     if worker_events.send(event).is_err() {
@@ -296,6 +305,27 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                 guard.delete_entry(id).map_err(|err| err.to_string())
             })(),
         },
+        DbRequest::ClearNonFavorites => AppEvent::HistoryCleared {
+            result: guard
+                .clear_non_favorites(images)
+                .map_err(|err| err.to_string()),
+        },
+    }
+}
+
+/// 启动时在后台工作线程执行保留策略清理（失败仅记日志，不阻塞启动）。
+fn run_startup_prune(db: &Arc<Mutex<Db>>, images: &ImageStore) {
+    let guard = match db.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match guard.prune_history(images) {
+        Ok(report) if report.removed > 0 => println!(
+            "[retention] 启动清理完成：删除 {} 条非收藏记录（含 {} 条图片）",
+            report.removed, report.images_removed
+        ),
+        Ok(_) => {}
+        Err(err) => eprintln!("[retention] 启动清理失败（已忽略）: {err}"),
     }
 }
 
@@ -411,5 +441,164 @@ mod tests {
         assert!(!std::path::Path::new(&content).exists(), "原图应删除");
         assert!(!std::path::Path::new(&thumbnail).exists(), "缩略图应删除");
         assert!(db.lock().unwrap().get_by_id(capture.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn clear_non_favorites_request_preserves_favorites_and_cleans_images() {
+        let (_dir, db, images) = temp_db();
+        let non_fav_text = seed(&db, "temporary snippet", "h-temp");
+        let fav_text = seed(&db, "important favorite", "h-fav");
+        db.lock().unwrap().toggle_favorite(fav_text).unwrap();
+
+        let non_fav_img = pyclip_core::image::process_image(
+            &db.lock().unwrap(),
+            &images,
+            4,
+            4,
+            &[11u8; 4 * 4 * 4],
+        )
+        .unwrap();
+        let fav_img = pyclip_core::image::process_image(
+            &db.lock().unwrap(),
+            &images,
+            4,
+            4,
+            &[22u8; 4 * 4 * 4],
+        )
+        .unwrap();
+        db.lock().unwrap().toggle_favorite(fav_img.id).unwrap();
+
+        let event = handle_request(&db, &images, DbRequest::ClearNonFavorites);
+        match event {
+            AppEvent::HistoryCleared { result } => {
+                assert_eq!(result.expect("批量清空应成功"), 2);
+            }
+            other => panic!("期望 HistoryCleared，实际 {other:?}"),
+        }
+
+        let guard = db.lock().unwrap();
+        assert!(guard.get_by_id(non_fav_text).unwrap().is_none());
+        assert!(guard.get_by_id(non_fav_img.id).unwrap().is_none());
+        assert!(!std::path::Path::new(&non_fav_img.content).exists());
+        assert!(!std::path::Path::new(non_fav_img.thumbnail_path.as_deref().unwrap()).exists());
+
+        assert!(guard.get_by_id(fav_text).unwrap().is_some());
+        assert!(guard.get_by_id(fav_img.id).unwrap().is_some());
+        assert!(std::path::Path::new(&fav_img.content).exists());
+        assert!(std::path::Path::new(fav_img.thumbnail_path.as_deref().unwrap()).exists());
+    }
+
+    #[test]
+    fn startup_prune_in_open_removes_expired_and_overflow_entries() {
+        use super::DbSession;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("clipboard.db");
+        let images = ImageStore::from_db_path(&path);
+
+        let (old_img_content, old_img_thumb, fav_img_content, fav_img_thumb, old_fav_id) = {
+            let db = Db::open(&path).expect("打开数据库失败");
+            let old_img =
+                pyclip_core::image::process_image(&db, &images, 4, 4, &[33u8; 4 * 4 * 4]).unwrap();
+            let fav_img =
+                pyclip_core::image::process_image(&db, &images, 4, 4, &[44u8; 4 * 4 * 4]).unwrap();
+            db.toggle_favorite(fav_img.id).unwrap();
+            let old_fav_id = db
+                .add_entry(
+                    "TEXT",
+                    "old favorite",
+                    "h-old-fav",
+                    Some("old favorite"),
+                    None,
+                )
+                .unwrap();
+            db.toggle_favorite(old_fav_id).unwrap();
+
+            // 用独立 SQLite 连接构造过期时间戳和超限历史（505 条近期非收藏 + 1 条过期非收藏文本）。
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE clipboard_history SET timestamp = '2020-01-01 00:00:00' WHERE id IN (?, ?, ?)",
+                rusqlite::params![old_img.id, fav_img.id, old_fav_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_history (timestamp, data_type, content, content_hash, is_favorite)
+                 VALUES ('2020-01-01 00:00:00', 'TEXT', 'expired text', 'h-expired-text', 0)",
+                [],
+            )
+            .unwrap();
+            for i in 0..505 {
+                conn.execute(
+                    "INSERT INTO clipboard_history (data_type, content, content_hash, is_favorite)
+                     VALUES ('TEXT', ?, ?, 0)",
+                    rusqlite::params![format!("recent {i}"), format!("h-recent-{i}")],
+                )
+                .unwrap();
+            }
+
+            (
+                old_img.content,
+                old_img.thumbnail_path.unwrap(),
+                fav_img.content,
+                fav_img.thumbnail_path.unwrap(),
+                old_fav_id,
+            )
+        };
+
+        let ctx = egui::Context::default();
+        let mut session = DbSession::open(&path, &ctx).expect("打开会话失败");
+        // 发送一次首屏请求，等待后台线程完成启动清理并处理完该请求。
+        session
+            .send(DbRequest::LoadFirst {
+                generation: 1,
+                filter: HistoryFilter::All,
+                query: None,
+            })
+            .expect("发送请求失败");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_first_page = false;
+        while Instant::now() < deadline {
+            if let Some(AppEvent::FirstPage {
+                generation: 1,
+                result,
+            }) = session.try_recv()
+            {
+                result.expect("首屏查询应成功");
+                got_first_page = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_first_page, "应在超时前收到首屏响应");
+        session.shutdown();
+
+        let db = Db::open(&path).expect("重新打开数据库失败");
+        assert_eq!(
+            db.history_count().unwrap(),
+            (pyclip_core::DEFAULT_MAX_HISTORY_ENTRIES + 2) as i64,
+            "应保留 500 条非收藏 + 2 条收藏"
+        );
+        assert!(
+            db.get_by_id(old_fav_id).unwrap().is_some(),
+            "过期收藏文本应保留"
+        );
+        assert!(
+            !std::path::Path::new(&old_img_content).exists(),
+            "过期非收藏原图应删除"
+        );
+        assert!(
+            !std::path::Path::new(&old_img_thumb).exists(),
+            "过期非收藏缩略图应删除"
+        );
+        assert!(
+            std::path::Path::new(&fav_img_content).exists(),
+            "过期收藏原图应保留"
+        );
+        assert!(
+            std::path::Path::new(&fav_img_thumb).exists(),
+            "过期收藏缩略图应保留"
+        );
     }
 }

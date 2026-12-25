@@ -779,3 +779,296 @@ fn legacy_db_compatibility_smoke() {
         "源数据库 mtime 不应变化"
     );
 }
+
+#[test]
+fn prune_history_enforces_age_limit_and_protects_favorites() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+
+    // 1. 超过 30 天的非收藏文本与图片。
+    let old_text = insert_raw(
+        &db,
+        "2020-01-01 00:00:00",
+        "TEXT",
+        "welcome expired text",
+        Some("welcome expired text"),
+        None,
+        "h-old-text",
+        0,
+    );
+    let old_rgba = vec![10u8; 4 * 4 * 4];
+    let old_img = crate::image::process_image(&db, &store, 4, 4, &old_rgba).unwrap();
+    db.conn
+        .execute(
+            "UPDATE clipboard_history SET timestamp = '2020-01-01 00:00:00' WHERE id = ?",
+            [old_img.id],
+        )
+        .unwrap();
+
+    // 2. 超过 30 天的收藏文本与图片（必须保留）。
+    let old_fav_text = insert_raw(
+        &db,
+        "2020-01-01 00:00:00",
+        "TEXT",
+        "welcome favorite old text",
+        Some("welcome favorite old text"),
+        None,
+        "h-old-fav-text",
+        1,
+    );
+    let fav_rgba = vec![20u8; 4 * 4 * 4];
+    let old_fav_img = crate::image::process_image(&db, &store, 4, 4, &fav_rgba).unwrap();
+    db.toggle_favorite(old_fav_img.id).unwrap();
+    db.conn
+        .execute(
+            "UPDATE clipboard_history SET timestamp = '2020-01-01 00:00:00' WHERE id = ?",
+            [old_fav_img.id],
+        )
+        .unwrap();
+
+    // 3. 近期非收藏文本（必须保留）。
+    let recent_text = db
+        .add_entry(
+            "TEXT",
+            "welcome recent text",
+            "h-recent",
+            Some("welcome recent text"),
+            None,
+        )
+        .unwrap();
+
+    // 预热模糊缓存，确保清理后会同步失效。
+    let before_fuzzy = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    assert!(before_fuzzy.iter().any(|e| e.id == old_text));
+
+    let report = db.prune_history(&store).unwrap();
+    assert_eq!(report.removed, 2, "应删除两条过期非收藏记录");
+    assert_eq!(report.images_removed, 1, "应清理一条过期非收藏图片");
+
+    assert!(db.get_by_id(old_text).unwrap().is_none());
+    assert!(db.get_by_id(old_img.id).unwrap().is_none());
+    assert!(
+        !Path::new(&old_img.content).exists(),
+        "过期非收藏原图应删除"
+    );
+    assert!(
+        !Path::new(old_img.thumbnail_path.as_deref().unwrap()).exists(),
+        "过期非收藏缩略图应删除"
+    );
+
+    assert!(
+        db.get_by_id(old_fav_text).unwrap().is_some(),
+        "过期收藏文本应保留"
+    );
+    assert!(
+        db.get_by_id(old_fav_img.id).unwrap().is_some(),
+        "过期收藏图片应保留"
+    );
+    assert!(
+        Path::new(&old_fav_img.content).exists(),
+        "过期收藏原图应保留"
+    );
+    assert!(
+        Path::new(old_fav_img.thumbnail_path.as_deref().unwrap()).exists(),
+        "过期收藏缩略图应保留"
+    );
+    assert!(
+        db.get_by_id(recent_text).unwrap().is_some(),
+        "近期非收藏文本应保留"
+    );
+
+    // 模糊搜索与候选加载不得包含已清理文本。
+    let after_fuzzy = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    assert!(!after_fuzzy.iter().any(|e| e.id == old_text));
+    assert!(after_fuzzy.iter().any(|e| e.id == old_fav_text));
+    assert!(after_fuzzy.iter().any(|e| e.id == recent_text));
+    let candidates = db.load_fuzzy_candidates().unwrap();
+    assert!(!candidates.iter().any(|c| c.id == old_text));
+}
+
+#[test]
+fn prune_history_enforces_count_limit_and_protects_favorites() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+
+    // 先插入 5 条收藏记录。
+    let mut fav_ids = Vec::new();
+    for i in 0..5 {
+        let id = db
+            .add_entry(
+                "TEXT",
+                &format!("favorite item {i}"),
+                &format!("h-fav-{i}"),
+                None,
+                None,
+            )
+            .unwrap();
+        db.toggle_favorite(id).unwrap();
+        fav_ids.push(id);
+    }
+
+    // 绕过 add_entry 批量写入 505 条近期非收藏记录，模拟历史积累。
+    let mut non_fav_ids = Vec::new();
+    {
+        let tx = db.conn.unchecked_transaction().unwrap();
+        for i in 0..505 {
+            tx.execute(
+                "INSERT INTO clipboard_history (data_type, content, content_hash, is_favorite)
+                 VALUES ('TEXT', ?, ?, 0)",
+                params![format!("bulk item {i}"), format!("h-bulk-{i}")],
+            )
+            .unwrap();
+            non_fav_ids.push(tx.last_insert_rowid());
+        }
+        tx.commit().unwrap();
+    }
+
+    let report = db.prune_history(&store).unwrap();
+    assert_eq!(
+        report.removed, 5,
+        "超出 500 条的 5 条最旧非收藏记录应被清理"
+    );
+    assert_eq!(db.history_count().unwrap(), 505, "500 条非收藏 + 5 条收藏");
+
+    // 最旧的 5 条非收藏被删除，最新的 500 条保留，收藏全保留。
+    for id in &non_fav_ids[..5] {
+        assert!(db.get_by_id(*id).unwrap().is_none());
+    }
+    for id in &non_fav_ids[5..] {
+        assert!(db.get_by_id(*id).unwrap().is_some());
+    }
+    for id in &fav_ids {
+        assert!(db.get_by_id(*id).unwrap().is_some());
+    }
+}
+
+#[test]
+fn add_entry_enforces_500_item_bound_and_cleans_up_image_files() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+
+    // 最早插入一条非收藏图片记录。
+    let rgba = vec![42u8; 4 * 4 * 4];
+    let oldest_img = crate::image::process_image(&db, &store, 4, 4, &rgba).unwrap();
+    assert!(Path::new(&oldest_img.content).exists());
+    assert!(Path::new(oldest_img.thumbnail_path.as_deref().unwrap()).exists());
+
+    // 插入一条收藏文本（不计入 500 条非收藏上限）。
+    let fav_id = db
+        .add_entry("TEXT", "welcome pinned favorite", "h-pin-fav", None, None)
+        .unwrap();
+    db.toggle_favorite(fav_id).unwrap();
+
+    // 插入第 2 条非收藏文本用于验证模糊缓存淘汰。
+    let evicted_text = db
+        .add_entry("TEXT", "welcome evicted text", "h-evicted-text", None, None)
+        .unwrap();
+    // 预热模糊缓存。
+    assert!(
+        db.fuzzy_search("welocme", HistoryFilter::All, 50)
+            .unwrap()
+            .iter()
+            .any(|e| e.id == evicted_text)
+    );
+
+    // 再通过 add_entry 插入 500 条新非收藏文本，应将最旧的两条非收藏（图片 + evicted_text）挤出。
+    for i in 0..DEFAULT_MAX_HISTORY_ENTRIES {
+        db.add_entry(
+            "TEXT",
+            &format!("recent entry {i}"),
+            &format!("h-recent-{i}"),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    // 总行数应为 500 非收藏 + 1 收藏 = 501。
+    assert_eq!(
+        db.history_count().unwrap(),
+        (DEFAULT_MAX_HISTORY_ENTRIES + 1) as i64
+    );
+    assert!(
+        db.get_by_id(oldest_img.id).unwrap().is_none(),
+        "最旧非收藏图片行应被清理"
+    );
+    assert!(
+        !Path::new(&oldest_img.content).exists(),
+        "最旧非收藏原图 PNG 应被删除"
+    );
+    assert!(
+        !Path::new(oldest_img.thumbnail_path.as_deref().unwrap()).exists(),
+        "最旧非收藏缩略图 WebP 应被删除"
+    );
+    assert!(
+        db.get_by_id(evicted_text).unwrap().is_none(),
+        "最旧非收藏文本应被清理"
+    );
+    assert!(db.get_by_id(fav_id).unwrap().is_some(), "收藏条目应保留");
+
+    // 模糊搜索与 load_fuzzy_candidates 不得返回被清理的文本。
+    let fuzzy_hits = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    assert!(!fuzzy_hits.iter().any(|e| e.id == evicted_text));
+    assert!(fuzzy_hits.iter().any(|e| e.id == fav_id));
+    let candidates = db.load_fuzzy_candidates().unwrap();
+    assert!(!candidates.iter().any(|c| c.id == evicted_text));
+}
+
+#[test]
+fn clear_non_favorites_removes_rows_images_and_invalidates_fuzzy_cache() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+
+    let non_fav_text = db
+        .add_entry("TEXT", "welcome clearable text", "h-clear-text", None, None)
+        .unwrap();
+    let fav_text = db
+        .add_entry("TEXT", "welcome keep favorite", "h-keep-fav", None, None)
+        .unwrap();
+    db.toggle_favorite(fav_text).unwrap();
+
+    let non_fav_img = crate::image::process_image(&db, &store, 4, 4, &[99u8; 4 * 4 * 4]).unwrap();
+    let fav_img = crate::image::process_image(&db, &store, 4, 4, &[123u8; 4 * 4 * 4]).unwrap();
+    db.toggle_favorite(fav_img.id).unwrap();
+
+    // 预热模糊缓存。
+    let before = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    assert_eq!(before.len(), 2);
+
+    let removed = db.clear_non_favorites(&store).unwrap();
+    assert_eq!(removed, 2, "应删除两条非收藏记录（1 文本 + 1 图片）");
+    assert_eq!(db.history_count().unwrap(), 2, "应仅剩两条收藏记录");
+
+    assert!(db.get_by_id(non_fav_text).unwrap().is_none());
+    assert!(db.get_by_id(non_fav_img.id).unwrap().is_none());
+    assert!(
+        !Path::new(&non_fav_img.content).exists(),
+        "非收藏原图应删除"
+    );
+    assert!(
+        !Path::new(non_fav_img.thumbnail_path.as_deref().unwrap()).exists(),
+        "非收藏缩略图应删除"
+    );
+
+    assert!(db.get_by_id(fav_text).unwrap().is_some());
+    assert!(db.get_by_id(fav_img.id).unwrap().is_some());
+    assert!(Path::new(&fav_img.content).exists(), "收藏原图应保留");
+    assert!(
+        Path::new(fav_img.thumbnail_path.as_deref().unwrap()).exists(),
+        "收藏缩略图应保留"
+    );
+
+    // FTS 与模糊搜索均不再命中已清空文本。
+    let fts_hits = db
+        .get_history(HistoryFilter::All, Some("clearable"), 10, 0)
+        .unwrap();
+    assert!(fts_hits.is_empty());
+
+    let after_fuzzy = db.fuzzy_search("welocme", HistoryFilter::All, 50).unwrap();
+    assert_eq!(after_fuzzy.len(), 1);
+    assert_eq!(after_fuzzy[0].id, fav_text);
+
+    let candidates = db.load_fuzzy_candidates().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, fav_text);
+}

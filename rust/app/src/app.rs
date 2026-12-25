@@ -88,10 +88,25 @@ impl Palette {
     }
 }
 
+/// 提示条样式：普通状态提示 vs 错误警告。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    Error,
+}
+
 /// 一条短暂提示（4 秒后自动消失）。
 struct Notice {
     text: String,
+    kind: NoticeKind,
     until: Instant,
+}
+
+/// 内联清空确认条的交互结果（便于无头 egui 单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearConfirmAction {
+    Confirm,
+    Cancel,
 }
 
 /// GUI 应用状态。
@@ -128,6 +143,12 @@ pub struct PyClipApp {
     flags_reapplied: bool,
     scroll_to_top: bool,
     notice: Option<Notice>,
+    /// 内联批量清空确认条是否展开（留在主窗口内，避免失焦自动隐藏）。
+    clear_confirm_open: bool,
+    /// 托盘“Clear History”触发显示窗口时，跨过首帧焦点切换保留确认条展开。
+    pending_clear_confirm: bool,
+    /// 后台正在执行批量清空，防止重复提交。
+    clearing_history: bool,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
     shutdown_done: bool,
@@ -185,6 +206,9 @@ impl PyClipApp {
             flags_reapplied: false,
             scroll_to_top: true,
             notice: None,
+            clear_confirm_open: false,
+            pending_clear_confirm: false,
+            clearing_history: false,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
             shutdown_done: false,
             startup_frame_logged: false,
@@ -363,6 +387,26 @@ impl PyClipApp {
                     self.reload_first(false);
                 }
             },
+            AppEvent::HistoryCleared { result } => {
+                self.clearing_history = false;
+                match result {
+                    Ok(removed) => {
+                        self.reload_first(true);
+                        if removed > 0 {
+                            self.set_info_notice(format!(
+                                "已清空 {removed} 条非收藏记录（收藏已保留）"
+                            ));
+                        } else {
+                            self.set_info_notice("没有可清空的非收藏记录（收藏已保留）");
+                        }
+                        println!("[clear] 批量清空非收藏历史完成：删除 {removed} 条");
+                    }
+                    Err(message) => {
+                        self.set_notice(format!("清空历史失败：{message}"));
+                        self.reload_first(false);
+                    }
+                }
+            }
             AppEvent::Captured(event) => {
                 let (id, kind) = match &event {
                     CaptureEvent::Text(capture) => (capture.id, "文本"),
@@ -411,6 +455,7 @@ impl PyClipApp {
         self.scroll_to_top = true;
         self.pending_focus = true;
         self.notice = None;
+        self.clear_confirm_open = std::mem::take(&mut self.pending_clear_confirm);
         self.reload_first(false);
         println!("[list] 窗口重新显示：已重置搜索/筛选并刷新第一页");
     }
@@ -418,8 +463,35 @@ impl PyClipApp {
     fn set_notice(&mut self, text: impl Into<String>) {
         self.notice = Some(Notice {
             text: text.into(),
+            kind: NoticeKind::Error,
             until: Instant::now() + Duration::from_secs(4),
         });
+    }
+
+    fn set_info_notice(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            kind: NoticeKind::Info,
+            until: Instant::now() + Duration::from_secs(4),
+        });
+    }
+
+    /// 提交后台批量清空非收藏记录请求。
+    fn request_clear_non_favorites(&mut self) {
+        if self.clearing_history {
+            return;
+        }
+        self.clear_confirm_open = false;
+        self.pending_clear_confirm = false;
+        let Some(session) = self.session.as_ref() else {
+            self.set_notice("数据库尚未打开，无法清空历史");
+            return;
+        };
+        self.clearing_history = true;
+        if let Err(err) = session.send(DbRequest::ClearNonFavorites) {
+            self.clearing_history = false;
+            self.set_notice(format!("清空历史失败：{err}"));
+        }
     }
 
     /// 冷启动测量：记录首帧与窗口可见时的进程启动耗时。
@@ -443,7 +515,7 @@ impl PyClipApp {
     /// 返回本帧是否执行了“显示窗口”。调用方用它在同一帧排除自动隐藏，
     /// 否则会紧接着下发 `Visible(false)` 抵消刚发出的显示命令。
     fn poll_system(&mut self, ctx: &egui::Context) -> bool {
-        let (activation, was_visible, was_focused, shown) = {
+        let (activation, was_visible, was_focused, shown, open_clear_confirm) = {
             let Some(system) = self.system.as_ref() else {
                 return false;
             };
@@ -455,12 +527,19 @@ impl PyClipApp {
             let was_focused = ctx.input(|input| input.focused);
             let mut visible = was_visible;
             let mut shown = false;
+            let mut open_clear_confirm = false;
             for event in events {
                 match system::plan_action(event, visible) {
                     SystemAction::ShowWindow => {
                         system.show_window(event.label());
                         visible = true;
                         shown = true;
+                    }
+                    SystemAction::ShowClearConfirm => {
+                        system.show_window(event.label());
+                        visible = true;
+                        shown = true;
+                        open_clear_confirm = true;
                     }
                     SystemAction::HideWindow => {
                         system.hide_window(event.label());
@@ -469,8 +548,21 @@ impl PyClipApp {
                     SystemAction::RequestClose => system.request_quit(event.label()),
                 }
             }
-            (system.take_activation(), was_visible, was_focused, shown)
+            (
+                system.take_activation(),
+                was_visible,
+                was_focused,
+                shown,
+                open_clear_confirm,
+            )
         };
+
+        if open_clear_confirm {
+            self.clear_confirm_open = true;
+            self.pending_clear_confirm = true;
+        } else if shown {
+            self.pending_clear_confirm = false;
+        }
 
         // 窗口本来可见且聚焦时不会产生焦点切换，需要在这里主动重置；
         // 隐藏 → 显示的焦点切换由 `follow_focus_and_theme` 处理，避免重复刷新。
@@ -601,8 +693,11 @@ impl PyClipApp {
     fn handle_input(&mut self, ctx: &egui::Context) {
         let escape_pressed =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        // Esc 只在自动隐藏模式下隐藏窗口；`--no-auto-hide` 用于调试/常驻可见，不应被 Esc 关闭。
-        if escape_hides_window(self.auto_hide, escape_pressed) {
+        if escape_pressed && self.clear_confirm_open {
+            self.clear_confirm_open = false;
+            self.pending_clear_confirm = false;
+        } else if escape_hides_window(self.auto_hide, escape_pressed) {
+            // Esc 只在自动隐藏模式下隐藏窗口；`--no-auto-hide` 用于调试/常驻可见，不应被 Esc 关闭。
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
@@ -816,7 +911,55 @@ impl PyClipApp {
                     self.reload_first(true);
                 }
             }
+
+            if self.session.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (fill, text_color, border) = if self.clear_confirm_open {
+                        (palette.warning_bg, palette.warning_text, palette.danger)
+                    } else {
+                        (palette.card, palette.danger, palette.border)
+                    };
+                    let clear_btn = ui
+                        .add_enabled(
+                            !self.clearing_history,
+                            egui::Button::new(
+                                RichText::new(if self.clearing_history {
+                                    "清空中…"
+                                } else {
+                                    "清空"
+                                })
+                                .size(12.0)
+                                .color(text_color),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(13.0)
+                            .min_size(Vec2::new(0.0, 26.0)),
+                        )
+                        .on_hover_text("清空所有非收藏历史（收藏条目将保留）");
+                    if clear_btn.clicked() {
+                        self.clear_confirm_open = !self.clear_confirm_open;
+                        self.pending_clear_confirm = false;
+                    }
+                });
+            }
         });
+    }
+
+    fn render_clear_confirm(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        if !self.clear_confirm_open {
+            return;
+        }
+        ui.add_space(6.0);
+        if let Some(action) = render_clear_confirm_bar(ui, palette, self.clearing_history) {
+            match action {
+                ClearConfirmAction::Confirm => self.request_clear_non_favorites(),
+                ClearConfirmAction::Cancel => {
+                    self.clear_confirm_open = false;
+                    self.pending_clear_confirm = false;
+                }
+            }
+        }
     }
 
     fn render_font_warning(&self, ui: &mut egui::Ui, palette: &Palette) {
@@ -842,18 +985,23 @@ impl PyClipApp {
         let Some(notice) = &self.notice else {
             return;
         };
+        let (fill, stroke, text_color) = match notice.kind {
+            NoticeKind::Info => (palette.card, palette.accent, palette.text),
+            NoticeKind::Error => (
+                palette.warning_bg,
+                palette.warning_text,
+                palette.warning_text,
+            ),
+        };
         ui.add_space(6.0);
         egui::Frame::NONE
-            .fill(palette.warning_bg)
-            .stroke(Stroke::new(1.0, palette.warning_text))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
             .corner_radius(8.0)
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(&notice.text)
-                        .size(11.0)
-                        .color(palette.warning_text),
-                );
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(&notice.text).size(11.0).color(text_color));
             });
     }
 
@@ -865,6 +1013,7 @@ impl PyClipApp {
             return;
         }
 
+        self.render_clear_confirm(ui, palette);
         self.render_notice(ui, palette);
 
         // 有数据时查询错误以横幅展示；无数据时走下方错误页。
@@ -1488,6 +1637,65 @@ fn error_card(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str)
     clicked
 }
 
+fn render_clear_confirm_bar(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    clearing: bool,
+) -> Option<ClearConfirmAction> {
+    let mut action = None;
+    egui::Frame::NONE
+        .fill(palette.warning_bg)
+        .stroke(Stroke::new(1.0, palette.danger))
+        .corner_radius(10.0)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("确认清空所有非收藏记录？收藏条目将保留。")
+                        .size(12.0)
+                        .color(palette.warning_text),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !clearing,
+                                egui::Button::new(
+                                    RichText::new("确认清空")
+                                        .size(11.5)
+                                        .color(palette.on_accent),
+                                )
+                                .fill(palette.danger)
+                                .corner_radius(6.0)
+                                .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(ClearConfirmAction::Confirm);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("取消").size(11.5).color(palette.text),
+                                )
+                                .fill(palette.card)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(6.0)
+                                .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(ClearConfirmAction::Cancel);
+                        }
+                    });
+                });
+            });
+        });
+    action
+}
+
 fn banner(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> bool {
     let mut clicked = false;
     egui::Frame::NONE
@@ -1570,8 +1778,8 @@ fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2, escape_hides_window, pos2, render_row,
-        should_auto_hide,
+        ClearConfirmAction, Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2,
+        escape_hides_window, pos2, render_clear_confirm_bar, render_row, should_auto_hide,
     };
     use crate::format::TimestampFormatter;
     use eframe::egui::Pos2;
@@ -1922,5 +2130,79 @@ mod tests {
             now + Duration::from_secs(10),
             Some(now)
         ));
+    }
+
+    #[test]
+    fn inline_clear_confirm_bar_supports_confirm_and_cancel() {
+        let click_bar = |point: &dyn Fn(Rect) -> Pos2| -> Option<ClearConfirmAction> {
+            let palette = Palette::for_theme(egui::Theme::Dark);
+            let ctx = egui::Context::default();
+            let bar_rect = RefCell::new(Rect::NOTHING);
+            let action = RefCell::new(None);
+
+            let render = |raw: egui::RawInput| {
+                *action.borrow_mut() = None;
+                let output = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let before = ui.cursor().min;
+                        let width = ui.available_width();
+                        let res = render_clear_confirm_bar(ui, &palette, false);
+                        let after_y = ui.cursor().min.y;
+                        *action.borrow_mut() = res;
+                        let mut rect = bar_rect.borrow_mut();
+                        if *rect == Rect::NOTHING {
+                            *rect = Rect::from_min_max(before, pos2(before.x + width, after_y));
+                        }
+                    });
+                });
+                output.drop_without_applying_deltas();
+            };
+
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+            let input = |events: Vec<egui::Event>| egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            render(input(vec![]));
+            render(input(vec![]));
+            let rect = *bar_rect.borrow();
+            let pos = point(rect);
+            render(input(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]));
+            render(input(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]));
+            *action.borrow()
+        };
+
+        let mut confirm_hits = 0usize;
+        let mut cancel_hits = 0usize;
+        for row in 0..8 {
+            for col in 0..16 {
+                let outcome = click_bar(&move |r| {
+                    let x = r.left() + (col as f32 + 0.5) * r.width() / 16.0;
+                    let y = r.top() + (row as f32 + 0.5) * r.height() / 8.0;
+                    pos2(x, y)
+                });
+                match outcome {
+                    Some(ClearConfirmAction::Confirm) => confirm_hits += 1,
+                    Some(ClearConfirmAction::Cancel) => cancel_hits += 1,
+                    None => {}
+                }
+            }
+        }
+        assert!(confirm_hits > 0, "内联确认条应可点击“确认清空”按钮");
+        assert!(cancel_hits > 0, "内联确认条应可点击“取消”按钮");
     }
 }

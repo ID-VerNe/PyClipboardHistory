@@ -22,7 +22,40 @@ use std::path::{Path, PathBuf};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use crate::image::ImageStore;
 use crate::search::{FuzzyQuery, MIN_FUZZY_QUERY_CHARS, derive_pinyin, normalize_candidate};
+
+/// 默认非收藏历史最大保留条数（与列表上限 500 对齐）。
+pub const DEFAULT_MAX_HISTORY_ENTRIES: usize = 500;
+/// 默认非收藏历史最大保留天数。
+pub const DEFAULT_MAX_HISTORY_AGE_DAYS: i64 = 30;
+
+/// 历史保留策略（仅作用于非收藏条目，收藏条目始终保留）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// 非收藏条目最大保留条数。
+    pub max_entries: usize,
+    /// 非收藏条目最大保留天数；<= 0 表示不按天数过期。
+    pub max_age_days: i64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_HISTORY_ENTRIES,
+            max_age_days: DEFAULT_MAX_HISTORY_AGE_DAYS,
+        }
+    }
+}
+
+/// 自动清理结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneReport {
+    /// 删除的数据库记录总数。
+    pub removed: usize,
+    /// 其中尝试清理文件的 IMAGE 记录数。
+    pub images_removed: usize,
+}
 
 /// 基表建表语句与四个索引。
 const SCHEMA_BASE: &str = r#"
@@ -596,7 +629,136 @@ impl Db {
         if data_type == "TEXT" {
             self.cache_push(id, content, content_pinyin.as_deref());
         }
+        let store = ImageStore::from_db_path(&self.path);
+        self.prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: DEFAULT_MAX_HISTORY_ENTRIES,
+                max_age_days: 0,
+            },
+        )?;
         Ok(id)
+    }
+
+    /// 按默认保留策略（500 条 / 30 天）清理非收藏历史并删除关联图片文件。
+    pub fn prune_history(&self, store: &ImageStore) -> Result<PruneReport, DbError> {
+        self.prune_history_with_policy(store, RetentionPolicy::default())
+    }
+
+    /// 按指定保留策略清理非收藏历史：收藏条目始终保留，先删图片文件再删数据库行。
+    pub fn prune_history_with_policy(
+        &self,
+        store: &ImageStore,
+        policy: RetentionPolicy,
+    ) -> Result<PruneReport, DbError> {
+        let mut candidates: Vec<(i64, String, String, Option<String>)> = Vec::new();
+        {
+            let max_entries = i64::try_from(policy.max_entries).unwrap_or(i64::MAX);
+            if policy.max_age_days > 0 {
+                let age_modifier = format!("-{} days", policy.max_age_days);
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, data_type, content, thumbnail_path
+                     FROM clipboard_history
+                     WHERE is_favorite = 0
+                       AND (
+                         (timestamp IS NOT NULL AND timestamp < datetime('now', ?1))
+                         OR id IN (
+                           SELECT id FROM clipboard_history
+                           WHERE is_favorite = 0
+                             AND (timestamp IS NULL OR timestamp >= datetime('now', ?1))
+                           ORDER BY timestamp DESC, id DESC
+                           LIMIT -1 OFFSET ?2
+                         )
+                       )",
+                )?;
+                let rows = stmt.query_map(params![age_modifier, max_entries], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+                for row in rows {
+                    candidates.push(row?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, data_type, content, thumbnail_path
+                     FROM clipboard_history
+                     WHERE is_favorite = 0
+                       AND id IN (
+                         SELECT id FROM clipboard_history
+                         WHERE is_favorite = 0
+                         ORDER BY timestamp DESC, id DESC
+                         LIMIT -1 OFFSET ?1
+                       )",
+                )?;
+                let rows = stmt.query_map(params![max_entries], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+                for row in rows {
+                    candidates.push(row?);
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(PruneReport::default());
+        }
+
+        let mut images_removed = 0usize;
+        for (_, data_type, content, thumbnail_path) in &candidates {
+            if data_type == "IMAGE" {
+                // 先删原图与缩略图（单文件删除失败容忍），再删 DB 行。
+                store.remove_entry_files(Some(content), thumbnail_path.as_deref());
+                images_removed += 1;
+            }
+        }
+
+        let mut removed = 0usize;
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare("DELETE FROM clipboard_history WHERE id = ?")?;
+                for (id, _, _, _) in &candidates {
+                    removed += stmt.execute([id])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        if removed > 0 {
+            self.invalidate_fuzzy_cache();
+        }
+
+        Ok(PruneReport {
+            removed,
+            images_removed,
+        })
+    }
+
+    /// 批量清空所有非收藏记录：保留收藏条目，先删图片原图与缩略图再删数据库行。
+    pub fn clear_non_favorites(&self, store: &ImageStore) -> Result<usize, DbError> {
+        let mut image_rows: Vec<(String, Option<String>)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT content, thumbnail_path
+                 FROM clipboard_history
+                 WHERE is_favorite = 0 AND data_type = 'IMAGE'",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in rows {
+                image_rows.push(row?);
+            }
+        }
+
+        for (content, thumbnail_path) in &image_rows {
+            store.remove_entry_files(Some(content), thumbnail_path.as_deref());
+        }
+
+        let removed = self
+            .conn
+            .execute("DELETE FROM clipboard_history WHERE is_favorite = 0", [])?;
+        if removed > 0 {
+            self.invalidate_fuzzy_cache();
+        }
+        Ok(removed)
     }
 
     /// 切换收藏状态。

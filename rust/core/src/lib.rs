@@ -16,7 +16,10 @@ pub use clipboard::{
     CaptureEvent, CapturePayload, ClipboardMonitor, ClipboardReader, DEFAULT_INTERVAL,
     ImageCapture, MonitorError, TextCapture, default_reader, text_hash, text_preview,
 };
-pub use db::{BackfillReport, Db, DbError, HistoryEntry, HistoryFilter};
+pub use db::{
+    BackfillReport, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES, Db, DbError,
+    HistoryEntry, HistoryFilter, PruneReport, RetentionPolicy,
+};
 pub use image::{
     CleanupReport, ImageError, ImageStore, OPTIMIZED_MARKER, PreviewImage, run_one_shot_cleanup,
 };
