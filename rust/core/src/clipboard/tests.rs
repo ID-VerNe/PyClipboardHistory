@@ -222,3 +222,286 @@ fn starting_twice_returns_already_running() {
     }
     monitor.stop();
 }
+
+/// 模拟带序号的剪贴板（近似 Windows `GetClipboardSequenceNumber` 行为）。
+struct SequencedClipboardState {
+    sequence: u32,
+    payload: Option<CapturePayload>,
+}
+
+struct SequencedFakeReader {
+    state: Arc<Mutex<SequencedClipboardState>>,
+    last_sequence: Option<u32>,
+    skip_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SequencedFakeReader {
+    fn new(
+        state: Arc<Mutex<SequencedClipboardState>>,
+        skip_calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            state,
+            last_sequence: None,
+            skip_calls,
+        }
+    }
+}
+
+impl ClipboardReader for SequencedFakeReader {
+    fn read(&mut self) -> Option<String> {
+        match self.read_capture() {
+            Some(CapturePayload::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn read_capture(&mut self) -> Option<CapturePayload> {
+        let guard = self.state.lock().unwrap();
+        if self.last_sequence == Some(guard.sequence) {
+            return None;
+        }
+        self.last_sequence = Some(guard.sequence);
+        guard.payload.clone()
+    }
+
+    fn skip_current(&mut self) -> Option<CapturePayload> {
+        let guard = self.state.lock().unwrap();
+        self.last_sequence = Some(guard.sequence);
+        self.skip_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    }
+}
+
+#[test]
+fn privacy_markers_decision_logic_matches_windows_rules() {
+    // 无任何隐私标记：正常捕获。
+    assert!(!PrivacyMarkers::default().should_skip());
+
+    // ExcludeClipboardContentFromMonitorProcessing 存在即跳过。
+    assert!(
+        PrivacyMarkers {
+            exclude_from_monitor: true,
+            ..Default::default()
+        }
+        .should_skip()
+    );
+
+    // Clipboard Viewer Ignore 存在即跳过。
+    assert!(
+        PrivacyMarkers {
+            clipboard_viewer_ignore: true,
+            ..Default::default()
+        }
+        .should_skip()
+    );
+
+    // CanIncludeInClipboardHistory == 0 跳过；非 0 允许。
+    assert!(
+        PrivacyMarkers {
+            can_include_in_history: Some(0),
+            ..Default::default()
+        }
+        .should_skip()
+    );
+    assert!(
+        !PrivacyMarkers {
+            can_include_in_history: Some(1),
+            ..Default::default()
+        }
+        .should_skip()
+    );
+
+    // CanUploadToCloudClipboard == 0 跳过；非 0 允许。
+    assert!(
+        PrivacyMarkers {
+            can_upload_to_cloud: Some(0),
+            ..Default::default()
+        }
+        .should_skip()
+    );
+    assert!(
+        !PrivacyMarkers {
+            can_upload_to_cloud: Some(1),
+            ..Default::default()
+        }
+        .should_skip()
+    );
+
+    // 任一 DWORD 为 0 即跳过，即使另一项为 1。
+    assert!(
+        PrivacyMarkers {
+            can_include_in_history: Some(1),
+            can_upload_to_cloud: Some(0),
+            ..Default::default()
+        }
+        .should_skip()
+    );
+    assert!(
+        !PrivacyMarkers {
+            can_include_in_history: Some(1),
+            can_upload_to_cloud: Some(1),
+            ..Default::default()
+        }
+        .should_skip()
+    );
+
+    // DWORD 解析：4 字节小端正常解析，不足 4 字节返回 None。
+    assert_eq!(parse_dword(&[0, 0, 0, 0]), Some(0));
+    assert_eq!(parse_dword(&[1, 0, 0, 0]), Some(1));
+    assert_eq!(
+        parse_dword(&[0x78, 0x56, 0x34, 0x12, 0x99]),
+        Some(0x1234_5678)
+    );
+    assert_eq!(parse_dword(&[0, 0, 0]), None);
+    assert_eq!(parse_dword(&[]), None);
+}
+
+#[test]
+fn pause_gates_text_and_resume_skips_paused_secret_via_sequence() {
+    let (_dir, db) = temp_db();
+    let state = Arc::new(Mutex::new(SequencedClipboardState {
+        sequence: 1,
+        payload: Some(CapturePayload::Text("before-pause".to_string())),
+    }));
+    let skip_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, rx) = channel();
+
+    let mut monitor = ClipboardMonitor::new(Arc::clone(&db), Duration::from_millis(5));
+    assert!(!monitor.is_paused());
+    monitor
+        .start_with_reader(
+            SequencedFakeReader::new(Arc::clone(&state), Arc::clone(&skip_calls)),
+            move |capture| {
+                let _ = tx.send(capture);
+            },
+        )
+        .expect("启动监听失败");
+
+    // 暂停前正常捕获。
+    let first = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("应捕获暂停前内容");
+    assert_eq!(first.content, "before-pause");
+
+    // 暂停后复制敏感内容：不得入库也不得回调。
+    assert!(monitor.toggle_paused());
+    assert!(monitor.is_paused());
+    std::thread::sleep(Duration::from_millis(20));
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.sequence = 2;
+        guard.payload = Some(CapturePayload::Text("super-secret-api-key".to_string()));
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "暂停期间不得捕获剪贴板"
+    );
+    assert_eq!(db.lock().unwrap().history_count().unwrap(), 1);
+
+    // 恢复监听：仍在剪贴板中的敏感内容应被跳过，不入库。
+    assert!(!monitor.toggle_paused());
+    assert!(!monitor.is_paused());
+    assert!(
+        rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "恢复时停留在剪贴板中的敏感内容不得被捕获"
+    );
+    assert_eq!(
+        skip_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "恢复时应调用一次 skip_current 推进序号"
+    );
+    assert_eq!(db.lock().unwrap().history_count().unwrap(), 1);
+
+    // 恢复后复制的新普通内容应正常捕获。
+    {
+        let mut guard = state.lock().unwrap();
+        guard.sequence = 3;
+        guard.payload = Some(CapturePayload::Text("after-resume".to_string()));
+    }
+    let second = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("恢复后的新复制内容应正常捕获");
+    assert_eq!(second.content, "after-resume");
+
+    monitor.stop();
+    let guard = db.lock().unwrap();
+    assert_eq!(guard.history_count().unwrap(), 2);
+    let rows = guard
+        .get_history(HistoryFilter::Text, Some("super-secret"), 10, 0)
+        .unwrap();
+    assert!(rows.is_empty(), "敏感内容不得出现在数据库或 FTS5 索引中");
+}
+
+#[test]
+fn pause_gates_images_and_default_skip_current_skips_repeating_reader() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = dir.path().join("clipboard.db");
+    let db = Arc::new(Mutex::new(Db::open(&db_path).expect("打开数据库失败")));
+    let images = crate::image::ImageStore::from_db_path(&db_path);
+
+    // 模拟非 Windows 平台：每次 read_capture 都返回当前剪贴板内容（无序号）。
+    struct RepeatingReader {
+        current: Arc<Mutex<Option<CapturePayload>>>,
+    }
+    impl ClipboardReader for RepeatingReader {
+        fn read(&mut self) -> Option<String> {
+            match self.current.lock().unwrap().clone() {
+                Some(CapturePayload::Text(text)) => Some(text),
+                _ => None,
+            }
+        }
+        fn read_capture(&mut self) -> Option<CapturePayload> {
+            self.current.lock().unwrap().clone()
+        }
+    }
+
+    let current = Arc::new(Mutex::new(None));
+    let (tx, rx) = channel();
+    let mut monitor =
+        ClipboardMonitor::new(Arc::clone(&db), Duration::from_millis(5)).with_images(images);
+    monitor.set_paused(true);
+    monitor
+        .start_with_events_reader(
+            RepeatingReader {
+                current: Arc::clone(&current),
+            },
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .expect("启动监听失败");
+
+    // 暂停期间复制图片：不得提交图片任务也不得入库。
+    *current.lock().unwrap() = Some(CapturePayload::Image {
+        width: 2,
+        height: 2,
+        rgba: vec![255u8; 2 * 2 * 4],
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "暂停期间不得捕获图片"
+    );
+    assert_eq!(db.lock().unwrap().history_count().unwrap(), 0);
+
+    // 恢复监听：仍在剪贴板中的图片应被默认 skip_current 跳过。
+    monitor.set_paused(false);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "恢复时停留在剪贴板中的图片不得被捕获"
+    );
+    assert_eq!(db.lock().unwrap().history_count().unwrap(), 0);
+
+    // 随后复制的新文本应正常捕获。
+    *current.lock().unwrap() = Some(CapturePayload::Text("fresh-text".to_string()));
+    let event = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("恢复后的新文本应正常捕获");
+    match event {
+        CaptureEvent::Text(capture) => assert_eq!(capture.content, "fresh-text"),
+        other => panic!("期望 Text 事件，实际: {other:?}"),
+    }
+    monitor.stop();
+}

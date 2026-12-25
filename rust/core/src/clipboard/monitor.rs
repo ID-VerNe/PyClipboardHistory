@@ -68,6 +68,8 @@ pub struct ClipboardMonitor {
     db: Arc<Mutex<Db>>,
     interval: Duration,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    resync_needed: Arc<AtomicBool>,
     images: Option<ImageStore>,
     handle: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
@@ -80,6 +82,8 @@ impl ClipboardMonitor {
             db,
             interval,
             stop: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            resync_needed: Arc::new(AtomicBool::new(false)),
             images: None,
             handle: None,
             worker: None,
@@ -90,6 +94,44 @@ impl ClipboardMonitor {
     pub fn with_images(mut self, images: ImageStore) -> Self {
         self.images = Some(images);
         self
+    }
+
+    /// 设置暂停状态（线程安全）。
+    ///
+    /// 从暂停切换为恢复时，会通知监听线程在下一次轮询推进读取器状态，
+    /// 跳过暂停期间停留在剪贴板中的敏感内容，不写入数据库。
+    pub fn set_paused(&self, paused: bool) {
+        if !paused && self.paused.load(Ordering::Acquire) {
+            // 必须先发布 resync 标志，再放开 paused，避免监听线程在这两步之间误捕获暂停期间的内容。
+            self.resync_needed.store(true, Ordering::Release);
+        }
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    /// 切换暂停状态并返回切换后的状态（`true` 表示已暂停）。
+    pub fn toggle_paused(&self) -> bool {
+        let mut current = self.paused.load(Ordering::Acquire);
+        loop {
+            let next = !current;
+            if current && !next {
+                // 与 set_paused 相同：先通知同步，再放开 paused。
+                self.resync_needed.store(true, Ordering::Release);
+            }
+            match self.paused.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// 当前是否处于暂停捕获状态。
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     /// 使用当前平台默认读取器启动，仅回调文本捕获；图片事件被丢弃。
@@ -134,6 +176,21 @@ impl ClipboardMonitor {
         )
     }
 
+    /// 使用自定义读取器启动并回调完整捕获事件（测试图片暂停与恢复用）。
+    #[cfg(test)]
+    pub(crate) fn start_with_events_reader<R, F>(
+        &mut self,
+        reader: R,
+        on_capture: F,
+    ) -> Result<(), MonitorError>
+    where
+        R: ClipboardReader + Send + 'static,
+        F: Fn(CaptureEvent) + Send + 'static,
+    {
+        let capture_images = self.images.is_some();
+        self.spawn(move || reader, on_capture, capture_images)
+    }
+
     /// 派生捕获线程（以及可选的图片工作线程）的公共实现。
     fn spawn<R, M, F>(
         &mut self,
@@ -152,6 +209,8 @@ impl ClipboardMonitor {
         self.stop.store(false, Ordering::Relaxed);
 
         let stop = Arc::clone(&self.stop);
+        let paused = Arc::clone(&self.paused);
+        let resync_needed = Arc::clone(&self.resync_needed);
         let db = Arc::clone(&self.db);
         let interval = self.interval;
 
@@ -203,6 +262,17 @@ impl ClipboardMonitor {
                         if let Ok(capture) = outcome {
                             on_capture(CaptureEvent::Image(capture));
                         }
+                    }
+
+                    if paused.load(Ordering::Acquire) {
+                        thread::sleep(interval);
+                        continue;
+                    }
+
+                    if resync_needed.swap(false, Ordering::AcqRel) {
+                        sync_after_resume(&mut reader, &mut last_hash, &mut last_image);
+                        thread::sleep(interval);
+                        continue;
                     }
 
                     if capture_images {
@@ -272,6 +342,27 @@ impl ClipboardMonitor {
 impl Drop for ClipboardMonitor {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// 恢复监听时推进读取器状态：同步内存去重签名但不写入数据库、不触发回调。
+fn sync_after_resume<R: ClipboardReader>(
+    reader: &mut R,
+    last_hash: &mut Option<String>,
+    last_image: &mut Option<(u32, u32, usize)>,
+) {
+    match reader.skip_current() {
+        Some(CapturePayload::Text(text)) if !text.is_empty() => {
+            *last_hash = Some(text_hash(&text));
+        }
+        Some(CapturePayload::Image {
+            width,
+            height,
+            rgba,
+        }) => {
+            *last_image = Some((width, height, rgba.len()));
+        }
+        Some(CapturePayload::Text(_)) | None => {}
     }
 }
 

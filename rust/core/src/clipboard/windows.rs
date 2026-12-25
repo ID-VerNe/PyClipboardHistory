@@ -1,11 +1,20 @@
-//! Windows 剪贴板读取器：序号变更检测 + arboard 读取文本。
+//! Windows 剪贴板读取器：序号变更检测 + 隐私格式过滤 + arboard 读取内容。
 //!
 //! `GetClipboardSequenceNumber` 是廉价的系统调用，剪贴板内容每次变化序号都会递增；
-//! 只有序号变化时才用 `arboard` 读取文本，避免每个 tick 都打开剪贴板。
+//! 只有序号变化时才打开剪贴板检查标准隐私格式，通过后再用 `arboard` 读取图片或文本。
+
+use std::sync::OnceLock;
 
 use arboard::Clipboard;
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::core::w;
 
+use super::super::privacy::{PrivacyMarkers, parse_dword};
 use super::{CapturePayload, ClipboardReader};
 
 /// 判断是否需要读取剪贴板：序号变化（或首次读取）才读取。
@@ -15,20 +24,109 @@ pub(crate) fn should_read(last: Option<u32>, current: u32) -> bool {
     last != Some(current)
 }
 
-/// 基于剪贴板序号的 Windows 文本读取器。
+/// 缓存四个 Windows 隐私剪贴板格式 ID，避免 200ms 轮询重复注册。
+#[derive(Debug, Clone, Copy)]
+struct PrivacyFormatIds {
+    exclude_from_monitor: u32,
+    clipboard_viewer_ignore: u32,
+    can_include_in_history: u32,
+    can_upload_to_cloud: u32,
+}
+
+impl PrivacyFormatIds {
+    fn get() -> &'static Self {
+        static IDS: OnceLock<PrivacyFormatIds> = OnceLock::new();
+        IDS.get_or_init(|| unsafe {
+            Self {
+                exclude_from_monitor: RegisterClipboardFormatW(w!(
+                    "ExcludeClipboardContentFromMonitorProcessing"
+                )),
+                clipboard_viewer_ignore: RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
+                can_include_in_history: RegisterClipboardFormatW(w!(
+                    "CanIncludeInClipboardHistory"
+                )),
+                can_upload_to_cloud: RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
+            }
+        })
+    }
+}
+
+/// RAII 剪贴板打开守卫，保证离开作用域时总是调用 `CloseClipboard`。
+struct OpenClipboardGuard;
+
+impl OpenClipboardGuard {
+    fn open() -> Option<Self> {
+        // SAFETY: `OpenClipboard(None)` 关联当前任务，无额外指针生命周期要求。
+        unsafe { OpenClipboard(None) }.ok().map(|()| Self)
+    }
+}
+
+impl Drop for OpenClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: 仅在 `OpenClipboard` 成功构造本守卫后调用一次。
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// 在已打开的剪贴板中检查指定格式是否存在。
+fn is_format_available(format_id: u32) -> bool {
+    if format_id == 0 {
+        return false;
+    }
+    // SAFETY: 仅在持有 `OpenClipboardGuard` 期间调用。
+    unsafe { IsClipboardFormatAvailable(format_id) }.is_ok()
+}
+
+/// 在已打开的剪贴板中读取 32 位 DWORD 格式值；不存在或数据不足 4 字节返回 `None`。
+fn read_clipboard_dword(format_id: u32) -> Option<u32> {
+    if !is_format_available(format_id) {
+        return None;
+    }
+    // SAFETY: 仅在持有 `OpenClipboardGuard` 期间调用；返回句柄归系统所有，不得释放。
+    let handle = unsafe { GetClipboardData(format_id) }.ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    if size < std::mem::size_of::<u32>() {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `GlobalLock` 成功返回非空指针且 `GlobalSize >= 4`，按字节切片读取无对齐假设。
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, std::mem::size_of::<u32>()) };
+    let value = parse_dword(bytes);
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    value
+}
+
+/// 打开剪贴板并读取标准隐私格式标记；若剪贴板正被其他进程占用则返回 `None`。
+fn inspect_privacy_markers(ids: &PrivacyFormatIds) -> Option<PrivacyMarkers> {
+    let _guard = OpenClipboardGuard::open()?;
+    Some(PrivacyMarkers {
+        exclude_from_monitor: is_format_available(ids.exclude_from_monitor),
+        clipboard_viewer_ignore: is_format_available(ids.clipboard_viewer_ignore),
+        can_include_in_history: read_clipboard_dword(ids.can_include_in_history),
+        can_upload_to_cloud: read_clipboard_dword(ids.can_upload_to_cloud),
+    })
+}
+
+/// 基于剪贴板序号的 Windows 读取器。
 pub struct WindowsClipboardReader {
     clipboard: Option<Clipboard>,
     last_sequence: Option<u32>,
     last_error_sequence: Option<u32>,
+    privacy_formats: &'static PrivacyFormatIds,
 }
 
 impl WindowsClipboardReader {
-    /// 创建读取器；`arboard::Clipboard` 延迟到首次读取时初始化。
+    /// 创建读取器；`arboard::Clipboard` 延迟到首次读取时初始化，隐私格式 ID 立即缓存。
     pub fn new() -> Self {
         Self {
             clipboard: None,
             last_sequence: None,
             last_error_sequence: None,
+            privacy_formats: PrivacyFormatIds::get(),
         }
     }
 
@@ -55,12 +153,12 @@ impl Default for WindowsClipboardReader {
 
 impl ClipboardReader for WindowsClipboardReader {
     fn read(&mut self) -> Option<String> {
-        let sequence = self.changed_sequence()?;
+        let sequence = self.next_capturable_sequence()?;
         self.try_read_text(sequence)
     }
 
     fn read_capture(&mut self) -> Option<CapturePayload> {
-        let sequence = self.changed_sequence()?;
+        let sequence = self.next_capturable_sequence()?;
 
         // 图片优先：arboard 在 Windows 会依次尝试 CF_PNG、CF_DIBV5；
         // 实测仅提供 CF_DIB 的剪贴板会被系统合成为 DIBV5，无需额外解析。
@@ -88,18 +186,32 @@ impl ClipboardReader for WindowsClipboardReader {
             }
         }
     }
+
+    fn skip_current(&mut self) -> Option<CapturePayload> {
+        // SAFETY: 该函数无参数、不涉及指针，仅查询当前窗口站的剪贴板序号。
+        let current = unsafe { GetClipboardSequenceNumber() };
+        self.last_sequence = Some(current);
+        None
+    }
 }
 
 impl WindowsClipboardReader {
-    /// 序号变化时返回当前序号；首次读取或序号未变返回 `None`。
-    fn changed_sequence(&mut self) -> Option<u32> {
+    /// 序号变化且不带隐私跳过标记时返回当前序号。
+    ///
+    /// - 若 `OpenClipboard` 因其他进程占用失败，本 tick 安全跳过且不刷日志；
+    /// - 若检测到隐私格式，同样更新 `last_sequence` 后返回 `None`，后续 tick 不再重复检查。
+    fn next_capturable_sequence(&mut self) -> Option<u32> {
         // SAFETY: 该函数无参数、不涉及指针，仅查询当前窗口站的剪贴板序号。
         let current = unsafe { GetClipboardSequenceNumber() };
         if !should_read(self.last_sequence, current) {
             return None;
         }
-        // 先记账再读取：即使本次读取失败，同一序号也不会被反复重试。
+        let markers = inspect_privacy_markers(self.privacy_formats)?;
+        // 先记账再判定：即使本次因隐私格式跳过或后续读取失败，同一序号也不会被反复重试。
         self.last_sequence = Some(current);
+        if markers.should_skip() {
+            return None;
+        }
         Some(current)
     }
 

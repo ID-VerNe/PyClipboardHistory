@@ -174,6 +174,8 @@ pub struct PyClipApp {
     pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
+    /// 是否处于暂停剪贴板捕获状态（由托盘菜单或窗口横幅切换）。
+    capture_paused: bool,
     shutdown_done: bool,
     startup_frame_logged: bool,
     startup_paint_logged: bool,
@@ -235,6 +237,7 @@ impl PyClipApp {
             clearing_history: false,
             pending_delete: None,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
+            capture_paused: false,
             shutdown_done: false,
             startup_frame_logged: false,
             startup_paint_logged: false,
@@ -273,6 +276,7 @@ impl PyClipApp {
                     session.image_store().clone(),
                     ctx.clone(),
                 ));
+                session.set_paused(self.capture_paused);
                 self.session = Some(session);
                 self.list = ListState::new();
                 self.query.clear();
@@ -634,12 +638,30 @@ impl PyClipApp {
         }
     }
 
+    /// 设置剪贴板捕获暂停状态，同步监听线程与托盘状态。
+    fn set_capture_paused(&mut self, paused: bool) {
+        if self.capture_paused == paused {
+            return;
+        }
+        self.capture_paused = paused;
+        if let Some(session) = &self.session {
+            session.set_paused(paused);
+        }
+        if let Some(system) = &self.system {
+            system.set_paused(paused);
+        }
+        println!(
+            "[monitor] 剪贴板捕获已{}",
+            if paused { "暂停" } else { "恢复" }
+        );
+    }
+
     /// 处理托盘、全局快捷键与第二实例事件。
     ///
     /// 返回本帧是否执行了“显示窗口”。调用方用它在同一帧排除自动隐藏，
     /// 否则会紧接着下发 `Visible(false)` 抵消刚发出的显示命令。
     fn poll_system(&mut self, ctx: &egui::Context) -> bool {
-        let (activation, was_visible, was_focused, shown, open_clear_confirm, hid) = {
+        let (activation, was_visible, was_focused, shown, open_clear_confirm, hid, toggle_pause) = {
             let Some(system) = self.system.as_ref() else {
                 return false;
             };
@@ -653,6 +675,7 @@ impl PyClipApp {
             let mut shown = false;
             let mut open_clear_confirm = false;
             let mut hid = false;
+            let mut toggle_pause = false;
             for event in events {
                 match system::plan_action(event, visible) {
                     SystemAction::ShowWindow => {
@@ -671,6 +694,9 @@ impl PyClipApp {
                         visible = false;
                         hid = true;
                     }
+                    SystemAction::TogglePause => {
+                        toggle_pause = !toggle_pause;
+                    }
                     SystemAction::RequestClose => system.request_quit(event.label()),
                 }
             }
@@ -681,9 +707,13 @@ impl PyClipApp {
                 shown,
                 open_clear_confirm,
                 hid,
+                toggle_pause,
             )
         };
 
+        if toggle_pause {
+            self.set_capture_paused(!self.capture_paused);
+        }
         if hid {
             self.commit_pending_delete(false);
         }
@@ -996,12 +1026,31 @@ impl PyClipApp {
     }
 
     fn render_header(&self, ui: &mut egui::Ui, palette: &Palette) {
-        ui.label(
-            RichText::new("剪贴板历史")
-                .size(20.0)
-                .strong()
-                .color(palette.text),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("剪贴板历史")
+                    .size(20.0)
+                    .strong()
+                    .color(palette.text),
+            );
+            if self.capture_paused {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.warning_bg)
+                        .stroke(Stroke::new(1.0, palette.warning_text))
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("已暂停捕获")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.warning_text),
+                            );
+                        });
+                });
+            }
+        });
         let (hotkey, registered) = match self.system.as_ref() {
             Some(system) => (system.hotkey_label(), system.hotkey_registered()),
             None => (system::DEFAULT_HOTKEY, false),
@@ -1016,6 +1065,21 @@ impl PyClipApp {
             None => format!("Rust 原生 GUI · {hotkey_text}"),
         };
         ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
+    }
+
+    fn render_paused_banner(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        if !self.capture_paused {
+            return;
+        }
+        ui.add_space(8.0);
+        if banner(
+            ui,
+            palette,
+            "剪贴板捕获已暂停，当前复制的内容不会被记录",
+            "恢复捕获",
+        ) {
+            self.set_capture_paused(false);
+        }
     }
 
     fn render_search(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
@@ -1523,6 +1587,7 @@ impl eframe::App for PyClipApp {
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
                         self.render_header(ui, &palette);
+                        self.render_paused_banner(ui, &palette);
                         self.render_font_warning(ui, &palette);
                         ui.add_space(10.0);
                         self.render_search(ui, &palette, &ctx);
@@ -2466,6 +2531,7 @@ mod tests {
             clearing_history: false,
             pending_delete: None,
             system: None,
+            capture_paused: false,
             shutdown_done: false,
             startup_frame_logged: true,
             startup_paint_logged: true,

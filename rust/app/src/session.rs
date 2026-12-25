@@ -189,6 +189,13 @@ impl DbSession {
         self.event_rx.try_recv().ok()
     }
 
+    /// 设置剪贴板监听的暂停状态（线程安全）。
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(monitor) = &self.monitor {
+            monitor.set_paused(paused);
+        }
+    }
+
     /// 停止剪贴板监听线程（幂等）。
     pub fn stop_monitor(&mut self) {
         if let Some(mut monitor) = self.monitor.take() {

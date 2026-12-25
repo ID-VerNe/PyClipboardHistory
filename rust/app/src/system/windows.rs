@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HINSTANCE, HWND,
@@ -19,7 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::{MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SHOW, SystemEvent, WindowController};
+use super::{
+    MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SHOW, MENU_TOGGLE_PAUSE, SystemEvent, WindowController,
+    pause_menu_label, tray_tooltip,
+};
 
 /// 单实例互斥量名称（会话内唯一，与 `--db` 无关）。
 const INSTANCE_MUTEX: PCWSTR = w!("Local\\PyClipboardHistory.Rust.SingleInstance");
@@ -158,22 +161,41 @@ unsafe extern "system" fn activator_proc(
 
 /// 托盘图标句柄；Drop 时由 tray-icon 移除图标。
 pub struct TrayHandle {
-    _icon: TrayIcon,
+    icon: TrayIcon,
+    pause_item: CheckMenuItem,
 }
 
-/// 创建托盘图标与 Show / Clear History / Quit 菜单，并安装事件处理器。
+impl TrayHandle {
+    /// 同步托盘菜单勾选状态、文案与悬停提示。
+    pub fn set_paused(&self, paused: bool) {
+        self.pause_item.set_checked(paused);
+        self.pause_item.set_text(pause_menu_label(paused));
+        if let Err(err) = self.icon.set_tooltip(Some(tray_tooltip(paused))) {
+            eprintln!("[tray] 更新托盘提示失败: {err}");
+        }
+    }
+}
+
+/// 创建托盘图标与 Show / Pause capture / Clear History / Quit 菜单，并安装事件处理器。
 pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, String> {
     let show = MenuItem::with_id(MENU_SHOW, "Show", true, None);
+    let pause_item = CheckMenuItem::with_id(
+        MENU_TOGGLE_PAUSE,
+        pause_menu_label(false),
+        true,
+        false,
+        None,
+    );
     let clear_history = MenuItem::with_id(MENU_CLEAR_HISTORY, "Clear History", true, None);
     let separator = PredefinedMenuItem::separator();
     let quit = MenuItem::with_id(MENU_QUIT, "Quit", true, None);
-    let menu = Menu::with_items(&[&show, &clear_history, &separator, &quit])
+    let menu = Menu::with_items(&[&show, &pause_item, &clear_history, &separator, &quit])
         .map_err(|err| format!("创建托盘菜单失败: {err}"))?;
 
     let icon = load_icon()?;
     let tray = TrayIconBuilder::new()
         .with_icon(icon)
-        .with_tooltip("剪贴板历史 (PyClipboardHistory)")
+        .with_tooltip(tray_tooltip(false))
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()
@@ -200,11 +222,15 @@ pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, Str
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.as_ref() {
         MENU_SHOW => controller.push(SystemEvent::TrayActivate),
         MENU_CLEAR_HISTORY => controller.push(SystemEvent::ClearHistory),
+        MENU_TOGGLE_PAUSE => controller.push(SystemEvent::TogglePause),
         MENU_QUIT => controller.push(SystemEvent::Quit),
         _ => {}
     }));
 
-    Ok(TrayHandle { _icon: tray })
+    Ok(TrayHandle {
+        icon: tray,
+        pause_item,
+    })
 }
 
 /// 解码并缩放托盘图标（仓库 `resources/icon.png` 的自包含副本）。

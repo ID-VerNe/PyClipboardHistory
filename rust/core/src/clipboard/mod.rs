@@ -5,9 +5,14 @@
 //! 工作线程完成，绝不阻塞轮询线程。
 
 mod monitor;
+mod privacy;
 mod reader;
 
 pub use monitor::{ClipboardMonitor, DEFAULT_INTERVAL, MonitorError, TextCapture};
+pub use privacy::{
+    FORMAT_CAN_INCLUDE_IN_HISTORY, FORMAT_CAN_UPLOAD_TO_CLOUD, FORMAT_CLIPBOARD_VIEWER_IGNORE,
+    FORMAT_EXCLUDE_FROM_MONITOR, PrivacyMarkers, parse_dword,
+};
 pub use reader::{CapturePayload, ClipboardReader, DefaultClipboardReader, default_reader};
 
 pub use crate::image::ImageCapture;

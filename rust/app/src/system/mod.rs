@@ -34,7 +34,30 @@ pub const HOTKEY_ENV: &str = "PYCLIP_HOTKEY";
 /// 托盘菜单项 id。
 pub(crate) const MENU_SHOW: &str = "show";
 pub(crate) const MENU_CLEAR_HISTORY: &str = "clear_history";
+pub(crate) const MENU_TOGGLE_PAUSE: &str = "toggle_pause";
 pub(crate) const MENU_QUIT: &str = "quit";
+
+/// 托盘悬停提示文本（正常监听与暂停捕获）。
+pub const TRAY_TOOLTIP_ACTIVE: &str = "剪贴板历史 (PyClipboardHistory)";
+pub const TRAY_TOOLTIP_PAUSED: &str = "剪贴板历史 (PyClipboardHistory) · 已暂停捕获";
+
+/// 根据暂停状态返回托盘悬停提示文本。
+pub const fn tray_tooltip(paused: bool) -> &'static str {
+    if paused {
+        TRAY_TOOLTIP_PAUSED
+    } else {
+        TRAY_TOOLTIP_ACTIVE
+    }
+}
+
+/// 根据暂停状态返回托盘暂停菜单项文案。
+pub const fn pause_menu_label(paused: bool) -> &'static str {
+    if paused {
+        "Resume capture"
+    } else {
+        "Pause capture"
+    }
+}
 
 /// 触发窗口行为的事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +70,8 @@ pub enum SystemEvent {
     ClearHistory,
     /// 第二个实例请求唤起窗口。
     SecondInstance,
+    /// 托盘菜单暂停/恢复捕获切换。
+    TogglePause,
     /// 托盘菜单 Quit。
     Quit,
 }
@@ -59,6 +84,7 @@ impl SystemEvent {
             Self::TrayActivate => "托盘",
             Self::ClearHistory => "托盘清空历史",
             Self::SecondInstance => "第二实例",
+            Self::TogglePause => "托盘暂停切换",
             Self::Quit => "托盘退出",
         }
     }
@@ -78,6 +104,7 @@ pub fn plan_action(event: SystemEvent, visible: bool) -> SystemAction {
         }
         SystemEvent::TrayActivate | SystemEvent::SecondInstance => SystemAction::ShowWindow,
         SystemEvent::ClearHistory => SystemAction::ShowClearConfirm,
+        SystemEvent::TogglePause => SystemAction::TogglePause,
         SystemEvent::Quit => SystemAction::RequestClose,
     }
 }
@@ -88,6 +115,7 @@ pub enum SystemAction {
     ShowWindow,
     HideWindow,
     ShowClearConfirm,
+    TogglePause,
     RequestClose,
 }
 
@@ -317,7 +345,9 @@ impl SystemIntegration {
 
         let tray = match imp::install_tray(Arc::clone(&controller)) {
             Ok(handle) => {
-                println!("[tray] 托盘图标与菜单已创建（Show / Clear History / Quit）");
+                println!(
+                    "[tray] 托盘图标与菜单已创建（Show / Clear History / Pause capture / Quit）"
+                );
                 Some(handle)
             }
             Err(err) => {
@@ -401,6 +431,13 @@ impl SystemIntegration {
         if let Some(handle) = self.hotkey.take() {
             handle.unregister();
             println!("[hotkey] 已注销全局快捷键 {}", self.hotkey_label);
+        }
+    }
+
+    /// 更新托盘菜单的暂停状态与悬停提示。
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(tray) = &self.tray {
+            tray.set_paused(paused);
         }
     }
 
@@ -501,9 +538,21 @@ mod tests {
             SystemAction::ShowClearConfirm
         );
         assert_eq!(
+            plan_action(SystemEvent::TogglePause, true),
+            SystemAction::TogglePause
+        );
+        assert_eq!(
+            plan_action(SystemEvent::TogglePause, false),
+            SystemAction::TogglePause
+        );
+        assert_eq!(
             plan_action(SystemEvent::Quit, true),
             SystemAction::RequestClose
         );
+        assert_eq!(pause_menu_label(false), "Pause capture");
+        assert_eq!(pause_menu_label(true), "Resume capture");
+        assert_eq!(tray_tooltip(false), TRAY_TOOLTIP_ACTIVE);
+        assert_eq!(tray_tooltip(true), TRAY_TOOLTIP_PAUSED);
     }
 
     #[test]
