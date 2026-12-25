@@ -11,6 +11,7 @@
       - Disallowed build output extensions: .exe .dll .pdb .lib .so .dylib .msi .msix .apk .aab .zip .7z .tar .gz .log
       - Disallowed build output directories: target/, rust/target/, dist/, rust/dist/, vendor/
       - Oversized binary assets: binary files larger than 512 KiB
+        (existing branding assets in `$allowedOversizedAssets` are exempt)
 .PARAMETER All
     Check all git-tracked files.
 .PARAMETER Staged
@@ -27,6 +28,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $maxBinaryBytes = 512 * 1024
+# Tracked branding assets that legitimately exceed the binary size cap.
+$allowedOversizedAssets = @('rust/app/assets/icon.png')
 $secretExt = @('key', 'p12', 'pfx', 'keystore', 'jks')
 $buildExt = @('exe', 'dll', 'pdb', 'lib', 'so', 'dylib', 'msi', 'msix', 'apk', 'aab', 'zip', '7z', 'tar', 'gz', 'log')
 $binaryAssetExt = @('png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp', 'ico', 'wasm', 'bin', 'dat', 'db', 'sqlite', 'pdf', 'ttf', 'otf', 'woff', 'woff2')
@@ -102,8 +105,9 @@ foreach ($rel in $files) {
     }
     $isBinary = $hasNull -or ($ext -in $binaryAssetExt)
 
-    # 4. Oversized binary assets (> 512 KiB)
-    if ($isBinary -and $item.Length -gt $maxBinaryBytes) {
+    # 4. Oversized binary assets (> 512 KiB), except allowlisted branding assets
+    $isAllowedOversized = $relFwd -in $allowedOversizedAssets
+    if ($isBinary -and $item.Length -gt $maxBinaryBytes -and -not $isAllowedOversized) {
         $sizeKiB = [math]::Round($item.Length / 1024, 1)
         Write-Output "POLICY: ${rel}: oversized binary asset ($sizeKiB KiB exceeds 512 KiB limit)"
         $violations++
