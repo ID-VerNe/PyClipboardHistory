@@ -309,16 +309,18 @@ impl ListState {
     pub fn remove_entry_with_index(&mut self, id: i64) -> Option<(usize, HistoryEntry)> {
         let index = self.entries.iter().position(|entry| entry.id == id)?;
         let entry = self.entries.remove(index);
+        self.adjust_selection_after_removal(Some(index));
         Some((index, entry))
     }
 
-    /// 在指定索引（夹紧到当前列表长度）恢复条目，按 id 去重并截断到上限。
+    /// 在指定索引（夹紧到当前列表长度）恢复条目，按 id 去重、截断到上限并重新选中恢复行。
     pub fn restore_entry(&mut self, index: usize, entry: HistoryEntry) {
         let id = entry.id;
         self.entries.retain(|existing| existing.id != id);
         let pos = index.min(self.entries.len());
         self.entries.insert(pos, entry);
         self.entries.truncate(MAX_ITEMS);
+        self.select_index(pos);
     }
 
     /// 把条目移到顶部（同 id 先移除），并截断到上限。
@@ -926,5 +928,68 @@ mod tests {
         assert!(empty.on_capture(&text_capture(5, "hello", false)));
         assert_eq!(empty.selected_index(), Some(0));
         assert_eq!(empty.selected_id(), Some(5));
+    }
+
+    #[test]
+    fn remove_entry_with_index_keeps_selection_valid_and_restore_reselects() {
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, vec![entry(10), entry(20), entry(30), entry(40)]);
+
+        // 删除首行：选中停留在新的第 0 行（id=20）。
+        state.select_index(0);
+        let (first_idx, first) = state.remove_entry_with_index(10).expect("应移除首行");
+        assert_eq!(first_idx, 0);
+        assert_eq!(state.selected_index(), Some(0));
+        assert_eq!(state.selected_id(), Some(20));
+
+        // 撤销恢复首行：重新选中索引 0（id=10）。
+        state.restore_entry(first_idx, first);
+        assert_eq!(state.selected_index(), Some(0));
+        assert_eq!(state.selected_id(), Some(10));
+
+        // 删除当前选中项之前的条目（selected=2 指向 id=30，删除 id=10）：选中索引前移但仍指向 id=30。
+        state.select_index(2);
+        let (before_idx, before) = state.remove_entry_with_index(10).expect("应移除前置行");
+        assert_eq!(state.selected_index(), Some(1));
+        assert_eq!(state.selected_id(), Some(30));
+        state.restore_entry(before_idx, before);
+        assert_eq!(state.selected_index(), Some(0));
+        assert_eq!(state.selected_id(), Some(10));
+
+        // 删除中间行（selected=1 指向 id=20）：选中停留在同索引的下一项（id=30）。
+        state.select_index(1);
+        let (mid_idx, mid) = state.remove_entry_with_index(20).expect("应移除中间行");
+        assert_eq!(mid_idx, 1);
+        assert_eq!(state.selected_index(), Some(1));
+        assert_eq!(state.selected_id(), Some(30));
+
+        // 恢复中间行：重新选中索引 1（id=20）。
+        state.restore_entry(mid_idx, mid);
+        assert_eq!(state.selected_index(), Some(1));
+        assert_eq!(state.selected_id(), Some(20));
+
+        // 删除最后一行（selected=3 指向 id=40）：选中收敛到新的最后一行（index=2, id=30）。
+        state.select_index(3);
+        let (last_idx, last) = state.remove_entry_with_index(40).expect("应移除末行");
+        assert_eq!(last_idx, 3);
+        assert_eq!(state.selected_index(), Some(2));
+        assert_eq!(state.selected_id(), Some(30));
+
+        // 恢复最后一行：重新选中索引 3（id=40）。
+        state.restore_entry(last_idx, last);
+        assert_eq!(state.selected_index(), Some(3));
+        assert_eq!(state.selected_id(), Some(40));
+
+        // 列表只剩一条时删除：选中变为 None，恢复后重新选中 0。
+        let mut single = ListState::new();
+        let (generation, _, _) = single.begin_first();
+        single.apply_first(generation, vec![entry(99)]);
+        let (only_idx, only) = single.remove_entry_with_index(99).expect("应移除唯一条目");
+        assert_eq!(single.selected_index(), None);
+        assert_eq!(single.selected_id(), None);
+        single.restore_entry(only_idx, only);
+        assert_eq!(single.selected_index(), Some(0));
+        assert_eq!(single.selected_id(), Some(99));
     }
 }
