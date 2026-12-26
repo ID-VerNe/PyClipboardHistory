@@ -138,6 +138,7 @@ pub type ImagePathPair = (Option<String>, Option<String>);
 pub struct FuzzyCandidate {
     id: i64,
     is_text: bool,
+    is_files: bool,
     content: String,
     content_mask: u64,
     pinyin: String,
@@ -151,6 +152,7 @@ impl FuzzyCandidate {
     fn new(
         id: i64,
         is_text: bool,
+        is_files: bool,
         content: &str,
         pinyin: &str,
         note: &str,
@@ -165,6 +167,7 @@ impl FuzzyCandidate {
         Self {
             id,
             is_text,
+            is_files,
             content,
             content_mask,
             pinyin,
@@ -201,10 +204,14 @@ pub fn score_fuzzy_candidates(
     let mut scratch = FuzzyScratch::new();
     let mut scored: Vec<(f64, usize, i64)> = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        if filter == HistoryFilter::Text && !candidate.is_text {
-            continue;
-        }
-        if filter.favorites_only() && !candidate.is_favorite {
+        let filter_matches = match filter {
+            HistoryFilter::All => true,
+            HistoryFilter::Text => candidate.is_text,
+            HistoryFilter::Files => candidate.is_files,
+            HistoryFilter::Favorites => candidate.is_favorite,
+            HistoryFilter::Image => false,
+        };
+        if !filter_matches {
             continue;
         }
         let mut best = if !candidate.content.is_empty() && fuzzy.passes_mask(candidate.content_mask)
@@ -549,7 +556,7 @@ impl Db {
         {
             let mut stmt = self.conn.prepare(
                 "SELECT id, content FROM clipboard_history
-                 WHERE data_type = 'TEXT'
+                 WHERE data_type IN ('TEXT', 'FILES')
                    AND (content_pinyin IS NULL OR content_initials IS NULL)",
             )?;
             let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -617,25 +624,35 @@ impl Db {
         Ok(())
     }
 
-    /// 读取全部 TEXT 候选及带备注的其他类型候选并转小写，供模糊匹配复用。
+    /// 读取全部 TEXT / FILES 候选及带备注的其他类型候选并转小写，供模糊匹配复用。
     fn load_fuzzy_candidates(&self) -> Result<Vec<FuzzyCandidate>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, data_type, content, COALESCE(content_pinyin, ''), COALESCE(note, ''), is_favorite
              FROM clipboard_history
-             WHERE data_type = 'TEXT' OR (note IS NOT NULL AND note != '')
+             WHERE data_type IN ('TEXT', 'FILES') OR (note IS NOT NULL AND note != '')
              ORDER BY timestamp DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             let id: i64 = row.get(0)?;
             let data_type: String = row.get(1)?;
             let is_text = data_type == "TEXT";
-            let content: String = if is_text { row.get(2)? } else { String::new() };
-            let pinyin: String = if is_text { row.get(3)? } else { String::new() };
+            let is_files = data_type == "FILES";
+            let content: String = if is_text || is_files {
+                row.get(2)?
+            } else {
+                String::new()
+            };
+            let pinyin: String = if is_text || is_files {
+                row.get(3)?
+            } else {
+                String::new()
+            };
             let note: String = row.get(4)?;
             let is_favorite: i64 = row.get(5)?;
             Ok(FuzzyCandidate::new(
                 id,
                 is_text,
+                is_files,
                 &content,
                 &pinyin,
                 &note,
@@ -649,15 +666,30 @@ impl Db {
         Ok(candidates)
     }
 
-    /// 缓存已加载时，把新插入的 TEXT 条目放到最前面（timestamp 最新）。
-    fn cache_push(&self, id: i64, content: &str, pinyin: Option<&str>) {
+    /// 缓存已加载时，把新插入的 TEXT / FILES 条目放到最前面（timestamp 最新）。
+    fn cache_push(
+        &self,
+        id: i64,
+        is_text: bool,
+        is_files: bool,
+        content: &str,
+        pinyin: Option<&str>,
+    ) {
         let mut cache = self.fuzzy_cache.borrow_mut();
         let Some(candidates) = cache.as_mut() else {
             return;
         };
         Arc::make_mut(candidates).insert(
             0,
-            FuzzyCandidate::new(id, true, content, pinyin.unwrap_or_default(), "", false),
+            FuzzyCandidate::new(
+                id,
+                is_text,
+                is_files,
+                content,
+                pinyin.unwrap_or_default(),
+                "",
+                false,
+            ),
         );
     }
 
@@ -708,7 +740,8 @@ impl Db {
             return Ok(id);
         }
 
-        let pinyin = if data_type == "TEXT" {
+        let is_searchable_text = data_type == "TEXT" || data_type == "FILES";
+        let pinyin = if is_searchable_text {
             derive_pinyin(content)
         } else {
             None
@@ -733,8 +766,14 @@ impl Db {
             ],
         )?;
         let id = self.conn.last_insert_rowid();
-        if data_type == "TEXT" {
-            self.cache_push(id, content, content_pinyin.as_deref());
+        if is_searchable_text {
+            self.cache_push(
+                id,
+                data_type == "TEXT",
+                data_type == "FILES",
+                content,
+                content_pinyin.as_deref(),
+            );
         }
         let store = ImageStore::from_db_path(&self.path);
         self.prune_history_with_policy(

@@ -6,14 +6,19 @@
 use std::sync::OnceLock;
 
 use arboard::Clipboard;
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::core::w;
 
+use super::super::files::{
+    CF_HDROP_FORMAT, DROPEFFECT_COPY, encode_dropfiles_utf16, parse_dropfiles_bytes,
+};
 use super::super::privacy::{PrivacyMarkers, parse_dword};
 use super::{CapturePayload, ClipboardReader};
 
@@ -100,6 +105,105 @@ fn read_clipboard_dword(format_id: u32) -> Option<u32> {
     value
 }
 
+/// 缓存 `"Preferred DropEffect"` 剪贴板格式 ID。
+fn preferred_drop_effect_format() -> u32 {
+    static FORMAT_ID: OnceLock<u32> = OnceLock::new();
+    *FORMAT_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) })
+}
+
+/// 持有尚未移交剪贴板的 `HGLOBAL` 守卫：在 `SetClipboardData` 成功前发生任何错误
+/// 都会自动调用 `GlobalFree` 释放；成功移交所有权后调用 `disarm` 取消释放。
+struct OwnedGlobal(Option<HGLOBAL>);
+
+impl OwnedGlobal {
+    fn alloc_and_fill(bytes: &[u8]) -> Result<Self, String> {
+        // SAFETY: `GMEM_MOVEABLE | GMEM_ZEROINIT` 分配可移动全局内存块，大小非零。
+        let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) }
+            .map_err(|err| format!("分配剪贴板内存失败: {err}"))?;
+        let owned = Self(Some(hglobal));
+        // SAFETY: `hglobal` 由本函数刚分配，锁定后按精确长度写入并立即解锁。
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            return Err("锁定剪贴板内存失败".to_owned());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hglobal);
+        }
+        Ok(owned)
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.expect("HGLOBAL 尚未移交").0)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OwnedGlobal {
+    fn drop(&mut self) {
+        if let Some(hglobal) = self.0.take() {
+            // SAFETY: 仅在 `SetClipboardData` 未接管所有权时释放。
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+        }
+    }
+}
+
+/// 在已打开且已清空的剪贴板中写入指定格式的字节数据，并严格遵循 Win32 `HGLOBAL` 所有权规则。
+fn set_clipboard_bytes(format_id: u32, bytes: &[u8]) -> Result<(), String> {
+    let mut owned = OwnedGlobal::alloc_and_fill(bytes)?;
+    let handle = owned.handle();
+    // SAFETY: 调用方已持有 `OpenClipboardGuard`；成功后句柄所有权移交系统剪贴板。
+    unsafe { SetClipboardData(format_id, Some(handle)) }
+        .map_err(|err| format!("写入剪贴板格式 {format_id} 失败: {err}"))?;
+    owned.disarm();
+    Ok(())
+}
+
+/// 将文件路径列表以 `CF_HDROP`（UTF-16LE `DROPFILES`）与 `Preferred DropEffect = DROPEFFECT_COPY`
+/// 写入 Windows 剪贴板。
+pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+    let dropfiles = encode_dropfiles_utf16(paths)?;
+    let drop_effect_fmt = preferred_drop_effect_format();
+    if drop_effect_fmt == 0 {
+        return Err("注册 Preferred DropEffect 剪贴板格式失败".to_owned());
+    }
+    let drop_effect_bytes = DROPEFFECT_COPY.to_le_bytes();
+
+    let _guard = OpenClipboardGuard::open()
+        .ok_or_else(|| "无法打开剪贴板（可能正被其他程序占用）".to_owned())?;
+    // SAFETY: 已持有 `OpenClipboardGuard`。
+    unsafe { EmptyClipboard() }.map_err(|err| format!("清空剪贴板失败: {err}"))?;
+    set_clipboard_bytes(CF_HDROP_FORMAT, &dropfiles)?;
+    set_clipboard_bytes(drop_effect_fmt, &drop_effect_bytes)?;
+    Ok(())
+}
+
+/// 在已打开的剪贴板中读取 `CF_HDROP` 文件路径列表；不存在或畸形时返回 `None`。
+fn read_clipboard_files() -> Option<Vec<String>> {
+    if !is_format_available(CF_HDROP_FORMAT) {
+        return None;
+    }
+    // SAFETY: 仅在持有 `OpenClipboardGuard` 期间调用；返回句柄归系统所有，不得释放。
+    let handle = unsafe { GetClipboardData(CF_HDROP_FORMAT) }.ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    if size == 0 {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `GlobalLock` 返回非空指针且有效长度至少为 `size`。
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+    let parsed = parse_dropfiles_bytes(bytes);
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    parsed
+}
+
 /// 打开剪贴板并读取标准隐私格式标记；若剪贴板正被其他进程占用则返回 `None`。
 fn inspect_privacy_markers(ids: &PrivacyFormatIds) -> Option<PrivacyMarkers> {
     let _guard = OpenClipboardGuard::open()?;
@@ -109,6 +213,25 @@ fn inspect_privacy_markers(ids: &PrivacyFormatIds) -> Option<PrivacyMarkers> {
         can_include_in_history: read_clipboard_dword(ids.can_include_in_history),
         can_upload_to_cloud: read_clipboard_dword(ids.can_upload_to_cloud),
     })
+}
+
+/// 打开剪贴板，在检查隐私标记通过后优先尝试读取 `CF_HDROP` 文件列表。
+fn inspect_privacy_and_files(
+    ids: &PrivacyFormatIds,
+) -> Option<(PrivacyMarkers, Option<Vec<String>>)> {
+    let _guard = OpenClipboardGuard::open()?;
+    let markers = PrivacyMarkers {
+        exclude_from_monitor: is_format_available(ids.exclude_from_monitor),
+        clipboard_viewer_ignore: is_format_available(ids.clipboard_viewer_ignore),
+        can_include_in_history: read_clipboard_dword(ids.can_include_in_history),
+        can_upload_to_cloud: read_clipboard_dword(ids.can_upload_to_cloud),
+    };
+    let files = if markers.should_skip() {
+        None
+    } else {
+        read_clipboard_files()
+    };
+    Some((markers, files))
 }
 
 /// 基于剪贴板序号的 Windows 读取器。
@@ -158,7 +281,10 @@ impl ClipboardReader for WindowsClipboardReader {
     }
 
     fn read_capture(&mut self) -> Option<CapturePayload> {
-        let sequence = self.next_capturable_sequence()?;
+        let (sequence, files) = self.next_capturable_sequence_and_files()?;
+        if let Some(paths) = files {
+            return Some(CapturePayload::Files(paths));
+        }
 
         // 图片优先：arboard 在 Windows 会依次尝试 CF_PNG、CF_DIBV5；
         // 实测仅提供 CF_DIB 的剪贴板会被系统合成为 DIBV5，无需额外解析。
@@ -196,6 +322,21 @@ impl ClipboardReader for WindowsClipboardReader {
 }
 
 impl WindowsClipboardReader {
+    /// 序号变化且不带隐私跳过标记时返回当前序号及可选的 `CF_HDROP` 文件列表。
+    fn next_capturable_sequence_and_files(&mut self) -> Option<(u32, Option<Vec<String>>)> {
+        // SAFETY: 该函数无参数、不涉及指针，仅查询当前窗口站的剪贴板序号。
+        let current = unsafe { GetClipboardSequenceNumber() };
+        if !should_read(self.last_sequence, current) {
+            return None;
+        }
+        let (markers, files) = inspect_privacy_and_files(self.privacy_formats)?;
+        self.last_sequence = Some(current);
+        if markers.should_skip() {
+            return None;
+        }
+        Some((current, files))
+    }
+
     /// 序号变化且不带隐私跳过标记时返回当前序号。
     ///
     /// - 若 `OpenClipboard` 因其他进程占用失败，本 tick 安全跳过且不刷日志；

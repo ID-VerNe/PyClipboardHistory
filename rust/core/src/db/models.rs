@@ -26,6 +26,8 @@ pub enum HistoryFilter {
     Text,
     /// 仅图片。
     Image,
+    /// 仅文件/文件夹。
+    Files,
     /// 仅收藏。
     Favorites,
 }
@@ -36,6 +38,7 @@ impl HistoryFilter {
         match self {
             HistoryFilter::Text => Some("TEXT"),
             HistoryFilter::Image => Some("IMAGE"),
+            HistoryFilter::Files => Some("FILES"),
             HistoryFilter::All | HistoryFilter::Favorites => None,
         }
     }

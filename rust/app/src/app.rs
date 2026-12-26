@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Stroke, Vec2, pos2};
-use pyclip_core::{CaptureEvent, HistoryEntry};
+use pyclip_core::{
+    CaptureEvent, ExistingPathsSplit, HistoryEntry, file_display_name, parse_file_paths,
+    partition_existing_paths,
+};
 
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
 use crate::fonts;
@@ -19,8 +22,9 @@ use crate::list::{Filter, ListState, RowAction, should_trigger_fuzzy};
 use crate::platform;
 use crate::preview::{
     HoverOutcome, HoverState, PreviewCache, PreviewState, TEXT_PREVIEW_MAX_CHARS,
-    TEXT_PREVIEW_MAX_LINES, TextPreviewContent, count_lines, format_text_preview, panel_layout,
-    should_show_text_preview, text_panel_layout, text_panel_max_content_width,
+    TEXT_PREVIEW_MAX_LINES, TextPreviewContent, count_lines, format_files_preview,
+    format_text_preview, panel_layout, should_show_text_preview, text_panel_layout,
+    text_panel_max_content_width,
 };
 use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::system::{self, SystemAction};
@@ -577,6 +581,7 @@ impl PyClipApp {
                 let (id, kind) = match &event {
                     CaptureEvent::Text(capture) => (capture.id, "文本"),
                     CaptureEvent::Image(capture) => (capture.id, "图片"),
+                    CaptureEvent::Files(capture) => (capture.id, "文件"),
                 };
                 if self.list.on_capture(&event) {
                     println!("[list] 捕获{kind} #{id} 已增量插入列表");
@@ -1379,6 +1384,10 @@ impl PyClipApp {
             self.paste_image(ctx, &entry, auto_paste);
             return;
         }
+        if entry.data_type == "FILES" {
+            self.paste_files(ctx, &entry, auto_paste);
+            return;
+        }
         match arboard::Clipboard::new()
             .and_then(|mut clipboard| clipboard.set_text(entry.content.clone()))
         {
@@ -1439,6 +1448,51 @@ impl PyClipApp {
                 }
             }
             Err(err) => self.set_notice(format!("读取原图失败：{err}")),
+        }
+    }
+
+    /// 文件回贴：先检查每个路径是否仍存在；全部缺失时不修改剪贴板并提示，
+    /// 部分缺失时仅写入仍存在的路径并提示跳过数量，写入成功后走统一隐藏/自动粘贴流程。
+    fn paste_files(&mut self, ctx: &egui::Context, entry: &HistoryEntry, auto_paste: bool) {
+        let paths = parse_file_paths(&entry.content);
+        if paths.is_empty() {
+            self.set_notice("文件条目为空，无法写入剪贴板");
+            return;
+        }
+        let split = {
+            let paths_for_check = paths.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(partition_existing_paths(&paths_for_check));
+            });
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(split) => split,
+                Err(_) => {
+                    // UNC 或离线网络盘符的存在性检查可能阻塞数秒；超时后直接沿用全部路径，
+                    // 交由资源管理器在粘贴时判定有效性，避免冻结整个弹窗。
+                    ExistingPathsSplit {
+                        existing: paths,
+                        missing: Vec::new(),
+                    }
+                }
+            }
+        };
+        if split.existing.is_empty() {
+            self.set_notice("原文件或文件夹已不存在，剪贴板未更改");
+            return;
+        }
+        match platform::write_files_to_clipboard(&split.existing) {
+            Ok(()) => {
+                if !split.missing.is_empty() {
+                    self.set_info_notice(format!(
+                        "已复制 {} 项，跳过 {} 个不存在的路径",
+                        split.existing.len(),
+                        split.missing.len()
+                    ));
+                }
+                self.finish_clipboard_write(ctx, entry.id, auto_paste);
+            }
+            Err(err) => self.set_notice(format!("写入剪贴板文件失败：{err}")),
         }
     }
 
@@ -2155,6 +2209,7 @@ impl PyClipApp {
             return;
         };
         let is_image = self.list.entries[entry_index].data_type == "IMAGE";
+        let is_files = self.list.entries[entry_index].data_type == "FILES";
 
         if !is_image {
             let needs_refresh = self
@@ -2163,8 +2218,11 @@ impl PyClipApp {
                 .is_none_or(|(cached_id, _)| *cached_id != id);
             if needs_refresh {
                 let raw = entry_full_text(&self.list.entries[entry_index]);
-                let formatted =
-                    format_text_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES);
+                let formatted = if is_files {
+                    format_files_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES)
+                } else {
+                    format_text_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES)
+                };
                 self.text_preview_cache = Some((id, formatted));
             }
             if let Some((_, formatted)) = self.text_preview_cache.as_ref() {
@@ -2416,9 +2474,11 @@ fn render_row(
 
     let hovered = response.hovered();
     let is_image = entry.data_type == "IMAGE";
+    let is_files = entry.data_type == "FILES";
     let raw_text = if is_image { "" } else { entry_full_text(entry) };
+    let files_summary = is_files.then(|| files_row_summary(entry));
     // 行数按条目 id 缓存：文本内容创建后不可变，避免每帧对可视行的大文本重复全量扫描。
-    let line_count = if is_image {
+    let line_count = if is_image || is_files {
         0
     } else {
         *line_counts
@@ -2494,15 +2554,45 @@ fn render_row(
                 // 卡片内的展示文字必须关闭文本选区（selectable(false)）：
                 // egui 0.38 默认可选中 Label 会注册 click_and_drag，在命中测试中
                 // 盖过整行的点击响应，导致点在文字上时卡片不触发回贴。
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(type_label(&entry.data_type))
-                            .size(10.0)
-                            .strong()
-                            .color(palette.accent),
-                    )
-                    .selectable(false),
-                );
+                if is_files {
+                    egui::Frame::NONE
+                        .fill(palette.badge_bg)
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("文件")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(palette.accent),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    if let Some(summary) = &files_summary {
+                        if summary.count > 1 {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} 项", summary.count))
+                                        .size(10.0)
+                                        .color(palette.muted),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                    }
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(type_label(&entry.data_type))
+                                .size(10.0)
+                                .strong()
+                                .color(palette.accent),
+                        )
+                        .selectable(false),
+                    );
+                }
                 if line_count > 1 {
                     ui.add(
                         egui::Label::new(
@@ -2564,6 +2654,9 @@ fn render_row(
                 .as_deref()
                 .map(str::trim)
                 .filter(|note| !note.is_empty());
+            if files_summary.is_some() && hovered && !raw_text.is_empty() {
+                needs_text_preview = true;
+            }
             ui.horizontal(|ui| {
                 if let Some(note) = note_badge {
                     let badge = egui::Frame::NONE
@@ -2582,25 +2675,51 @@ fn render_row(
                         });
                     badge.response.on_hover_text(note);
                 }
-                if hovered && !is_image {
-                    let available_width = ui.available_width();
-                    let single_line_width = ui
-                        .painter()
-                        .layout_no_wrap(
-                            inline_preview.clone(),
-                            FontId::proportional(13.0),
-                            palette.text,
+                if let Some(summary) = &files_summary {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&summary.primary_name)
+                                .size(13.0)
+                                .strong()
+                                .color(palette.text),
                         )
-                        .size()
-                        .x;
-                    needs_text_preview =
-                        should_show_text_preview(raw_text, single_line_width, available_width);
-                }
-                ui.add(
-                    egui::Label::new(RichText::new(inline_preview).size(13.0).color(palette.text))
                         .truncate()
                         .selectable(false),
-                );
+                    );
+                    if !summary.path_preview.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&summary.path_preview)
+                                    .size(11.5)
+                                    .color(palette.muted),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    }
+                } else {
+                    if hovered && !is_image {
+                        let available_width = ui.available_width();
+                        let single_line_width = ui
+                            .painter()
+                            .layout_no_wrap(
+                                inline_preview.clone(),
+                                FontId::proportional(13.0),
+                                palette.text,
+                            )
+                            .size()
+                            .x;
+                        needs_text_preview =
+                            should_show_text_preview(raw_text, single_line_width, available_width);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(inline_preview).size(13.0).color(palette.text),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                }
             });
         });
     });
@@ -2988,6 +3107,46 @@ fn paint_failed_image_hover_preview(
     layout.panel
 }
 
+/// `FILES` 卡片的行内展示摘要：主文件名、总项数与截断路径预览。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilesRowSummary {
+    primary_name: String,
+    count: usize,
+    path_preview: String,
+}
+
+fn files_row_summary(entry: &HistoryEntry) -> FilesRowSummary {
+    // content 由 `serialize_file_paths` 写入，每行一个已规范化路径；
+    // 这里直接扫描行，避免每帧对全部路径做去重/规范化分配。
+    let mut lines = entry.content.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        let fallback = entry.preview.as_deref().unwrap_or("文件").to_owned();
+        return FilesRowSummary {
+            primary_name: fallback,
+            count: 0,
+            path_preview: String::new(),
+        };
+    };
+    let primary_name = file_display_name(first).to_owned();
+    let path_preview = first
+        .rfind(['\\', '/'])
+        .filter(|&idx| idx > 0)
+        .map(|idx| {
+            let parent = &first[..idx];
+            if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+                format!("{parent}\\")
+            } else {
+                parent.to_owned()
+            }
+        })
+        .unwrap_or_default();
+    FilesRowSummary {
+        primary_name,
+        count: 1 + lines.count(),
+        path_preview,
+    }
+}
+
 /// 获取文本/文件条目的完整原始内容（优先 `content`，为空时回退 `preview`）。
 fn entry_full_text(entry: &HistoryEntry) -> &str {
     if !entry.content.is_empty() {
@@ -3027,6 +3186,10 @@ fn empty_message(filter: Filter, query: &str) -> (&'static str, &'static str) {
         Filter::All => ("暂无剪贴板记录", "复制任意文本后，这里会自动出现记录。"),
         Filter::Text => ("暂无文本记录", "复制的文本会显示在这里。"),
         Filter::Image => ("暂无图片记录", "复制图片后，这里会自动出现缩略图。"),
+        Filter::Files => (
+            "暂无文件记录",
+            "在资源管理器中复制文件或文件夹后，这里会自动出现记录。",
+        ),
         Filter::Favorites => ("暂无收藏", "点击条目上的星标即可收藏。"),
     }
 }
@@ -5622,5 +5785,41 @@ mod tests {
         let (rect, actions) = click_row(&entry, |r| r.center());
         assert!((rect.height() - ROW_HEIGHT).abs() < 0.01);
         assert_eq!(actions, vec![RowAction::Paste(42)]);
+    }
+
+    #[test]
+    fn files_row_summary_extracts_primary_name_count_and_parent_path() {
+        let single = HistoryEntry {
+            id: 1,
+            timestamp: "2026-12-07 10:00:00".to_owned(),
+            data_type: "FILES".to_owned(),
+            content: r"C:\Users\Alice\Docs\report.pdf".to_owned(),
+            preview: Some("report.pdf".to_owned()),
+            thumbnail_path: None,
+            is_favorite: false,
+            note: None,
+        };
+        let summary = super::files_row_summary(&single);
+        assert_eq!(summary.primary_name, "report.pdf");
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.path_preview, r"C:\Users\Alice\Docs");
+
+        let multi = HistoryEntry {
+            id: 2,
+            timestamp: "2026-12-07 10:00:00".to_owned(),
+            data_type: "FILES".to_owned(),
+            content: "C:\\report.pdf\nC:\\notes.txt".to_owned(),
+            preview: Some("report.pdf 等 2 项".to_owned()),
+            thumbnail_path: None,
+            is_favorite: false,
+            note: None,
+        };
+        let summary = super::files_row_summary(&multi);
+        assert_eq!(summary.primary_name, "report.pdf");
+        assert_eq!(summary.count, 2);
+        assert_eq!(summary.path_preview, r"C:\");
+
+        let (title, _) = super::empty_message(crate::list::Filter::Files, "");
+        assert_eq!(title, "暂无文件记录");
     }
 }

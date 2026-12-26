@@ -607,6 +607,11 @@ pub fn open_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 将文件路径列表以 `CF_HDROP` 与 `DROPEFFECT_COPY` 写入系统剪贴板（仅 Windows 支持）。
+pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+    pyclip_core::write_files_to_clipboard(paths)
+}
+
 #[cfg(not(windows))]
 pub fn open_url(_url: &str) -> Result<(), String> {
     Err("打开链接仅支持 Windows".to_owned())

@@ -20,12 +20,19 @@ pub enum Filter {
     All,
     Text,
     Image,
+    Files,
     Favorites,
 }
 
 impl Filter {
     /// 按界面顺序排列的全部筛选。
-    pub const ALL: [Filter; 4] = [Filter::All, Filter::Text, Filter::Image, Filter::Favorites];
+    pub const ALL: [Filter; 5] = [
+        Filter::All,
+        Filter::Text,
+        Filter::Image,
+        Filter::Files,
+        Filter::Favorites,
+    ];
 
     /// 中文界面文案。
     pub fn label(self) -> &'static str {
@@ -33,6 +40,7 @@ impl Filter {
             Filter::All => "全部",
             Filter::Text => "文本",
             Filter::Image => "图片",
+            Filter::Files => "文件",
             Filter::Favorites => "收藏",
         }
     }
@@ -43,6 +51,7 @@ impl Filter {
             Filter::All => HistoryFilter::All,
             Filter::Text => HistoryFilter::Text,
             Filter::Image => HistoryFilter::Image,
+            Filter::Files => HistoryFilter::Files,
             Filter::Favorites => HistoryFilter::Favorites,
         }
     }
@@ -346,7 +355,7 @@ impl ListState {
         self.clamp_selection();
     }
 
-    /// 处理一次捕获（文本或图片）；匹配当前筛选/搜索时增量插到顶部并返回 `true`。
+    /// 处理一次捕获（文本、图片或文件）；匹配当前筛选/搜索时增量插到顶部并返回 `true`。
     pub fn on_capture(&mut self, event: &CaptureEvent) -> bool {
         let (data_type, content, preview, thumbnail, is_favorite) = match event {
             CaptureEvent::Text(capture) => (
@@ -363,6 +372,13 @@ impl ListState {
                 capture.thumbnail_path.clone(),
                 capture.is_favorite,
             ),
+            CaptureEvent::Files(capture) => (
+                "FILES",
+                capture.content.as_str(),
+                capture.preview.as_str(),
+                None,
+                capture.is_favorite,
+            ),
         };
         if !capture_matches(
             self.filter,
@@ -377,6 +393,7 @@ impl ListState {
         let (id, timestamp) = match event {
             CaptureEvent::Text(capture) => (capture.id, capture.timestamp.as_str()),
             CaptureEvent::Image(capture) => (capture.id, capture.timestamp.as_str()),
+            CaptureEvent::Files(capture) => (capture.id, capture.timestamp.as_str()),
         };
         let existing_note = self
             .entries
@@ -414,6 +431,7 @@ pub fn capture_matches(
         Filter::All => true,
         Filter::Text => data_type == "TEXT",
         Filter::Image => data_type == "IMAGE",
+        Filter::Files => data_type == "FILES",
         Filter::Favorites => is_favorite,
     };
     if !type_matches {
@@ -457,7 +475,7 @@ pub fn should_trigger_fuzzy(filter: Filter, query: &str, sql_len: usize) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyclip_core::{ImageCapture, TextCapture};
+    use pyclip_core::{FilesCapture, ImageCapture, TextCapture};
 
     fn entry(id: i64) -> HistoryEntry {
         HistoryEntry {
@@ -497,6 +515,20 @@ mod tests {
         })
     }
 
+    fn files_capture(id: i64, paths: &[&str], favorite: bool) -> CaptureEvent {
+        let owned: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+        let content = pyclip_core::serialize_file_paths(&owned);
+        let preview = pyclip_core::files_preview(&owned);
+        CaptureEvent::Files(FilesCapture {
+            id,
+            timestamp: "2026-12-07 10:00:00".to_owned(),
+            preview,
+            content,
+            paths: owned,
+            is_favorite: favorite,
+        })
+    }
+
     fn page(count: usize) -> Vec<HistoryEntry> {
         (1..=count as i64).map(entry).collect()
     }
@@ -506,6 +538,7 @@ mod tests {
         assert_eq!(Filter::All.history_filter(), HistoryFilter::All);
         assert_eq!(Filter::Text.history_filter(), HistoryFilter::Text);
         assert_eq!(Filter::Image.history_filter(), HistoryFilter::Image);
+        assert_eq!(Filter::Files.history_filter(), HistoryFilter::Files);
         assert_eq!(Filter::Favorites.history_filter(), HistoryFilter::Favorites);
     }
 
@@ -717,6 +750,37 @@ mod tests {
 
         state.filter = Filter::Image;
         assert!(state.on_capture(&image_capture(10, "/tmp/images/img_2.png", false)));
+    }
+
+    #[test]
+    fn on_files_capture_matches_files_filter_and_search() {
+        let mut state = ListState::new();
+        let event = files_capture(
+            42,
+            &[
+                r"C:\Users\Alice\Docs\report.pdf",
+                r"C:\Users\Alice\Docs\slides.pptx",
+            ],
+            false,
+        );
+
+        assert!(state.on_capture(&event));
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].data_type, "FILES");
+        assert_eq!(
+            state.entries[0].preview.as_deref(),
+            Some("report.pdf 等 2 项")
+        );
+
+        state.filter = Filter::Text;
+        assert!(!state.on_capture(&files_capture(43, &[r"C:\a.txt"], false)));
+
+        state.filter = Filter::Files;
+        assert!(state.on_capture(&files_capture(43, &[r"C:\a.txt"], false)));
+
+        state.query = "slides".to_owned();
+        assert!(state.on_capture(&event));
+        assert!(!state.on_capture(&files_capture(44, &[r"C:\unrelated.txt"], false)));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use thiserror::Error;
 use crate::db::Db;
 use crate::image::{ImageError, ImageStore, finalize_image, prepare_image};
 
+use super::files::{FilesCapture, files_hash, files_preview, normalize_file_paths};
 use super::reader::{CapturePayload, ClipboardReader, default_reader};
 use super::{CaptureEvent, text_hash, text_preview};
 
@@ -150,13 +151,12 @@ impl ClipboardMonitor {
         )
     }
 
-    /// 使用当前平台默认读取器启动，回调文本与图片捕获（需先 `with_images`）。
+    /// 使用当前平台默认读取器启动，回调文本、文件与图片捕获（图片需先 `with_images`）。
     pub fn start_with_events<F>(&mut self, on_capture: F) -> Result<(), MonitorError>
     where
         F: Fn(CaptureEvent) + Send + 'static,
     {
-        let capture_images = self.images.is_some();
-        self.spawn(default_reader, on_capture, capture_images)
+        self.spawn(default_reader, on_capture, true)
     }
 
     /// 使用自定义读取器启动（测试或特殊平台使用），仅回调文本捕获。
@@ -176,7 +176,7 @@ impl ClipboardMonitor {
         )
     }
 
-    /// 使用自定义读取器启动并回调完整捕获事件（测试图片暂停与恢复用）。
+    /// 使用自定义读取器启动并回调完整捕获事件（测试图片/文件捕获与暂停恢复用）。
     #[cfg(test)]
     pub(crate) fn start_with_events_reader<R, F>(
         &mut self,
@@ -187,8 +187,7 @@ impl ClipboardMonitor {
         R: ClipboardReader + Send + 'static,
         F: Fn(CaptureEvent) + Send + 'static,
     {
-        let capture_images = self.images.is_some();
-        self.spawn(move || reader, on_capture, capture_images)
+        self.spawn(move || reader, on_capture, true)
     }
 
     /// 派生捕获线程（以及可选的图片工作线程）的公共实现。
@@ -298,6 +297,9 @@ impl ClipboardMonitor {
                             Some(CapturePayload::Text(text)) => {
                                 handle_text(&db, &on_capture, &mut last_hash, text);
                             }
+                            Some(CapturePayload::Files(paths)) => {
+                                handle_files(&db, &on_capture, &mut last_hash, paths);
+                            }
                             None => {}
                         }
                     } else if let Some(text) = reader.read().filter(|text| !text.is_empty()) {
@@ -362,6 +364,13 @@ fn sync_after_resume<R: ClipboardReader>(
         }) => {
             *last_image = Some((width, height, rgba.len()));
         }
+        Some(CapturePayload::Files(paths)) => {
+            let normalized = normalize_file_paths(&paths);
+            if !normalized.is_empty() {
+                let content = normalized.join("\n");
+                *last_hash = Some(files_hash(&content));
+            }
+        }
         Some(CapturePayload::Text(_)) | None => {}
     }
 }
@@ -408,6 +417,64 @@ fn persist_text(db: &Arc<Mutex<Db>>, text: &str, hash: &str, preview: &str) -> O
         Ok((_id, None)) => None,
         Err(err) => {
             eprintln!("pyclip: 写入剪贴板历史失败: {err}");
+            None
+        }
+    }
+}
+
+/// 文件路径列表路径：规范化 → 内存快速跳过 → 写库 → 回调。
+fn handle_files<F>(
+    db: &Arc<Mutex<Db>>,
+    on_capture: &F,
+    last_hash: &mut Option<String>,
+    paths: Vec<String>,
+) where
+    F: Fn(CaptureEvent),
+{
+    let normalized = normalize_file_paths(&paths);
+    if normalized.is_empty() {
+        return;
+    }
+    let content = normalized.join("\n");
+    let hash = files_hash(&content);
+    if last_hash.as_deref() == Some(hash.as_str()) {
+        return;
+    }
+    *last_hash = Some(hash.clone());
+
+    let preview = files_preview(&normalized);
+    if let Some(capture) = persist_files(db, &content, &hash, &preview, normalized) {
+        on_capture(CaptureEvent::Files(capture));
+    }
+}
+
+/// 写入文件列表记录并读取回写记录；锁在回调之前释放。
+fn persist_files(
+    db: &Arc<Mutex<Db>>,
+    content: &str,
+    hash: &str,
+    preview: &str,
+    paths: Vec<String>,
+) -> Option<FilesCapture> {
+    let outcome = {
+        let guard = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .add_entry("FILES", content, hash, Some(preview), None)
+            .and_then(|id| guard.get_by_id(id).map(|entry| (id, entry)))
+    };
+
+    match outcome {
+        Ok((id, Some(entry))) => Some(FilesCapture {
+            id,
+            timestamp: entry.timestamp,
+            preview: preview.to_string(),
+            content: content.to_string(),
+            paths,
+            is_favorite: entry.is_favorite,
+        }),
+        Ok((_id, None)) => None,
+        Err(err) => {
+            eprintln!("pyclip: 写入文件剪贴板历史失败: {err}");
             None
         }
     }

@@ -7,6 +7,12 @@ use arboard::Clipboard;
 
 use super::{CapturePayload, ClipboardReader};
 
+/// 非 Windows 平台不支持写入 Windows `CF_HDROP` 文件剪贴板格式。
+pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+    super::super::files::encode_dropfiles_utf16(paths)?;
+    Err("写入剪贴板文件仅支持 Windows".to_owned())
+}
+
 /// 基于 arboard 的轮询读取器。
 pub struct ArboardReader {
     clipboard: Option<Clipboard>,
