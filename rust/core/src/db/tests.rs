@@ -68,6 +68,7 @@ fn empty_db_creates_schema() {
     assert!(master_has(&db, "table", "clipboard_history_fts"));
     assert!(master_has(&db, "trigger", "clipboard_history_ai"));
     assert!(master_has(&db, "trigger", "clipboard_history_ad"));
+    assert!(master_has(&db, "trigger", "clipboard_history_au"));
     for index in [
         "idx_content_hash",
         "idx_timestamp_desc",
@@ -76,12 +77,21 @@ fn empty_db_creates_schema() {
     ] {
         assert!(master_has(&db, "index", index), "缺少索引 {index}");
     }
-    for column in ["preview_base64", "content_pinyin", "content_initials"] {
+    for column in [
+        "preview_base64",
+        "content_pinyin",
+        "content_initials",
+        "note",
+    ] {
         assert!(
             db.column_exists("clipboard_history", column).unwrap(),
             "缺少列 {column}"
         );
     }
+    assert!(
+        db.column_exists("clipboard_history_fts", "note").unwrap(),
+        "FTS 缺少列 note"
+    );
     assert_eq!(db.history_count().unwrap(), 0);
     assert!(!db.fts_health_check().unwrap());
 }

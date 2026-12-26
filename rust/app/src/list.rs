@@ -416,7 +416,7 @@ impl ListState {
 
 /// 当前筛选/搜索是否接受这条新捕获。
 ///
-/// 增量插入不参与模糊兜底；SQL 搜索覆盖 content/preview/pinyin 四列，新捕获
+/// 增量插入不参与模糊兜底；SQL 搜索覆盖 content/preview/pinyin/note 五列，新捕获
 /// 条目虽已带拼音列，但这里只做 content/preview 的大小写不敏感子串判断，
 /// 与主查询在常见输入下保持一致。
 pub fn capture_matches(
