@@ -17,8 +17,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+    REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -28,10 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::{
-    AutostartOutcome, AutostartState, HotkeyRegistrar, HotkeyState, MENU_CHECK_UPDATES,
-    MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SETTINGS, MENU_SHOW, MENU_TOGGLE_PAUSE, RebindError,
-    SystemEvent, WindowController, autostart_value_matches, format_autostart_command,
-    pause_menu_label, tray_tooltip,
+    AutostartState, HotkeyRegistrar, HotkeyState, MENU_CHECK_UPDATES, MENU_CLEAR_HISTORY,
+    MENU_QUIT, MENU_SETTINGS, MENU_SHOW, MENU_TOGGLE_PAUSE, RebindError, SystemEvent,
+    WindowController, autostart_value_matches, format_autostart_command, pause_menu_label,
+    should_reconcile_autostart, tray_tooltip,
 };
 
 /// 单实例互斥量名称（会话内唯一，与 `--db` 无关）。
@@ -46,6 +47,10 @@ const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run
 const AUTOSTART_VALUE_W: PCWSTR = w!("PyClipboardHistory");
 /// 安装器注册的计划任务名（与 `installer/autostart.ps1` 保持一致）。
 const AUTOSTART_TASK_NAME: &str = "PyClipboardHistory";
+/// 计划任务在注册表中的树节点（用于无管理员权限判定任务是否存在）。
+const AUTOSTART_TASK_KEY: PCWSTR = w!(
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree\\PyClipboardHistory"
+);
 /// 创建子进程时不弹控制台窗口。
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -449,15 +454,26 @@ fn write_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
 
 /// 查询安装器注册的计划任务 `PyClipboardHistory` 是否存在。
 ///
-/// 使用 `schtasks /Query`（隐藏控制台窗口），无需管理员权限即可判定。
-fn autostart_task_exists() -> bool {
-    std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+/// 直接读取任务计划程序的注册表树，避免 `schtasks /Query` 把「查询失败」误判为「任务不存在」。
+fn autostart_task_exists() -> Result<bool, String> {
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            AUTOSTART_TASK_KEY,
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    status
+        .ok()
+        .map_err(|err| format!("读取计划任务注册表失败: {err}"))?;
+    let _guard = RegKeyGuard(hkey);
+    Ok(true)
 }
 
 /// 删除安装器注册的计划任务；失败时返回可读错误（需要管理员权限）。
@@ -487,39 +503,35 @@ fn delete_autostart_task() -> Result<(), String> {
 pub fn autostart_state(exe_path: &Path) -> Result<AutostartState, String> {
     let current = read_run_command()?;
     Ok(AutostartState {
-        scheduled_task: autostart_task_exists(),
+        scheduled_task: autostart_task_exists()?,
         run_value: autostart_value_matches(current.as_deref(), exe_path),
     })
 }
 
-/// 开关开机自启：开启时写入 Run 项；关闭时同时清理 Run 项与计划任务。
-pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<AutostartOutcome, String> {
+/// 开关开机自启：开启时写入 Run 项；关闭时同时清理 Run 项与计划任务并复核结果。
+pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<AutostartState, String> {
     if enabled {
         write_run_value(true, exe_path)?;
-        return Ok(AutostartOutcome {
-            state: autostart_state(exe_path)?,
-            warning: None,
-        });
+        return autostart_state(exe_path);
     }
 
     write_run_value(false, exe_path)?;
-    // 关闭必须让两种机制都失效；计划任务删除失败要明确报错而不是静默忽略。
-    if autostart_task_exists() {
+    // 关闭必须让两种机制都失效；计划任务删除失败要明确报错而不是静默成功。
+    if autostart_task_exists()? {
         delete_autostart_task()?;
     }
-    Ok(AutostartOutcome {
-        state: autostart_state(exe_path)?,
-        warning: None,
-    })
+    if autostart_task_exists()? {
+        return Err(format!(
+            "计划任务 {AUTOSTART_TASK_NAME} 仍然存在，可能需要在「任务计划程序」中手动删除"
+        ));
+    }
+    autostart_state(exe_path)
 }
 
 /// 启动时校验开机自启：Run 项指向已移动的便携版 exe 时自动更新路径。
 pub fn reconcile_autostart(exe_path: &Path) -> Result<bool, String> {
     let current = read_run_command()?;
-    let Some(value) = current else {
-        return Ok(false);
-    };
-    if value.trim().is_empty() || autostart_value_matches(Some(&value), exe_path) {
+    if !should_reconcile_autostart(current.as_deref(), exe_path) {
         return Ok(false);
     }
     write_run_value(true, exe_path)?;

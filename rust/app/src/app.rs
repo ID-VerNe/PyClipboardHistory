@@ -1001,14 +1001,21 @@ impl PyClipApp {
         {
             return;
         }
-        self.apply_hotkey_change(&saved);
+        self.apply_hotkey_change_inner(&saved, true);
     }
 
     /// 应用新的全局快捷键：先在系统层实时重绑（失败自动回滚），成功后再持久化。
     fn apply_hotkey_change(&mut self, spec: &str) {
+        self.apply_hotkey_change_inner(spec, false);
+    }
+
+    /// 重绑实现；`quiet` 为真时（启动恢复）不显示成功提示。
+    fn apply_hotkey_change_inner(&mut self, spec: &str, quiet: bool) {
         self.recording_hotkey = false;
         self.hotkey_error = None;
-        self.hotkey_status = None;
+        if !quiet {
+            self.hotkey_status = None;
+        }
 
         let result = match self.system.as_mut() {
             Some(system) => system.rebind_hotkey(spec),
@@ -1023,7 +1030,9 @@ impl PyClipApp {
                 };
                 match persisted {
                     Ok(()) => {
-                        self.hotkey_status = Some(format!("快捷键已更新为 {bound} 并已保存"));
+                        if !quiet {
+                            self.hotkey_status = Some(format!("快捷键已更新为 {bound} 并已保存"));
+                        }
                     }
                     Err(err) => {
                         self.hotkey_error =
@@ -1070,13 +1079,8 @@ impl PyClipApp {
         };
 
         match system::set_autostart(enabled, &exe_path) {
-            Ok(outcome) => {
-                self.autostart_state = outcome.state;
-                if let Some(warning) = outcome.warning {
-                    self.autostart_error = Some(warning.clone());
-                    self.set_notice(warning);
-                    return;
-                }
+            Ok(state) => {
+                self.autostart_state = state;
                 self.set_info_notice(if enabled {
                     "已开启开机自启（登录时静默驻留托盘）"
                 } else {
@@ -1325,7 +1329,12 @@ impl PyClipApp {
             let mut hid = false;
             let mut toggle_pause = false;
             let mut check_updates = false;
+            // 录制新快捷键期间忽略全局快捷键事件，避免旧组合键触发窗口隐藏/显示。
+            let recording_hotkey = self.recording_hotkey;
             for event in events {
+                if recording_hotkey && event == system::SystemEvent::HotkeyPressed {
+                    continue;
+                }
                 match system::plan_action(event, visible) {
                     SystemAction::ShowWindow => {
                         system.show_window(event.label());

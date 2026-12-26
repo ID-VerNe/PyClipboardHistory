@@ -370,23 +370,25 @@ impl AutostartState {
     }
 }
 
-/// 开机自启开关操作结果，用于把底层细节反馈到设置页。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutostartOutcome {
-    /// 操作后的最新状态。
-    pub state: AutostartState,
-    /// 非致命提示（例如关闭时计划任务删除失败）。
-    pub warning: Option<String>,
-}
-
 /// 读取当前开机自启状态（计划任务 + 用户注册表项）。
 pub fn autostart_state(exe_path: &Path) -> Result<AutostartState, String> {
     imp::autostart_state(exe_path)
 }
 
 /// 开关开机自启：开启时写入用户注册表 Run 项；关闭时同时清除 Run 项与计划任务。
-pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<AutostartOutcome, String> {
+pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<AutostartState, String> {
     imp::set_autostart(enabled, exe_path)
+}
+
+/// 启动时是否需要把 Run 项改写为当前可执行文件路径。
+///
+/// 只有「Run 值存在、非空且与当前 exe 不一致」时才需要改写；
+/// 值不存在表示用户从未开启（或已关闭），绝不能重新打开。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn should_reconcile_autostart(current_value: Option<&str>, exe_path: &Path) -> bool {
+    current_value.is_some_and(|value| {
+        !value.trim().is_empty() && !autostart_value_matches(Some(value), exe_path)
+    })
 }
 
 /// 启动时校验开机自启：Run 项指向已移动的便携版 exe 时自动更新路径。
@@ -971,6 +973,24 @@ mod tests {
         state.scheduled_task = false;
         state.run_value = true;
         assert!(state.is_enabled());
+    }
+
+    #[test]
+    fn reconcile_only_rewrites_existing_mismatched_run_value() {
+        let path = Path::new(r"C:\Apps\PyClipboardHistory.exe");
+        // 用户从未开启或已关闭：绝不因校验而重新打开。
+        assert!(!should_reconcile_autostart(None, path));
+        assert!(!should_reconcile_autostart(Some("   "), path));
+        // 已指向当前 exe：无需改写。
+        assert!(!should_reconcile_autostart(
+            Some(r#""C:\Apps\PyClipboardHistory.exe""#),
+            path
+        ));
+        // 指向已移动的旧路径：需要同步。
+        assert!(should_reconcile_autostart(
+            Some(r#""D:\Old\PyClipboardHistory.exe""#),
+            path
+        ));
     }
 
     struct MockRegistrar {

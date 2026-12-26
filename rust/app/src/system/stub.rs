@@ -12,7 +12,7 @@ use std::sync::{Arc, Weak};
 
 use global_hotkey::hotkey::HotKey;
 
-use super::{AutostartOutcome, AutostartState, RebindError, WindowController};
+use super::{AutostartState, RebindError, WindowController};
 
 /// 非 Windows：单实例不启用，始终视作首实例。
 pub struct SingleInstanceGuard;
@@ -76,7 +76,7 @@ pub fn autostart_state(_exe_path: &Path) -> Result<AutostartState, String> {
 }
 
 /// 非 Windows：开机自启不支持，必须返回明确错误而不是假成功。
-pub fn set_autostart(_enabled: bool, _exe_path: &Path) -> Result<AutostartOutcome, String> {
+pub fn set_autostart(_enabled: bool, _exe_path: &Path) -> Result<AutostartState, String> {
     Err("开机自启仅支持 Windows".to_owned())
 }
 
