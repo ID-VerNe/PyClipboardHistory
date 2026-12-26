@@ -2207,7 +2207,7 @@ impl PyClipApp {
                             .corner_radius(13.0)
                             .min_size(Vec2::new(0.0, 26.0)),
                         )
-                        .on_hover_text("清空所有非收藏历史（收藏条目将保留）");
+                        .on_hover_text("批量清空历史（可选非收藏、按天数或全部含收藏）");
                     if clear_btn.clicked() {
                         self.clear_confirm_open = !self.clear_confirm_open;
                         self.pending_clear_confirm = false;
@@ -3772,6 +3772,7 @@ fn error_card(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str)
     clicked
 }
 
+/// 测试专用包装：以默认档位调用分级清空面板，便于无头 egui 单测分档交互。
 #[cfg(test)]
 fn render_clear_confirm_bar(
     ui: &mut egui::Ui,

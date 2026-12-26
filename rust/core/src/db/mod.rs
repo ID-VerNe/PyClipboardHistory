@@ -483,7 +483,7 @@ impl Db {
         if self.fts_health_check()? {
             self.rebuild_fts()?;
         }
-        let _ = self.load_retention_policy_from_db()?;
+        self.load_retention_policy_from_db()?;
         Ok(())
     }
 
