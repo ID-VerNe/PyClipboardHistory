@@ -1,8 +1,8 @@
 //! 剪贴板监听。
 //!
 //! 与 Electron 版 `checkClipboard` 对齐：轮询读取 → 内存快路径 → 哈希入库去重。
-//! 文本与图片先统一为 [`CaptureEvent`]：图片优先，文本兜底；图片编码在独立
-//! 工作线程完成，绝不阻塞轮询线程。
+//! 捕获内容统一为 [`CaptureEvent`]，Windows 下按 `CF_HDROP` 文件 > 图片 > 文本顺序捕获；
+//! 图片编码在独立工作线程完成，绝不阻塞轮询线程。
 
 mod files;
 mod monitor;
