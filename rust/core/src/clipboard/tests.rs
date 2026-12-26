@@ -771,6 +771,10 @@ impl ClipboardReader for SourceQueuedReader {
         }
     }
 
+    fn read_capture(&mut self) -> Option<CapturePayload> {
+        self.read_capture_with_source().map(|item| item.payload)
+    }
+
     fn set_filter_privacy_formats(&mut self, enabled: bool) {
         self.last_filter_privacy
             .store(enabled, std::sync::atomic::Ordering::SeqCst);

@@ -117,14 +117,6 @@ impl ClipboardMonitor {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
     }
 
-    /// 读取当前生效的隐私配置快照。
-    pub fn privacy_config(&self) -> PrivacyConfig {
-        self.privacy
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
     /// 设置暂停状态（线程安全）。
     ///
     /// 从暂停切换为恢复时，会通知监听线程在下一次轮询推进读取器状态，

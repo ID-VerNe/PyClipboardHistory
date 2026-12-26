@@ -4344,7 +4344,7 @@ fn render_privacy_card(
                 let response = ui.add(
                     egui::TextEdit::singleline(new_pattern)
                         .hint_text("例如 onepassword.exe 或 vault*")
-                        .desired_width(ui.available_width() - 64.0),
+                        .desired_width((ui.available_width() - 64.0).max(80.0)),
                 );
                 let submitted = response.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter));
