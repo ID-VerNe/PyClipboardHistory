@@ -71,10 +71,17 @@ cargo build --release -p pyclip-app
   （无参数）         启动 GUI（历史列表、搜索、筛选、回贴）
   --probe            启动无头文本剪贴板探针
   --backfill-pinyin  为含中文的旧文本条目一次性回填拼音搜索列（默认不执行）
+  --check-update     无头检查一次更新并打印结果（退出码 0 成功 / 1 失败）
   --db <path>        指定数据库路径（默认 ~/.pyclipboard-history/storage/clipboard.db）
   --interval-ms <n>  探针轮询间隔（毫秒，默认 200）
   --no-auto-hide     GUI 失焦与 Esc 均不隐藏（测试用；点击条目回贴仍会隐藏）
   -h, --help         显示帮助
+
+环境变量:
+  PYCLIP_HOTKEY          全局快捷键，默认 ctrl+alt+v（仅测试/诊断用途，如 ctrl+alt+shift+v）
+  PYCLIP_DISABLE_UPDATE  设为 1 禁用应用内自动更新检查
+  PYCLIP_UPDATE_BASE     覆盖 GitHub 基址（仅测试/诊断用途）
+  PYCLIP_UPDATE_DIR      覆盖更新器数据目录（默认 %LOCALAPPDATA%\PyClipboardHistory）
 ```
 
 - `--probe` 不创建窗口、托盘与全局快捷键，也不参与单实例，可与 GUI 同时运行。
@@ -102,9 +109,11 @@ cargo build --release -p pyclip-app
 ```
 
 - 基表、索引、FTS5 表名与旧版一致；Rust 侧只做**加法式兼容**
-  （缺失列 `ALTER TABLE ADD COLUMN`），不 DROP 数据列。
+  （缺失列 `ALTER TABLE ADD COLUMN`，包括可搜索备注列 `note`），不 DROP 数据列；
+  另建 `app_settings` 键值表统一持久化保留策略（`retention.*`）、自定义快捷键
+  （`ui.hotkey`）与隐私配置（`privacy.config`）。
 - FTS5 使用 `tokenize='trigram'`，索引 `content`、`preview`、
-  `content_pinyin`（全拼）、`content_initials`（首字母）四列。
+  `content_pinyin`（全拼）、`content_initials`（首字母）、`note`（备注）五列。
 - 启动时做 FTS 健康自检：索引行数低于基表 50% 时 drop + recreate 自愈。
 - 图片目录由数据库路径派生：`<db 所在目录>/images` 与 `images/thumbnails`。
 - **如仍保留旧 Electron 版，不要同时运行捕获**：会重复写入同一数据库；
@@ -186,35 +195,69 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
   多显示器尺寸受当前 DPI 缩放影响（125% 下物理尺寸为 525×1000）。
 - 启动：仅驻留托盘，不显示面板（与旧 Electron 版一致）；由全局快捷键、
   托盘图标或第二实例唤起后才显示，因此开机自启不会弹出窗口。
-- 隐藏：失焦自动隐藏，Esc 隐藏；`--no-auto-hide` 下两者均不隐藏。
-  点击条目回贴后始终隐藏。窗口若从未拿到焦点（例如系统拒绝前台激活），
-  点击其他位置同样能关闭面板。
+- 隐藏与 `Esc` 分层：失焦自动隐藏，`Esc` 按「关闭编辑浮层 → 关闭批量清空确认面板 →
+  退出设置页 → 隐藏窗口」顺序生效；`--no-auto-hide` 下失焦与 `Esc` 均不隐藏窗口，
+  且会跳过 Win32 自动粘贴。点击卡片复制后始终隐藏窗口。窗口若从未拿到焦点
+  （例如系统拒绝前台激活），点击其他位置同样能关闭面板。
 - 主题：跟随系统 `AppsUseLightTheme`，窗口重新获得焦点时刷新；读不到默认暗色。
-- 中文：优先加载 `msyh.ttc` 等系统字体；IME 组合期间暂停搜索防抖。
-- 托盘：左键单击显示窗口；右键菜单 `Show` / `Pause capture` / `Settings` /
-  `Clear History` / `Check for Updates` / `Quit`（Quit 走正常退出清理）。
-- 设置中心：窗口右上角「设置」进入单页设置视图，分「保留与清理」「快捷键与启动」等分区；
-  托盘 `Settings` 复用同一入口。
-- 全局快捷键：默认 `Ctrl+Alt+V` 切换显示/隐藏；可在设置页录制新的组合键，修改立即生效、
-  冲突时自动回滚到原快捷键，并持久化到数据库 `app_settings`（`ui.hotkey`）；
-  注册失败会展示冲突横幅；`PYCLIP_HOTKEY` 仍可临时覆盖（仅当前进程）。
-- 开机自启：设置页开关；开启写入当前用户注册表 `HKCU\...\Run`（无需管理员），关闭时同时
-  删除 Run 项与安装器计划任务（任务删除失败会明确报错）。显示状态取「计划任务或 Run 项
-  任一生效」，因此安装版默认显示为已开启。
-- 隐私与排除：设置页可关闭 Windows 隐私格式过滤（`ExcludeClipboardContentFromMonitorProcessing`、
-  `Clipboard Viewer Ignore`、`CanIncludeInClipboardHistory=0`、`CanUploadToCloudClipboard=0`），
-  并维护按应用排除列表（大小写不敏感，支持 `*` 通配符，预置常见密码管理器）。
-  来源进程识别为尽力而为：以管理员身份运行的程序可能无法识别（此时内容会被记录）。
-  配置以 JSON 存于 `app_settings`（`privacy.config`），修改即时生效且跨重启保留；
-  「暂停采集」仍是会话内状态，不持久化。
+- 中文：优先加载 `msyh.ttc` 等系统字体；IME 组合期间暂停搜索防抖，编辑浮层与列表快捷键在
+  IME 组合/提交帧期间均不拦截按键。
+- 卡片点击与键盘快捷键：
+  - **单击卡片 / `Shift+Enter`**：仅将条目写回剪贴板并隐藏窗口，**不发送自动粘贴**。
+  - **`Enter` / `Ctrl+1..9`、`Ctrl+0`**（对应前 10 条可见卡片）：写回剪贴板、隐藏窗口，
+    并在 Windows 且未开启 `--no-auto-hide`、存在有效外部前台窗口时恢复原前台窗口焦点并发送
+    `Ctrl+V` 自动粘贴。
+  - **列表导航**：`↑` / `↓`、`PageUp` / `PageDown`，以及搜索框未聚焦或搜索词为空时的
+    `Home` / `End`。
+  - **搜索控制**：`Ctrl+F` 聚焦搜索框；搜索词非空时右侧显示 `×` 一键清空按钮；300ms
+    防抖（IME 组合期间暂停）；防抖未结束或旧结果仍在加载时按 `Enter` / `Shift+Enter` /
+    `Delete` / `Ctrl+1..0` 会立即刷新搜索而不误操作旧条目；刷新列表期间保留当前条目并在
+    底栏提示「正在更新列表…」，避免整页闪白。
+  - **应用内编辑与备注**：`F2` 或点击卡片编辑按钮打开编辑浮层（`TEXT` 条目可编辑正文与备注，
+    `IMAGE` / `FILES` 条目可编辑备注）；`Shift+F2` 直接聚焦备注框；浮层内 `Ctrl+S` 保存、
+    `Ctrl+Enter` 保存并复制、`Esc` 取消。备注留空即清除，保存后立即同步 FTS5 索引。
+  - **悬停预览**：指针在卡片上停留 300ms 展开浮层预览——图片条目后台解码原图（最长边
+    480px，LRU 缓存）并显示原图尺寸，原图缺失或损坏时展示失败提示；超长或多行文本显示
+    格式化预览（保留换行、制表符展开为 4 空格，上限 1,500 字符 / 24 行）；文件条目显示
+    完整路径列表预览。
+  - **延迟删除与撤销**：点击删除按钮，或在搜索框未聚焦时按 `Shift+Delete`（搜索词为空时
+    亦可按 `Delete`）触发 5 秒延迟删除并显示倒计时撤销横幅；点击「撤销」或按 `Ctrl+Z`
+    可立即恢复，窗口隐藏或退出时立即提交待删除项。
+- 筛选与清空：筛选栏提供「全部」「文本」「图片」「文件」「收藏」与右侧「清空」按钮。
+- 托盘：左键单击显示窗口；右键菜单 `Show` / `Pause capture`（暂停时切换为
+  `Resume capture`，托盘提示附带 `· 已暂停捕获`，恢复时跳过暂停期间留在剪贴板中的内容）/
+  `Settings` / `Clear History` / `Check for Updates` / `Quit`（Quit 走正常退出清理）。
+- 设置中心：窗口右上角「设置」进入统一单页设置视图（托盘 `Settings` 复用同一入口），
+  包含五个卡片分区：
+  1. **存储概览**：展示总记录数（非收藏/收藏）、图片数与图片目录磁盘占用，支持手动刷新。
+  2. **自动保留策略**：可配置最大保留条数（默认 500）、最大保留天数（默认 30）、
+     图片存储上限 MB（默认 0 不限）与「保护收藏条目」（默认开启）；任一数值填 0 表示关闭
+     该项限制。启动时在后台自动执行清理，保存设置后也会立即后台清理。
+  3. **分级批量清空**：支持「清空非收藏」「按天数清空」（7 / 14 / 30 / 90 天预设，保留收藏）
+     与「全部（含收藏）」（需二次确认）；过滤栏「清空」按钮与托盘 `Clear History` 亦可打开。
+  4. **快捷键与启动**：支持录制新全局快捷键（修改立即生效、冲突自动回滚，持久化到
+     `app_settings` 的 `ui.hotkey`；`PYCLIP_HOTKEY` 仍可临时覆盖当前进程）与开机自启开关
+     （开启写入当前用户注册表 `HKCU\...\Run` 无需管理员，关闭时同时移除 Run 项与安装器
+     计划任务，任务删除失败会明确报错；状态取「计划任务或 Run 项任一生效」，安装版默认显示开启）。
+  5. **隐私与排除**：可开关 Windows 隐私格式过滤（`ExcludeClipboardContentFromMonitorProcessing`、
+     `Clipboard Viewer Ignore`、`CanIncludeInClipboardHistory=0`、`CanUploadToCloudClipboard=0`），
+     并维护按应用排除列表（大小写不敏感，支持 `*` 通配符，预置 9 款常见密码管理器）。
+     来源进程识别为尽力而为：以管理员身份运行的程序可能无法识别（此时内容会被记录）。
+     配置以 JSON 存于 `app_settings`（`privacy.config`），修改即时生效且跨重启保留；
+     「暂停采集」仍是会话内状态，不持久化。
 - 单实例：Windows 命名互斥量，第二实例唤起首实例窗口后以 0 退出；
   与 `--db` 无关；`--probe` 不参与单实例。
 - 退出清理（WM_CLOSE / Alt+F4 / 托盘 Quit）：停剪贴板监听 → 关闭查询线程 →
   WAL `checkpoint` → 注销快捷键 → 移除托盘 → 销毁激活窗口。运行期间依赖
   SQLite 自动 WAL checkpoint，退出时再做一次完整 checkpoint。
-- 去重：TEXT 以 MD5、IMAGE 以像素签名判重。同一次运行内重复内容会被内存级
-  去重直接跳过（不写库、不提升时间戳）；跨进程重启时由数据库按
-  `content_hash` 去重并提升时间戳。
+- 捕获优先级与去重：Windows 下按 **`CF_HDROP` 文件 > 图片 > 文本** 依次捕获。
+  TEXT 以 MD5、FILES 以带 `"FILES\n"` 域前缀的规范路径列表 MD5（避免与同路径纯文本碰撞）、
+  IMAGE 以像素签名判重。同一次运行内重复内容会被内存级去重直接跳过（不写库、不提升时间戳）；
+  跨进程重启时由数据库按 `content_hash` 去重并提升时间戳。
+- 原生文件回贴（`CF_HDROP`）：回贴前校验磁盘存在性（200ms 超时，防止离线网络盘/UNC
+  路径卡住弹窗）——全部缺失时不修改剪贴板并提示；部分缺失时仅写入仍存在的路径并提示跳过数量；
+  写入剪贴板时编码为 UTF-16LE `DROPFILES` 并同时写入 `Preferred DropEffect = DROPEFFECT_COPY`，
+  避免误将曾被剪切的文件移动/删除。
 
 ## 与旧版本（Electron / Python）的关系
 
@@ -249,7 +292,10 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
   否则缩略图显示「图片」占位符。
 - **静态 CRT**：仅打包脚本与 Release 工作流产出的 exe 使用静态 CRT；手动
   `cargo build --release` 为动态 CRT，目标机需安装 VC++ 2015-2022 Redistributable。
-- **非 Windows**：`system/stub.rs` 仅保证编译，托盘/快捷键/单实例不可用；
+- **文件条目（`CF_HDROP`）**：仅接受 UTF-16LE（`fWide = TRUE`）的 `DROPFILES`
+  负载（放弃旧式 ANSI 以避免编码乱码）；单次捕获最多保存 1,024 条路径且总大小不超过
+  256 KiB；回贴存在性检查有 200ms 超时保护，超时后交由资源管理器判定。
+- **非 Windows**：`system/stub.rs` 仅保证编译，托盘/快捷键/单实例/自启不可用；
   未在 macOS / Linux 实机验证。
 - **人工验证项**：IME 候选框的实际中文输入、托盘右键菜单 `Quit`、多显示器
   （本机仅单屏）、真实系统主题切换后的视觉细节。
@@ -257,12 +303,14 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
 ## 测试
 
 ```powershell
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
 单元测试覆盖：数据库 schema/FTS 自愈与搜索、MD5 去重、拼音/首字母/翻页、
-模糊评分边界、图片缩略图与清理、快捷键解析/回退、显示隐藏状态机、
-单实例角色判定、退出清理顺序、窗口自动隐藏策略、时间戳本地化等。
+模糊评分边界、图片缩略图与清理、`CF_HDROP` 文件路径编解码与缺失过滤、
+应用内编辑与备注索引、自动保留策略与分级批量清空、隐私格式与进程排除匹配、
+悬停预览布局、键盘导航与搜索防抖/刷新、延迟删除与撤销、快捷键解析/回退、
+显示隐藏状态机、单实例角色判定、退出清理顺序、窗口自动隐藏策略、时间戳本地化等。
 
 端到端验收记录（文本/图片/窗口/托盘/快捷键/单实例/数据兼容/打包）见
 跟踪 issue #2 的 Step 9 评论与对应 PR 描述。

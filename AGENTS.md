@@ -8,8 +8,8 @@ The active implementation is a pure Rust workspace under `rust/` (edition 2024, 
 
 - `rust/Cargo.toml`: workspace manifest (`members = ["core", "app"]`).
 - `rust/rustfmt.toml`: Rust formatting configuration (`edition = "2024"`).
-- `rust/core/` (`pyclip-core`): GUI-independent core logic (SQLite/FTS5 storage, clipboard monitor, image/thumbnail pipeline, pinyin & fuzzy search).
-- `rust/app/` (`pyclip-app`): `eframe`/`egui` desktop GUI, tray icon, global hotkey (`Ctrl+Alt+V`), single-instance lock, Windows resource embedding (`build.rs`), and in-app auto-updater (`src/updater/`).
+- `rust/core/` (`pyclip-core`): GUI-independent core logic (SQLite/FTS5 storage including searchable notes, retention policy & tiered bulk clear, clipboard monitor with text/image/`CF_HDROP` files and privacy/app-exclusion filters, image/thumbnail pipeline, pinyin & fuzzy search).
+- `rust/app/` (`pyclip-app`): `eframe`/`egui` desktop GUI (history list, hover preview, in-app clip editor, unified settings center, keyboard navigation & Win32 auto-paste, deferred delete with undo), tray icon, customizable global hotkey (default `Ctrl+Alt+V`), single-instance lock, Windows resource embedding (`build.rs`), and in-app auto-updater (`src/updater/`).
 - `rust/scripts/package.ps1`: idempotent local portable packaging script producing `rust/dist/PyClipboardHistory.exe` with static CRT and UTC+8 timestamp version (`PYCLIP_RELEASE_VERSION` override).
 - `scripts/generate_update_manifest.py` + `installer/PyClipboardHistory.iss` + `installer/autostart.ps1` + `.github/workflows/release.yml`: push to `master` computes a UTC+8 timestamp version (`yyyy.MMdd.HHmmss`, tag `v<version>`), runs fmt/clippy/test, builds static-CRT exe + Inno Setup installer (`*-setup.exe`, requires admin, registers the default-on logon scheduled task `PyClipboardHistory` via `autostart.ps1`) + portable zip, signs `SHA256SUMS` / `update.json` with secret `UPDATE_SIGNING_KEY`, and publishes a GitHub Release.
 
@@ -21,10 +21,11 @@ The active implementation is a pure Rust workspace under `rust/` (edition 2024, 
 
 ## Key Invariants
 
-1. **Database compatibility**: Keep `~/.pyclipboard-history/storage/clipboard.db` schema backward-compatible with additive migrations (`ALTER TABLE ADD COLUMN`) only; never drop existing columns.
-2. **Cross-platform compilation**: Target platform is Windows 10/11, while non-Windows builds must continue to compile cleanly via `system/stub.rs`.
-3. **Never commit secrets or build artifacts**: Do not commit private keys, `rust/target/`, `rust/dist/`, or local SQLite databases.
-4. **Update security**: Never bypass Ed25519 manifest signature verification or SHA-256 verification. Signature/checksum failures must abort, never fall back to unsigned downloads. The signing context `PyClipboardHistory release ` must stay identical in `rust/app/src/updater/feed.rs` and `scripts/generate_update_manifest.py`; rotating `UPDATE_SIGNING_KEY` requires updating both the GitHub secret and `EMBEDDED_PUBLIC_KEY_B64`.
+1. **Database compatibility**: Keep `~/.pyclipboard-history/storage/clipboard.db` schema backward-compatible with additive migrations (`ALTER TABLE ADD COLUMN`) only; never drop existing columns. Store app configuration in the SQLite `app_settings` table (unified settings center) rather than separate config files.
+2. **Cross-platform compilation**: Target platform is Windows 10/11, while non-Windows builds must continue to compile cleanly via `system/stub.rs` (non-Windows stubs for unsupported OS operations must return explicit errors rather than silent success).
+3. **Click vs. auto-paste semantics**: Single-clicking a history card (and `Shift+Enter`) must remain **copy-to-clipboard + hide only** (never auto-paste). Win32 auto-paste (`Ctrl+V`) is triggered only by keyboard `Enter` or `Ctrl+1..0`.
+4. **Never commit secrets or build artifacts**: Do not commit private keys, `rust/target/`, `rust/dist/`, or local SQLite databases.
+5. **Update security**: Never bypass Ed25519 manifest signature verification or SHA-256 verification. Signature/checksum failures must abort, never fall back to unsigned downloads. The signing context `PyClipboardHistory release ` must stay identical in `rust/app/src/updater/feed.rs` and `scripts/generate_update_manifest.py`; rotating `UPDATE_SIGNING_KEY` requires updating both the GitHub secret and `EMBEDDED_PUBLIC_KEY_B64`.
 
 ## Pre-Commit Hooks
 
