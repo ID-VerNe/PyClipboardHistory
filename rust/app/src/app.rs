@@ -231,6 +231,8 @@ pub struct PyClipApp {
     startup_frame_logged: bool,
     startup_paint_logged: bool,
     startup_visible_logged: bool,
+    #[cfg(test)]
+    dispatched_row_actions: Vec<RowAction>,
 }
 
 impl PyClipApp {
@@ -304,6 +306,8 @@ impl PyClipApp {
             startup_frame_logged: false,
             startup_paint_logged: false,
             startup_visible_logged: false,
+            #[cfg(test)]
+            dispatched_row_actions: Vec::new(),
         };
         app.try_open_db(&cc.egui_ctx);
         app
@@ -655,13 +659,14 @@ impl PyClipApp {
         ctx.request_repaint_after(next_countdown_repaint(UNDO_DELETE_WINDOW));
     }
 
-    /// 撤销待删除项：恢复到原列表位置（夹紧到当前长度）并取消定时提交。
+    /// 撤销待删除项：恢复到原列表位置（夹紧到当前长度）、重新选中并取消定时提交。
     fn undo_pending_delete(&mut self) {
         let Some(pending) = self.pending_delete.take() else {
             return;
         };
         let id = pending.entry.id;
         self.list.restore_entry(pending.index, pending.entry);
+        self.scroll_to_selected = true;
         self.clear_undo_notice();
         println!("[list] 已撤销删除 #{id}");
     }
@@ -980,6 +985,25 @@ impl PyClipApp {
         self.was_focused = focused;
     }
 
+    /// 当前列表是否尚未反映最新搜索输入（防抖待触发、首屏查询中或搜索框与已生效查询不一致）。
+    fn search_results_stale(&self) -> bool {
+        self.debounce.has_pending() || self.list.loading_first || self.query != self.list.query
+    }
+
+    /// 立即冲刷待触发的搜索输入并重查第一页（用于 Enter / Shift+Enter 跳过 300ms 防抖等待）。
+    fn flush_pending_search(&mut self, ime_busy: bool) -> bool {
+        if ime_busy {
+            return false;
+        }
+        if self.debounce.flush(ime_busy).is_some() || self.query != self.list.query {
+            println!("[search] 回车立即触发查询: {:?}", self.query);
+            self.list.query = self.query.clone();
+            self.reload_first(true);
+            return true;
+        }
+        false
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context) {
         let escape_pressed =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -1000,14 +1024,14 @@ impl PyClipApp {
         let search_focused = self
             .search_id
             .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
-        let allow_bare_delete = !search_focused && self.query.is_empty();
+        let query_empty = self.query.is_empty();
 
         if let Some(action) = consume_list_keyboard_action(
             ctx,
             ime_busy,
             self.list_visible_rows,
             search_focused,
-            allow_bare_delete,
+            query_empty,
         ) {
             match action {
                 KeyboardAction::MoveSelection(delta) => {
@@ -1026,12 +1050,18 @@ impl PyClipApp {
                     }
                 }
                 KeyboardAction::PasteSelected => {
-                    if let Some(id) = self.list.selected_id() {
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
+                        && let Some(id) = self.list.selected_id()
+                    {
                         self.handle_row_action(ctx, RowAction::PasteAuto(id));
                     }
                 }
                 KeyboardAction::CopySelectedOnly => {
-                    if let Some(id) = self.list.selected_id() {
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
+                        && let Some(id) = self.list.selected_id()
+                    {
                         self.handle_row_action(ctx, RowAction::Paste(id));
                     }
                 }
@@ -1042,7 +1072,10 @@ impl PyClipApp {
                     }
                 }
                 KeyboardAction::PasteSlot(slot) => {
-                    if let Some(id) = self.list.entry_id_at(slot) {
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
+                        && let Some(id) = self.list.entry_id_at(slot)
+                    {
                         self.list.select_index(slot);
                         self.handle_row_action(ctx, RowAction::PasteAuto(id));
                     }
@@ -1052,7 +1085,9 @@ impl PyClipApp {
         if should_undo_delete(
             self.pending_delete.is_some(),
             ctx.egui_wants_keyboard_input(),
-            self.ime_composing,
+            search_focused,
+            self.query.is_empty(),
+            ime_busy,
         ) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
         {
             self.undo_pending_delete();
@@ -1103,6 +1138,8 @@ impl PyClipApp {
     }
 
     fn handle_row_action(&mut self, ctx: &egui::Context, action: RowAction) {
+        #[cfg(test)]
+        self.dispatched_row_actions.push(action);
         match action {
             RowAction::Paste(id) => self.copy_entry_to_clipboard(ctx, id, false),
             RowAction::PasteAuto(id) => self.copy_entry_to_clipboard(ctx, id, true),
@@ -2751,11 +2788,14 @@ fn consume_list_keyboard_action(
     ime_busy: bool,
     page_step: usize,
     search_focused: bool,
-    allow_bare_delete: bool,
+    query_empty: bool,
 ) -> Option<KeyboardAction> {
     if ime_busy {
         return None;
     }
+
+    let allow_bare_delete = !search_focused && query_empty;
+    let allow_home_end = !search_focused || query_empty;
 
     const SLOT_KEYS: [(egui::Key, usize); 10] = [
         (egui::Key::Num1, 0),
@@ -2801,10 +2841,10 @@ fn consume_list_keyboard_action(
         if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
             return Some(KeyboardAction::MoveSelection(-step));
         }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+        if allow_home_end && input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
             return Some(KeyboardAction::SelectFirst);
         }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+        if allow_home_end && input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
             return Some(KeyboardAction::SelectLast);
         }
         None
@@ -2819,9 +2859,16 @@ fn escape_hides_window(auto_hide: bool, escape_pressed: bool) -> bool {
 }
 
 /// 判断当前是否允许用全局 `Ctrl+Z` 撤销删除：
-/// 必须存在待删除项，且搜索框未聚焦编辑文本、也不在 IME 组合中。
-fn should_undo_delete(has_pending: bool, wants_keyboard_input: bool, ime_composing: bool) -> bool {
-    has_pending && !wants_keyboard_input && !ime_composing
+/// 必须存在待删除项、不在 IME 组合/提交中，且没有其他控件占用键盘输入
+/// （若仅默认聚焦的搜索框占用输入且搜索词为空，则仍允许撤销删除）。
+fn should_undo_delete(
+    has_pending: bool,
+    wants_keyboard_input: bool,
+    search_focused: bool,
+    query_empty: bool,
+    ime_busy: bool,
+) -> bool {
+    has_pending && !ime_busy && (!wants_keyboard_input || (search_focused && query_empty))
 }
 
 /// 距离撤销窗口结束的剩余秒数（向上取整，最小为 1）。
@@ -3557,6 +3604,7 @@ mod tests {
             startup_frame_logged: true,
             startup_paint_logged: true,
             startup_visible_logged: true,
+            dispatched_row_actions: Vec::new(),
         }
     }
 
@@ -3853,17 +3901,27 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_z_undoes_pending_delete_only_when_search_is_not_focused() {
-        assert!(super::should_undo_delete(true, false, false));
-        assert!(!super::should_undo_delete(false, false, false));
-        assert!(!super::should_undo_delete(true, true, false));
-        assert!(!super::should_undo_delete(true, false, true));
+    fn ctrl_z_undoes_pending_delete_when_search_is_empty_or_unfocused() {
+        // 无控件占用输入时允许撤销。
+        assert!(super::should_undo_delete(true, false, false, false, false));
+        assert!(!super::should_undo_delete(false, false, false, true, false));
+        // 搜索框聚焦且查询为空时允许撤销。
+        assert!(super::should_undo_delete(true, true, true, true, false));
+        // 搜索框聚焦且查询非空时放行给文本框撤销。
+        assert!(!super::should_undo_delete(true, true, true, false, false));
+        // 其他控件占用输入时不允许撤销。
+        assert!(!super::should_undo_delete(true, true, false, true, false));
+        // IME 组合/提交期间不允许撤销。
+        assert!(!super::should_undo_delete(true, false, false, true, true));
+        assert!(!super::should_undo_delete(true, true, true, true, true));
 
         let ctx = egui::Context::default();
         let palette = Palette::for_theme(egui::Theme::Dark);
         let mut app = test_app(None);
         app.list.entries = vec![long_text_entry(1), long_text_entry(2)];
+        app.list.select_index(0);
         app.schedule_delete_at(&ctx, 1, Instant::now());
+        app.query = "abc".to_owned();
         app.pending_focus = true;
 
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
@@ -3888,7 +3946,6 @@ mod tests {
         run_frame(&mut app, vec![]);
         assert!(ctx.egui_wants_keyboard_input(), "搜索框应已获得焦点");
 
-        // 搜索框聚焦时按 Ctrl+Z，不应拦截撤销删除。
         let ctrl_z = vec![egui::Event::Key {
             key: egui::Key::Z,
             physical_key: Some(egui::Key::Z),
@@ -3896,13 +3953,36 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         }];
+
+        // 搜索框聚焦且有非空文本时按 Ctrl+Z，不应拦截撤销删除。
         run_frame(&mut app, ctrl_z.clone());
         assert!(
             app.pending_delete.is_some(),
-            "搜索框编辑时 Ctrl+Z 不应撤销删除"
+            "搜索框非空编辑时 Ctrl+Z 不应撤销删除"
         );
 
-        // 点击搜索框外区域取消聚焦，再按 Ctrl+Z 应撤销删除并恢复条目。
+        // 搜索框聚焦但查询为空时按 Ctrl+Z，应撤销删除、恢复条目并重新选中与滚动。
+        app.query.clear();
+        app.scroll_to_selected = false;
+        run_frame(&mut app, ctrl_z.clone());
+        assert!(
+            app.pending_delete.is_none(),
+            "搜索框为空且默认聚焦时 Ctrl+Z 应撤销删除"
+        );
+        assert_eq!(app.list.entries.len(), 2);
+        assert_eq!(app.list.entries[0].id, 1);
+        assert_eq!(app.list.selected_index(), Some(0));
+        assert!(app.scroll_to_selected, "撤销删除后应滚动到恢复的选中行");
+
+        // 搜索框有非空文本但点击搜索框外失焦后，按 Ctrl+Z 仍应撤销删除。
+        app.query = "abc".to_owned();
+        app.list.select_index(1);
+        app.schedule_delete_at(&ctx, 2, Instant::now());
+        assert_eq!(
+            app.list.selected_index(),
+            Some(0),
+            "删除末行后选中应收敛到前一行"
+        );
         run_frame(
             &mut app,
             vec![
@@ -3926,10 +4006,13 @@ mod tests {
         );
         assert!(!ctx.egui_wants_keyboard_input(), "点击空白处后搜索框应失焦");
 
+        app.scroll_to_selected = false;
         run_frame(&mut app, ctrl_z);
         assert!(app.pending_delete.is_none(), "非编辑态 Ctrl+Z 应撤销删除");
         assert_eq!(app.list.entries.len(), 2);
-        assert_eq!(app.list.entries[0].id, 1);
+        assert_eq!(app.list.selected_index(), Some(1));
+        assert_eq!(app.list.selected_id(), Some(2));
+        assert!(app.scroll_to_selected);
     }
 
     #[test]
@@ -4114,7 +4197,7 @@ mod tests {
         ime_busy: bool,
         page_step: usize,
         search_focused: bool,
-        allow_bare_delete: bool,
+        query_empty: bool,
     ) -> (Option<KeyboardAction>, bool) {
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
@@ -4135,7 +4218,7 @@ mod tests {
                 ime_busy,
                 page_step,
                 search_focused,
-                allow_bare_delete,
+                query_empty,
             );
             key_still_present = ui.ctx().input(|input| input.key_pressed(key));
         });
@@ -4340,5 +4423,169 @@ mod tests {
         );
         assert_eq!(action, None);
         assert!(still_present, "IME 组合/提交期间方向键必须透传给输入法");
+    }
+
+    #[test]
+    fn home_and_end_pass_through_when_search_focused_with_text() {
+        // 搜索框聚焦且非空：Home / End 不应被列表导航吞掉，应留给文本框移动光标。
+        for key in [egui::Key::Home, egui::Key::End] {
+            let (action, still_present) =
+                run_key_frame(key, egui::Modifiers::NONE, false, 6, true, false);
+            assert_eq!(action, None);
+            assert!(still_present, "搜索框聚焦且非空时 {key:?} 必须透传");
+        }
+
+        // 搜索框聚焦但为空：Home / End 跳转到列表首尾。
+        assert_eq!(
+            run_key_frame(egui::Key::Home, egui::Modifiers::NONE, false, 6, true, true).0,
+            Some(KeyboardAction::SelectFirst)
+        );
+        assert_eq!(
+            run_key_frame(egui::Key::End, egui::Modifiers::NONE, false, 6, true, true).0,
+            Some(KeyboardAction::SelectLast)
+        );
+
+        // 搜索框未聚焦且非空：Home / End 仍跳转到列表首尾。
+        assert_eq!(
+            run_key_frame(
+                egui::Key::Home,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::SelectFirst)
+        );
+        assert_eq!(
+            run_key_frame(
+                egui::Key::End,
+                egui::Modifiers::NONE,
+                false,
+                6,
+                false,
+                false
+            )
+            .0,
+            Some(KeyboardAction::SelectLast)
+        );
+    }
+
+    #[test]
+    fn handle_input_flushes_pending_search_on_enter_and_blocks_stale_paste() {
+        let ctx = egui::Context::default();
+        let run_key = |app: &mut super::PyClipApp, key: egui::Key, modifiers: egui::Modifiers| {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                app.handle_input(ui.ctx());
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        // 场景 1：防抖未到期时按 Enter，立即冲刷搜索词并触发 reload_first(true)，不得粘贴旧条目。
+        let mut app = test_app(None);
+        app.list.entries = vec![image_entry(1), image_entry(2)];
+        app.list.select_index(0);
+        let gen_before = app.list.generation;
+        app.query = "needle".to_owned();
+        app.debounce.note_change(&app.query, Instant::now());
+
+        run_key(&mut app, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!app.debounce.has_pending(), "Enter 应立即冲刷防抖");
+        assert_eq!(app.list.query, "needle", "Enter 应提交当前搜索词");
+        assert!(
+            app.list.generation > gen_before,
+            "Enter 应触发 reload_first"
+        );
+        assert!(
+            app.list.entries.is_empty(),
+            "reload_first(true) 应清空旧列表"
+        );
+        assert!(
+            app.dispatched_row_actions.is_empty(),
+            "防抖待触发时按 Enter 不得派发粘贴操作"
+        );
+
+        // 场景 2：防抖未到期时按 Shift+Enter，同样冲刷搜索词而不复制旧条目。
+        let mut app = test_app(None);
+        app.list.entries = vec![image_entry(1), image_entry(2)];
+        app.list.select_index(0);
+        let gen_before = app.list.generation;
+        app.query = "shift".to_owned();
+        app.debounce.note_change(&app.query, Instant::now());
+
+        run_key(&mut app, egui::Key::Enter, egui::Modifiers::SHIFT);
+        assert!(!app.debounce.has_pending());
+        assert_eq!(app.list.query, "shift");
+        assert!(app.list.generation > gen_before);
+        assert!(app.dispatched_row_actions.is_empty());
+
+        // 场景 3：防抖待触发时按 Ctrl+1，与 Enter 一致先冲刷搜索词并重查，不得粘贴旧槽位。
+        let mut app = test_app(None);
+        app.list.entries = vec![image_entry(10), image_entry(20)];
+        app.list.select_index(0);
+        let gen_before = app.list.generation;
+        app.query = "pending".to_owned();
+        app.debounce.note_change(&app.query, Instant::now());
+        run_key(&mut app, egui::Key::Num1, egui::Modifiers::COMMAND);
+        assert!(!app.debounce.has_pending(), "Ctrl+1 应立即冲刷防抖");
+        assert_eq!(app.list.query, "pending", "Ctrl+1 应提交当前搜索词");
+        assert!(
+            app.list.generation > gen_before,
+            "Ctrl+1 应触发 reload_first"
+        );
+        assert!(
+            app.list.entries.is_empty(),
+            "reload_first(true) 应清空旧列表"
+        );
+        assert!(
+            app.dispatched_row_actions.is_empty(),
+            "防抖待触发时 Ctrl+1 不得粘贴旧条目"
+        );
+
+        // 场景 4：list.loading_first 为 true 时，Enter / Shift+Enter / Ctrl+1 均被拦截，不派发粘贴。
+        let mut app = test_app(None);
+        app.list.entries = vec![image_entry(10), image_entry(20)];
+        app.list.select_index(0);
+        app.query = "loaded".to_owned();
+        app.list.query = "loaded".to_owned();
+        app.list.loading_first = true;
+        let gen_before = app.list.generation;
+
+        run_key(&mut app, egui::Key::Enter, egui::Modifiers::NONE);
+        run_key(&mut app, egui::Key::Enter, egui::Modifiers::SHIFT);
+        run_key(&mut app, egui::Key::Num2, egui::Modifiers::COMMAND);
+        assert_eq!(
+            app.list.generation, gen_before,
+            "首屏加载中按 Enter 不应重复触发 reload_first"
+        );
+        assert!(
+            app.dispatched_row_actions.is_empty(),
+            "首屏加载中不得派发任何粘贴操作"
+        );
+
+        // 场景 5：加载完成且 query == list.query 后，Enter / Shift+Enter / Ctrl+2 正常派发对应动作。
+        app.list.loading_first = false;
+        run_key(&mut app, egui::Key::Enter, egui::Modifiers::NONE);
+        run_key(&mut app, egui::Key::Enter, egui::Modifiers::SHIFT);
+        run_key(&mut app, egui::Key::Num2, egui::Modifiers::COMMAND);
+        assert_eq!(
+            app.dispatched_row_actions,
+            vec![
+                RowAction::PasteAuto(10),
+                RowAction::Paste(10),
+                RowAction::PasteAuto(20),
+            ]
+        );
     }
 }

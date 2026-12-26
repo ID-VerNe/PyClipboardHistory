@@ -69,6 +69,18 @@ impl QueryDebounce {
         None
     }
 
+    /// 立即取出待查询文本（用于用户按 Enter 跳过防抖等待）。
+    ///
+    /// `ime_busy` 为真时不触发、保留待处理状态并返回 `None`。
+    pub fn flush(&mut self, ime_busy: bool) -> Option<String> {
+        if ime_busy {
+            return None;
+        }
+        self.deadline?;
+        self.deadline = None;
+        self.pending_text.take()
+    }
+
     /// 程序化改动搜索文本后清空待处理状态（不触发查询）。
     pub fn reset(&mut self) {
         self.deadline = None;
@@ -162,5 +174,24 @@ mod tests {
 
         assert!(!debounce.has_pending());
         assert_eq!(debounce.poll(start + Duration::from_secs(1), false), None);
+    }
+
+    #[test]
+    fn flush_returns_pending_query_immediately_unless_ime_busy() {
+        let mut debounce = QueryDebounce::new(DEFAULT_DEBOUNCE);
+        let start = Instant::now();
+        assert_eq!(debounce.flush(false), None);
+
+        debounce.note_change("fast", start);
+        assert!(debounce.has_pending());
+        // IME 组合期间不冲刷，保留待处理状态。
+        assert_eq!(debounce.flush(true), None);
+        assert!(debounce.has_pending());
+
+        // 非 IME 态立即冲刷，并清空待处理状态，后续 poll 不再重复触发。
+        assert_eq!(debounce.flush(false), Some("fast".to_owned()));
+        assert!(!debounce.has_pending());
+        assert_eq!(debounce.flush(false), None);
+        assert_eq!(debounce.poll(start + DEFAULT_DEBOUNCE, false), None);
     }
 }
