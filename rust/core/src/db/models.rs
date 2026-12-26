@@ -14,6 +14,7 @@ pub struct HistoryEntry {
     pub preview: Option<String>,
     pub thumbnail_path: Option<String>,
     pub is_favorite: bool,
+    pub note: Option<String>,
 }
 
 /// 历史列表筛选条件。

@@ -23,6 +23,7 @@ use std::sync::Arc;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use crate::clipboard::{text_hash, text_preview};
 use crate::image::ImageStore;
 use crate::search::{
     FuzzyQuery, FuzzyScratch, MIN_FUZZY_QUERY_CHARS, char_mask, derive_pinyin, normalize_candidate,
@@ -71,7 +72,8 @@ CREATE TABLE IF NOT EXISTS clipboard_history (
   preview_base64 TEXT,
   is_favorite INTEGER DEFAULT 0 NOT NULL,
   thumbnail_path TEXT,
-  content_hash TEXT
+  content_hash TEXT,
+  note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_history(content_hash);
 CREATE INDEX IF NOT EXISTS idx_timestamp_desc ON clipboard_history(timestamp DESC);
@@ -89,24 +91,30 @@ DROP INDEX IF EXISTS idx_data_type;
 /// 外部内容 FTS5 虚拟表（trigram 分词）。
 const CREATE_FTS_TABLE: &str = r#"
 CREATE VIRTUAL TABLE clipboard_history_fts USING fts5(
-  content, preview, content_pinyin, content_initials,
+  content, preview, content_pinyin, content_initials, note,
   content='clipboard_history', content_rowid=id, tokenize='trigram'
 );
 "#;
 
-/// FTS 同步触发器：仅 INSERT 与 DELETE，无需 UPDATE（索引列不可变）。
+/// FTS 同步触发器：覆盖 INSERT、DELETE 与索引列 UPDATE。
 const CREATE_FTS_TRIGGERS: &str = r#"
 CREATE TRIGGER IF NOT EXISTS clipboard_history_ai AFTER INSERT ON clipboard_history BEGIN
-  INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials)
-  VALUES (new.id, new.content, new.preview, new.content_pinyin, new.content_initials);
+  INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials, note)
+  VALUES (new.id, new.content, new.preview, new.content_pinyin, new.content_initials, new.note);
 END;
 CREATE TRIGGER IF NOT EXISTS clipboard_history_ad AFTER DELETE ON clipboard_history BEGIN
-  INSERT INTO clipboard_history_fts(clipboard_history_fts, rowid, content, preview, content_pinyin, content_initials)
-  VALUES ('delete', old.id, old.content, old.preview, old.content_pinyin, old.content_initials);
+  INSERT INTO clipboard_history_fts(clipboard_history_fts, rowid, content, preview, content_pinyin, content_initials, note)
+  VALUES ('delete', old.id, old.content, old.preview, old.content_pinyin, old.content_initials, old.note);
+END;
+CREATE TRIGGER IF NOT EXISTS clipboard_history_au AFTER UPDATE OF content, preview, content_pinyin, content_initials, note ON clipboard_history BEGIN
+  INSERT INTO clipboard_history_fts(clipboard_history_fts, rowid, content, preview, content_pinyin, content_initials, note)
+  VALUES ('delete', old.id, old.content, old.preview, old.content_pinyin, old.content_initials, old.note);
+  INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials, note)
+  VALUES (new.id, new.content, new.preview, new.content_pinyin, new.content_initials, new.note);
 END;
 "#;
 
-/// 四列 LIKE UNION 的子查询：每个列独立走 trigram 索引，再合并 rowid。
+/// 五列 LIKE UNION 的子查询：每个列独立走 trigram 索引，再合并 rowid。
 const SEARCH_SUBQUERY: &str = r#"(
   SELECT rowid FROM clipboard_history_fts WHERE content LIKE ?
   UNION
@@ -115,37 +123,54 @@ const SEARCH_SUBQUERY: &str = r#"(
   SELECT rowid FROM clipboard_history_fts WHERE content_pinyin LIKE ?
   UNION
   SELECT rowid FROM clipboard_history_fts WHERE content_initials LIKE ?
+  UNION
+  SELECT rowid FROM clipboard_history_fts WHERE note LIKE ?
 )"#;
 
 /// 历史列表查询的公共 SELECT 列。
-const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite FROM clipboard_history";
+const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite, note FROM clipboard_history";
 
 /// IMAGE 记录的路径对：`(content, thumbnail_path)`。
 pub type ImagePathPair = (Option<String>, Option<String>);
 
-/// 模糊兜底的候选行：已转小写的正文与全拼及其 64 位字符存在位图。
+/// 模糊兜底的候选行：已转小写的正文、全拼与备注及其 64 位字符存在位图。
 #[derive(Debug, Clone)]
 pub struct FuzzyCandidate {
     id: i64,
+    is_text: bool,
     content: String,
     content_mask: u64,
     pinyin: String,
     pinyin_mask: u64,
+    note: String,
+    note_mask: u64,
     is_favorite: bool,
 }
 
 impl FuzzyCandidate {
-    fn new(id: i64, content: &str, pinyin: &str, is_favorite: bool) -> Self {
+    fn new(
+        id: i64,
+        is_text: bool,
+        content: &str,
+        pinyin: &str,
+        note: &str,
+        is_favorite: bool,
+    ) -> Self {
         let content = normalize_candidate(content);
         let content_mask = char_mask(&content);
         let pinyin = normalize_candidate(pinyin);
         let pinyin_mask = char_mask(&pinyin);
+        let note = normalize_candidate(note);
+        let note_mask = char_mask(&note);
         Self {
             id,
+            is_text,
             content,
             content_mask,
             pinyin,
             pinyin_mask,
+            note,
+            note_mask,
             is_favorite,
         }
     }
@@ -176,10 +201,14 @@ pub fn score_fuzzy_candidates(
     let mut scratch = FuzzyScratch::new();
     let mut scored: Vec<(f64, usize, i64)> = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
+        if filter == HistoryFilter::Text && !candidate.is_text {
+            continue;
+        }
         if filter.favorites_only() && !candidate.is_favorite {
             continue;
         }
-        let mut best = if fuzzy.passes_mask(candidate.content_mask) {
+        let mut best = if !candidate.content.is_empty() && fuzzy.passes_mask(candidate.content_mask)
+        {
             fuzzy.score_with_scratch(&candidate.content, &mut scratch)
         } else {
             None
@@ -189,6 +218,12 @@ pub fn score_fuzzy_candidates(
             && fuzzy.passes_mask(candidate.pinyin_mask)
         {
             if let Some(score) = fuzzy.score_with_scratch(&candidate.pinyin, &mut scratch) {
+                best = Some(best.map_or(score, |current| current.min(score)));
+            }
+        }
+        if best != Some(0.0) && !candidate.note.is_empty() && fuzzy.passes_mask(candidate.note_mask)
+        {
+            if let Some(score) = fuzzy.score_with_scratch(&candidate.note, &mut scratch) {
                 best = Some(best.map_or(score, |current| current.min(score)));
             }
         }
@@ -284,8 +319,13 @@ impl Db {
 
     /// 只做加法式兼容：补齐缺失的列，绝不 DROP。
     fn apply_column_compat(&self) -> Result<(), DbError> {
-        // preview_base64 为历史兼容列；pinyin 两列为搜索派生列。
-        for column in ["preview_base64", "content_pinyin", "content_initials"] {
+        // preview_base64 为历史兼容列；pinyin 两列为搜索派生列；note 为可搜索备注列。
+        for column in [
+            "preview_base64",
+            "content_pinyin",
+            "content_initials",
+            "note",
+        ] {
             if !self.column_exists("clipboard_history", column)? {
                 self.conn.execute_batch(&format!(
                     "ALTER TABLE clipboard_history ADD COLUMN {column} TEXT"
@@ -306,9 +346,13 @@ impl Db {
         Ok(())
     }
 
-    /// 仅在 FTS 表缺失时创建；老库已有数据时一次性灌入索引。
+    /// 仅在 FTS 表缺失时创建；老库缺少 `note` 列时一次性重建以升级索引。
     fn ensure_fts(&self) -> Result<(), DbError> {
         if self.table_exists("clipboard_history_fts")? {
+            if !self.column_exists("clipboard_history_fts", "note")? {
+                self.rebuild_fts()?;
+                return Ok(());
+            }
             self.conn.execute_batch(CREATE_FTS_TRIGGERS)?;
             return Ok(());
         }
@@ -319,8 +363,8 @@ impl Db {
         let base_count = self.history_count()?;
         if base_count > 0 {
             self.conn.execute(
-                r#"INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials)
-                   SELECT id, content, preview, content_pinyin, content_initials FROM clipboard_history"#,
+                r#"INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials, note)
+                   SELECT id, content, preview, content_pinyin, content_initials, note FROM clipboard_history"#,
                 [],
             )?;
         }
@@ -328,20 +372,18 @@ impl Db {
     }
 
     /// 重建 FTS：drop 触发器与虚拟表后重建，并 INSERT-SELECT 全量回灌。
-    ///
-    /// 外部内容表的 `UPDATE` 不会触发索引更新；拼音回填等就地改列的操作必须
-    /// 走这里（而不是 FTS5 的 `rebuild` 命令，见 Step 2 的验证结论）。
     pub fn rebuild_fts(&self) -> Result<(), DbError> {
         self.conn.execute_batch(
             "DROP TRIGGER IF EXISTS clipboard_history_ai;
              DROP TRIGGER IF EXISTS clipboard_history_ad;
+             DROP TRIGGER IF EXISTS clipboard_history_au;
              DROP TABLE IF EXISTS clipboard_history_fts;",
         )?;
         self.conn.execute_batch(CREATE_FTS_TABLE)?;
         self.conn.execute_batch(CREATE_FTS_TRIGGERS)?;
         self.conn.execute(
-            r#"INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials)
-               SELECT id, content, preview, content_pinyin, content_initials FROM clipboard_history"#,
+            r#"INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials, note)
+               SELECT id, content, preview, content_pinyin, content_initials, note FROM clipboard_history"#,
             [],
         )?;
         Ok(())
@@ -411,7 +453,7 @@ impl Db {
                 sql.push_str("id IN ");
                 sql.push_str(SEARCH_SUBQUERY);
                 sql.push_str(" ORDER BY timestamp DESC LIMIT ? OFFSET ?");
-                for _ in 0..4 {
+                for _ in 0..5 {
                     params.push(Value::Text(like.clone()));
                 }
                 sql
@@ -575,20 +617,30 @@ impl Db {
         Ok(())
     }
 
-    /// 读取全部 TEXT 候选并转小写，供模糊匹配复用。
+    /// 读取全部 TEXT 候选及带备注的其他类型候选并转小写，供模糊匹配复用。
     fn load_fuzzy_candidates(&self) -> Result<Vec<FuzzyCandidate>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, content, COALESCE(content_pinyin, ''), is_favorite
+            "SELECT id, data_type, content, COALESCE(content_pinyin, ''), COALESCE(note, ''), is_favorite
              FROM clipboard_history
-             WHERE data_type = 'TEXT'
+             WHERE data_type = 'TEXT' OR (note IS NOT NULL AND note != '')
              ORDER BY timestamp DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             let id: i64 = row.get(0)?;
-            let content: String = row.get(1)?;
-            let pinyin: String = row.get(2)?;
-            let is_favorite: i64 = row.get(3)?;
-            Ok(FuzzyCandidate::new(id, &content, &pinyin, is_favorite != 0))
+            let data_type: String = row.get(1)?;
+            let is_text = data_type == "TEXT";
+            let content: String = if is_text { row.get(2)? } else { String::new() };
+            let pinyin: String = if is_text { row.get(3)? } else { String::new() };
+            let note: String = row.get(4)?;
+            let is_favorite: i64 = row.get(5)?;
+            Ok(FuzzyCandidate::new(
+                id,
+                is_text,
+                &content,
+                &pinyin,
+                &note,
+                is_favorite != 0,
+            ))
         })?;
         let mut candidates = Vec::new();
         for row in rows {
@@ -605,7 +657,7 @@ impl Db {
         };
         Arc::make_mut(candidates).insert(
             0,
-            FuzzyCandidate::new(id, content, pinyin.unwrap_or_default(), false),
+            FuzzyCandidate::new(id, true, content, pinyin.unwrap_or_default(), "", false),
         );
     }
 
@@ -816,6 +868,77 @@ impl Db {
         Ok(removed)
     }
 
+    /// 编辑已有历史条目的文本内容（仅 `TEXT`）与/或可搜索备注（任意类型）。
+    ///
+    /// - `TEXT` 条目传入 `Some(content)` 时会校验非空白，并同步更新 `preview`、`content_hash`、
+    ///   `content_pinyin`、`content_initials`；若新 `content_hash` 与其他行冲突，返回
+    ///   [`DbError::DuplicateContent`] 拒绝保存，避免库内出现两条内容相同但哈希去重失准的记录。
+    /// - 非 `TEXT` 条目（如 `IMAGE`）忽略 `content` 参数，仅更新 `note`。
+    /// - `note` 为空或纯空白时会清空为 `NULL`。
+    /// - 更新会触发 `clipboard_history_au` 同步 FTS5，并使 `fuzzy_cache` 失效。
+    pub fn update_entry(
+        &self,
+        id: i64,
+        content: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<HistoryEntry, DbError> {
+        let existing = self.get_by_id(id)?.ok_or(DbError::NotFound(id))?;
+        let normalized_note = note.map(str::trim).filter(|s| !s.is_empty());
+
+        if existing.data_type == "TEXT" {
+            if let Some(new_content) = content {
+                if new_content.trim().is_empty() {
+                    return Err(DbError::EmptyContent);
+                }
+                let preview = text_preview(new_content);
+                let content_hash = text_hash(new_content);
+                let (content_pinyin, content_initials) = match derive_pinyin(new_content) {
+                    Some((pinyin, initials)) => (Some(pinyin), Some(initials)),
+                    None => (None, None),
+                };
+                let duplicate: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM clipboard_history WHERE content_hash = ? AND id != ? LIMIT 1",
+                        params![&content_hash, id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if duplicate.is_some() {
+                    return Err(DbError::DuplicateContent);
+                }
+
+                self.conn.execute(
+                    "UPDATE clipboard_history
+                     SET content = ?, preview = ?, content_hash = ?, content_pinyin = ?, content_initials = ?, note = ?
+                     WHERE id = ?",
+                    params![
+                        new_content,
+                        preview,
+                        content_hash,
+                        content_pinyin,
+                        content_initials,
+                        normalized_note,
+                        id
+                    ],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE clipboard_history SET note = ? WHERE id = ?",
+                    params![normalized_note, id],
+                )?;
+            }
+        } else {
+            self.conn.execute(
+                "UPDATE clipboard_history SET note = ? WHERE id = ?",
+                params![normalized_note, id],
+            )?;
+        }
+
+        self.invalidate_fuzzy_cache();
+        self.get_by_id(id)?.ok_or(DbError::NotFound(id))
+    }
+
     /// 切换收藏状态。
     pub fn toggle_favorite(&self, id: i64) -> Result<(), DbError> {
         let favorite: i64 = self.conn.query_row(
@@ -918,5 +1041,6 @@ fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         preview: row.get(4)?,
         thumbnail_path: row.get(5)?,
         is_favorite: row.get::<_, i64>(6)? != 0,
+        note: row.get(7)?,
     })
 }

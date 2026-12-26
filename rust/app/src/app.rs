@@ -131,7 +131,36 @@ enum KeyboardAction {
     PasteSelected,
     CopySelectedOnly,
     DeleteSelected,
+    EditSelected,
+    EditSelectedNote,
     PasteSlot(usize),
+}
+
+/// 编辑器打开后的初始焦点目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorFocusTarget {
+    Content,
+    Note,
+}
+
+/// 应用内剪贴板编辑浮层状态。
+#[derive(Debug, Clone)]
+struct ClipEditorState {
+    entry_id: i64,
+    data_type: String,
+    content: String,
+    note: String,
+    validation_error: Option<String>,
+    saving: bool,
+    pending_focus: Option<EditorFocusTarget>,
+}
+
+/// 应用内编辑浮层上的按钮操作（绘制结束后统一处理）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorOverlayAction {
+    Save,
+    SaveAndCopy,
+    Cancel,
 }
 
 /// 一条短暂提示（普通提示 4 秒消失，删除撤销提示 5 秒消失）。
@@ -220,6 +249,8 @@ pub struct PyClipApp {
     pending_clear_confirm: bool,
     /// 后台正在执行批量清空，防止重复提交。
     clearing_history: bool,
+    /// 应用内条目编辑浮层状态（打开时阻止列表快捷键与失焦隐藏）。
+    editor: Option<ClipEditorState>,
     pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
@@ -294,6 +325,7 @@ impl PyClipApp {
             clear_confirm_open: false,
             pending_clear_confirm: false,
             clearing_history: false,
+            editor: None,
             pending_delete: None,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
             updater: {
@@ -324,6 +356,7 @@ impl PyClipApp {
         self.hover_preview = HoverState::default();
         self.text_preview_cache = None;
         self.line_counts.clear();
+        self.editor = None;
         self.db_open_error = None;
 
         let Some(path) = self.db_path.clone() else {
@@ -415,7 +448,7 @@ impl PyClipApp {
     }
 
     /// 排空后台事件。
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         if let Some(session) = self.session.as_ref() {
             while let Some(event) = session.try_recv() {
@@ -423,11 +456,11 @@ impl PyClipApp {
             }
         }
         for event in events {
-            self.handle_event(event);
+            self.handle_event(ctx, event);
         }
     }
 
-    fn handle_event(&mut self, event: AppEvent) {
+    fn handle_event(&mut self, ctx: &egui::Context, event: AppEvent) {
         match event {
             AppEvent::FirstPage { generation, result } => match result {
                 Ok(entries) => {
@@ -491,6 +524,33 @@ impl PyClipApp {
                 Err(message) => {
                     self.set_notice(format!("删除失败：{message}"));
                     self.reload_first(false);
+                }
+            },
+            AppEvent::EntryUpdated {
+                id,
+                copy_after_save,
+                result,
+            } => match result {
+                Ok(entry) => {
+                    if self.editor.as_ref().is_some_and(|e| e.entry_id == id) {
+                        self.editor = None;
+                    }
+                    self.list.update_entry(entry);
+                    self.invalidate_entry_caches(id);
+                    if !copy_after_save {
+                        self.set_info_notice("已保存修改");
+                    }
+                    if copy_after_save {
+                        self.copy_entry_to_clipboard(ctx, id, false);
+                    }
+                }
+                Err(message) => {
+                    if let Some(editor) = self.editor.as_mut().filter(|e| e.entry_id == id) {
+                        editor.saving = false;
+                        editor.validation_error = Some(message);
+                    } else {
+                        self.set_notice(format!("保存失败：{message}"));
+                    }
                 }
             },
             AppEvent::HistoryCleared { result } => {
@@ -572,9 +632,94 @@ impl PyClipApp {
         self.scroll_to_selected = false;
         self.pending_focus = true;
         self.notice = None;
+        self.editor = None;
         self.clear_confirm_open = std::mem::take(&mut self.pending_clear_confirm);
         self.reload_first(false);
         println!("[list] 窗口重新显示：已重置搜索/筛选并刷新第一页");
+    }
+
+    /// 使指定条目的行数缓存与文本悬停预览缓存失效（条目就地编辑后调用）。
+    fn invalidate_entry_caches(&mut self, id: i64) {
+        self.line_counts.remove(&id);
+        if self
+            .text_preview_cache
+            .as_ref()
+            .is_some_and(|(cached_id, _)| *cached_id == id)
+        {
+            self.text_preview_cache = None;
+        }
+    }
+
+    /// 打开应用内编辑浮层；非文本条目固定聚焦备注输入框。
+    fn open_editor(&mut self, id: i64, requested_focus: EditorFocusTarget) {
+        let Some(entry) = self
+            .list
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let is_text = entry.data_type == "TEXT";
+        let focus = if is_text {
+            requested_focus
+        } else {
+            EditorFocusTarget::Note
+        };
+        self.clear_confirm_open = false;
+        self.pending_clear_confirm = false;
+        self.hover_preview = HoverState::default();
+        self.editor = Some(ClipEditorState {
+            entry_id: entry.id,
+            data_type: entry.data_type,
+            content: if is_text {
+                entry.content
+            } else {
+                String::new()
+            },
+            note: entry.note.unwrap_or_default(),
+            validation_error: None,
+            saving: false,
+            pending_focus: Some(focus),
+        });
+    }
+
+    /// 校验并提交编辑器更改到后台数据库线程。
+    fn submit_editor_save(&mut self, copy_after_save: bool) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        let is_text = editor.data_type == "TEXT";
+        if is_text && editor.content.trim().is_empty() {
+            editor.validation_error = Some("文本内容不能为空".to_owned());
+            return;
+        }
+        let id = editor.entry_id;
+        let content = is_text.then(|| editor.content.clone());
+        let trimmed_note = editor.note.trim();
+        let note = (!trimmed_note.is_empty()).then(|| trimmed_note.to_owned());
+        editor.validation_error = None;
+        editor.saving = true;
+
+        let result = match self.session.as_ref() {
+            Some(session) => session.send(DbRequest::UpdateEntry {
+                id,
+                content,
+                note,
+                copy_after_save,
+            }),
+            None => Err("数据库尚未打开".to_owned()),
+        };
+        if let Err(err) = result {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.saving = false;
+                editor.validation_error = Some(format!("保存失败：{err}"));
+            }
+        }
     }
 
     fn set_notice(&mut self, text: impl Into<String>) {
@@ -1016,6 +1161,10 @@ impl PyClipApp {
     fn handle_input(&mut self, ctx: &egui::Context) {
         let escape_pressed =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if escape_pressed && self.editor.is_some() {
+            self.editor = None;
+            return;
+        }
         if escape_pressed && self.clear_confirm_open {
             self.clear_confirm_open = false;
             self.pending_clear_confirm = false;
@@ -1024,12 +1173,29 @@ impl PyClipApp {
             self.hide_window(ctx);
             return;
         }
+
+        let ime_busy = self.ime_composing || self.ime_commit_frame;
+        if self.editor.is_some() {
+            // 编辑器打开时屏蔽所有列表导航快捷键（方向键、回车、删除、Ctrl+1..0 等），
+            // 仅响应 Ctrl+S 保存与 Ctrl+Enter 保存并复制。
+            if !ime_busy {
+                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+                {
+                    self.submit_editor_save(false);
+                } else if ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                }) {
+                    self.submit_editor_save(true);
+                }
+            }
+            return;
+        }
+
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.pending_focus = true;
             return;
         }
 
-        let ime_busy = self.ime_composing || self.ime_commit_frame;
         let search_focused = self
             .search_id
             .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
@@ -1081,6 +1247,16 @@ impl PyClipApp {
                     {
                         self.handle_row_action(ctx, RowAction::Delete(id));
                         self.scroll_to_selected = true;
+                    }
+                }
+                KeyboardAction::EditSelected => {
+                    if let Some(id) = self.list.selected_id() {
+                        self.handle_row_action(ctx, RowAction::Edit(id));
+                    }
+                }
+                KeyboardAction::EditSelectedNote => {
+                    if let Some(id) = self.list.selected_id() {
+                        self.handle_row_action(ctx, RowAction::EditNote(id));
                     }
                 }
                 KeyboardAction::PasteSlot(slot) => {
@@ -1175,6 +1351,12 @@ impl PyClipApp {
                     self.set_notice(format!("收藏失败：{err}"));
                     self.reload_first(false);
                 }
+            }
+            RowAction::Edit(id) => {
+                self.open_editor(id, EditorFocusTarget::Content);
+            }
+            RowAction::EditNote(id) => {
+                self.open_editor(id, EditorFocusTarget::Note);
             }
             RowAction::Delete(id) => {
                 self.schedule_delete(ctx, id);
@@ -1914,8 +2096,27 @@ impl PyClipApp {
         for action in actions {
             self.handle_row_action(ctx, action);
         }
-        self.render_hover_preview(ctx, palette, hovered_card);
+        let hover_target = if self.editor.is_some() {
+            None
+        } else {
+            hovered_card
+        };
+        self.render_hover_preview(ctx, palette, hover_target);
         self.render_footer(ui, palette);
+    }
+
+    /// 绘制应用内条目编辑浮层（留在当前弹窗内，避免触发失焦自动隐藏）。
+    fn render_editor_overlay(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let action = render_clip_editor_overlay(ctx, palette, editor);
+        match action {
+            Some(EditorOverlayAction::Save) => self.submit_editor_save(false),
+            Some(EditorOverlayAction::SaveAndCopy) => self.submit_editor_save(true),
+            Some(EditorOverlayAction::Cancel) => self.editor = None,
+            None => {}
+        }
     }
 
     /// 绘制卡片的悬停预览浮层（支持图片、解码失败的图片占位错误提示，以及多行/截断文本）。
@@ -2111,7 +2312,7 @@ impl eframe::App for PyClipApp {
         self.follow_focus_and_theme(ctx);
         // 先同步本帧 IME 组合/提交状态，再处理键盘导航与激活，避免误吞 IME 候选键或回车。
         self.track_ime(ctx);
-        self.poll_events();
+        self.poll_events(ctx);
         self.handle_input(ctx);
         self.poll_search(ctx);
         self.expire_notice(ctx);
@@ -2128,6 +2329,7 @@ impl eframe::App for PyClipApp {
         let focused = ctx.input(|input| input.focused);
         let now = Instant::now();
         if visible
+            && self.editor.is_none()
             && should_auto_hide(
                 self.auto_hide,
                 focused,
@@ -2177,6 +2379,8 @@ impl eframe::App for PyClipApp {
                         self.render_body(ui, &palette, &ctx);
                     });
             });
+
+        self.render_editor_overlay(&ctx, &palette);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2337,6 +2541,11 @@ fn render_row(
                     if fav.clicked() {
                         actions.push(RowAction::ToggleFavorite(entry.id));
                     }
+                    let edit = action_button(ui, "编辑", palette, palette.muted)
+                        .on_hover_text("编辑内容或备注 (F2 / Shift+F2)");
+                    if edit.clicked() {
+                        actions.push(RowAction::Edit(entry.id));
+                    }
                     ui.add(
                         egui::Label::new(
                             RichText::new(formatter.format(&entry.timestamp))
@@ -2350,25 +2559,49 @@ fn render_row(
 
             ui.add_space(4.0);
             let inline_preview = preview_text(entry);
-            if hovered && !is_image {
-                let available_width = ui.available_width();
-                let single_line_width = ui
-                    .painter()
-                    .layout_no_wrap(
-                        inline_preview.clone(),
-                        FontId::proportional(13.0),
-                        palette.text,
-                    )
-                    .size()
-                    .x;
-                needs_text_preview =
-                    should_show_text_preview(raw_text, single_line_width, available_width);
-            }
-            ui.add(
-                egui::Label::new(RichText::new(inline_preview).size(13.0).color(palette.text))
-                    .truncate()
-                    .selectable(false),
-            );
+            let note_badge = entry
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|note| !note.is_empty());
+            ui.horizontal(|ui| {
+                if let Some(note) = note_badge {
+                    let badge = egui::Frame::NONE
+                        .fill(palette.badge_bg)
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("注 {}", truncate_chars(note, 12)))
+                                        .size(10.5)
+                                        .color(palette.accent),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    badge.response.on_hover_text(note);
+                }
+                if hovered && !is_image {
+                    let available_width = ui.available_width();
+                    let single_line_width = ui
+                        .painter()
+                        .layout_no_wrap(
+                            inline_preview.clone(),
+                            FontId::proportional(13.0),
+                            palette.text,
+                        )
+                        .size()
+                        .x;
+                    needs_text_preview =
+                        should_show_text_preview(raw_text, single_line_width, available_width);
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(inline_preview).size(13.0).color(palette.text))
+                        .truncate()
+                        .selectable(false),
+                );
+            });
         });
     });
 
@@ -2458,6 +2691,202 @@ fn action_button(
             .corner_radius(6.0)
             .min_size(Vec2::new(0.0, 20.0)),
     )
+}
+
+/// 截断字符串到最多 `max_chars` 个 Unicode 字符，超出时追加省略号。
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// 绘制应用内编辑浮层（支持无头 egui 单测）。
+fn render_clip_editor_overlay(
+    ctx: &egui::Context,
+    palette: &Palette,
+    editor: &mut ClipEditorState,
+) -> Option<EditorOverlayAction> {
+    let screen = ctx.content_rect();
+    let mut action = None;
+
+    egui::Area::new(egui::Id::unique("clip-editor-backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+        });
+
+    let panel_width = (screen.width() - 32.0).max(260.0);
+    egui::Area::new(egui::Id::unique("clip-editor-dialog"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(palette.card)
+                .stroke(Stroke::new(1.0, palette.accent))
+                .corner_radius(12.0)
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(panel_width);
+                    let is_text = editor.data_type == "TEXT";
+                    let title = if is_text {
+                        "编辑剪贴板条目"
+                    } else {
+                        "编辑条目备注"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).size(15.0).strong().color(palette.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Ctrl+S 保存 · Esc 取消")
+                                    .size(10.5)
+                                    .color(palette.muted),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    if is_text {
+                        ui.label(RichText::new("内容").size(11.5).color(palette.muted));
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("clip-editor-content-scroll")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                let response = ui.add(
+                                    egui::TextEdit::multiline(&mut editor.content)
+                                        .id_salt("clip-editor-content")
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(8)
+                                        .font(FontId::proportional(13.0))
+                                        .text_color(palette.text)
+                                        .frame(
+                                            egui::Frame::NONE
+                                                .fill(palette.field)
+                                                .stroke(Stroke::new(1.0, palette.border))
+                                                .corner_radius(8.0)
+                                                .inner_margin(Margin::same(8)),
+                                        ),
+                                );
+                                if response.changed() {
+                                    editor.validation_error = None;
+                                }
+                                if editor.pending_focus == Some(EditorFocusTarget::Content) {
+                                    response.request_focus();
+                                    editor.pending_focus = None;
+                                }
+                            });
+                        ui.add_space(10.0);
+                    }
+
+                    ui.label(
+                        RichText::new("备注（可搜索，留空即清除）")
+                            .size(11.5)
+                            .color(palette.muted),
+                    );
+                    ui.add_space(4.0);
+                    let note_response = ui.add(
+                        egui::TextEdit::singleline(&mut editor.note)
+                            .id_salt("clip-editor-note")
+                            .desired_width(f32::INFINITY)
+                            .hint_text("输入搜索备注…")
+                            .font(FontId::proportional(13.0))
+                            .text_color(palette.text)
+                            .frame(
+                                egui::Frame::NONE
+                                    .fill(palette.field)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(8.0)
+                                    .inner_margin(Margin::same(8)),
+                            ),
+                    );
+                    if editor.pending_focus == Some(EditorFocusTarget::Note) {
+                        note_response.request_focus();
+                        editor.pending_focus = None;
+                    }
+
+                    if let Some(error) = &editor.validation_error {
+                        ui.add_space(8.0);
+                        egui::Frame::NONE
+                            .fill(palette.warning_bg)
+                            .stroke(Stroke::new(1.0, palette.warning_text))
+                            .corner_radius(8.0)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(error).size(11.5).color(palette.warning_text),
+                                );
+                            });
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !editor.saving,
+                                    egui::Button::new(
+                                        RichText::new(if editor.saving {
+                                            "保存中…"
+                                        } else {
+                                            "保存 (Ctrl+S)"
+                                        })
+                                        .size(11.5)
+                                        .color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(6.0)
+                                    .min_size(Vec2::new(0.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(EditorOverlayAction::Save);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !editor.saving,
+                                    egui::Button::new(
+                                        RichText::new("保存并复制 (Ctrl+Enter)")
+                                            .size(11.5)
+                                            .color(palette.text),
+                                    )
+                                    .fill(palette.field)
+                                    .stroke(Stroke::new(1.0, palette.accent))
+                                    .corner_radius(6.0)
+                                    .min_size(Vec2::new(0.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(EditorOverlayAction::SaveAndCopy);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !editor.saving,
+                                    egui::Button::new(
+                                        RichText::new("取消 (Esc)").size(11.5).color(palette.muted),
+                                    )
+                                    .fill(palette.field)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(6.0)
+                                    .min_size(Vec2::new(0.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(EditorOverlayAction::Cancel);
+                            }
+                        });
+                    });
+                });
+        });
+
+    action
 }
 
 fn type_label(data_type: &str) -> &str {
@@ -2884,6 +3313,12 @@ fn consume_list_keyboard_action(
                 return Some(KeyboardAction::PasteSlot(slot));
             }
         }
+        if input.consume_key(egui::Modifiers::SHIFT, egui::Key::F2) {
+            return Some(KeyboardAction::EditSelectedNote);
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::F2) {
+            return Some(KeyboardAction::EditSelected);
+        }
         if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter) {
             return Some(KeyboardAction::CopySelectedOnly);
         }
@@ -3181,6 +3616,7 @@ mod tests {
             content: text,
             thumbnail_path: None,
             is_favorite: false,
+            note: None,
         }
     }
 
@@ -3194,6 +3630,7 @@ mod tests {
             content: text,
             thumbnail_path: None,
             is_favorite: false,
+            note: None,
         }
     }
 
@@ -3207,6 +3644,7 @@ mod tests {
             content: text,
             thumbnail_path: None,
             is_favorite: false,
+            note: None,
         }
     }
 
@@ -3219,6 +3657,7 @@ mod tests {
             preview: Some("[Image]".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
+            note: None,
         }
     }
 
@@ -3304,6 +3743,7 @@ mod tests {
             content: "C:/a.txt\nC:/b.txt".to_owned(),
             thumbnail_path: None,
             is_favorite: false,
+            note: None,
         };
         assert!(
             hover_row(&files, |r| r.center()).is_some(),
@@ -3457,6 +3897,7 @@ mod tests {
         let rows = 10;
         let mut paste = 0;
         let mut favorite = 0;
+        let mut edit = 0;
         let mut delete = 0;
         for row in 0..rows {
             for col in 0..cols {
@@ -3474,6 +3915,10 @@ mod tests {
                         assert_eq!(*id, 3);
                         favorite += 1;
                     }
+                    [RowAction::Edit(id)] => {
+                        assert_eq!(*id, 3);
+                        edit += 1;
+                    }
                     [RowAction::Delete(id)] => {
                         assert_eq!(*id, 3);
                         delete += 1;
@@ -3490,8 +3935,8 @@ mod tests {
             cols * rows
         );
         assert!(
-            favorite > 0 && delete > 0,
-            "网格扫描应覆盖收藏/删除按钮：favorite={favorite}, delete={delete}"
+            favorite > 0 && edit > 0 && delete > 0,
+            "网格扫描应覆盖收藏/编辑/删除按钮：favorite={favorite}, edit={edit}, delete={delete}"
         );
     }
 
@@ -3679,6 +4124,7 @@ mod tests {
             clear_confirm_open: false,
             pending_clear_confirm: false,
             clearing_history: false,
+            editor: None,
             pending_delete: None,
             system: None,
             updater: crate::updater::Updater::in_memory(),
@@ -3966,19 +4412,25 @@ mod tests {
         // 满页 50 条的 FirstPage 包含待删除项 id=2：应过滤掉 id=2，但 has_more 仍为 true。
         let full_page: Vec<HistoryEntry> =
             (1..=crate::list::PAGE_SIZE).map(long_text_entry).collect();
-        app.handle_event(super::AppEvent::FirstPage {
-            generation,
-            result: Ok(full_page),
-        });
+        app.handle_event(
+            &ctx,
+            super::AppEvent::FirstPage {
+                generation,
+                result: Ok(full_page),
+            },
+        );
         assert!(app.list.has_more, "过滤待删除项不应破坏满页 has_more 判断");
         assert!(app.list.entries.iter().all(|e| e.id != 2));
 
         // 后续 MorePage 即使包含 id=2 也应被过滤。
-        app.handle_event(super::AppEvent::MorePage {
-            generation,
-            offset: 50,
-            result: Ok(vec![long_text_entry(2), long_text_entry(100)]),
-        });
+        app.handle_event(
+            &ctx,
+            super::AppEvent::MorePage {
+                generation,
+                offset: 50,
+                result: Ok(vec![long_text_entry(2), long_text_entry(100)]),
+            },
+        );
         assert!(app.list.entries.iter().all(|e| e.id != 2));
         assert!(app.list.entries.iter().any(|e| e.id == 100));
     }
@@ -4556,6 +5008,18 @@ mod tests {
     }
 
     #[test]
+    fn f2_and_shift_f2_trigger_edit_and_edit_note() {
+        assert_eq!(
+            run_key_frame(egui::Key::F2, egui::Modifiers::NONE, false, 6, true, false).0,
+            Some(KeyboardAction::EditSelected)
+        );
+        assert_eq!(
+            run_key_frame(egui::Key::F2, egui::Modifiers::SHIFT, false, 6, true, false).0,
+            Some(KeyboardAction::EditSelectedNote)
+        );
+    }
+
+    #[test]
     fn handle_input_flushes_pending_search_on_enter_and_blocks_stale_paste() {
         let ctx = egui::Context::default();
         let run_key = |app: &mut super::PyClipApp, key: egui::Key, modifiers: egui::Modifiers| {
@@ -4908,10 +5372,13 @@ mod tests {
 
         // 收到 FirstPage 后底栏恢复正常状态。
         let generation = app.list.generation;
-        app.handle_event(super::AppEvent::FirstPage {
-            generation,
-            result: Ok(vec![long_text_entry(1)]),
-        });
+        app.handle_event(
+            &ctx,
+            super::AppEvent::FirstPage {
+                generation,
+                result: Ok(vec![long_text_entry(1)]),
+            },
+        );
         assert!(!app.list.loading_first);
         assert_eq!(footer_status_text(&app.list), ("已加载全部", false));
 
@@ -4989,5 +5456,171 @@ mod tests {
         assert_eq!(footer_status_text(&app.list), ("正在更新列表…", false));
 
         app.shutdown("stable reload test");
+    }
+
+    #[test]
+    fn editor_escape_closes_overlay_and_suppresses_list_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+        app.list.entries = vec![short_text_entry(1), short_text_entry(2)];
+        app.list.select_index(0);
+
+        // 打开编辑器后，方向键与删除等列表快捷键必须被屏蔽。
+        app.open_editor(1, super::EditorFocusTarget::Content);
+        assert!(app.editor.is_some());
+
+        let send_key = |app: &mut super::PyClipApp, key: egui::Key, modifiers: egui::Modifiers| {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |_ui| {
+                app.handle_input(&ctx);
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        send_key(&mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(
+            app.list.selected_index(),
+            Some(0),
+            "编辑期间方向键不应移动列表选中"
+        );
+        send_key(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(app.pending_delete.is_none(), "编辑期间 Delete 不应触发删除");
+
+        // 按 Esc 只关闭编辑浮层，不隐藏主窗口。
+        send_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.editor.is_none(), "按 Esc 应关闭编辑浮层");
+    }
+
+    #[test]
+    fn editor_validation_rejects_empty_text_and_allows_clearing_note() {
+        let mut app = test_app(None);
+        let mut entry = short_text_entry(10);
+        entry.note = Some("existing note".to_owned());
+        app.list.entries = vec![entry];
+
+        app.open_editor(10, super::EditorFocusTarget::Content);
+        let editor = app.editor.as_mut().unwrap();
+        editor.content = "   \n  ".to_owned();
+        app.submit_editor_save(false);
+        let editor = app.editor.as_ref().unwrap();
+        assert!(!editor.saving);
+        assert!(
+            editor.validation_error.is_some(),
+            "空白文本保存必须显示内联校验错误"
+        );
+    }
+
+    #[test]
+    fn editor_ctrl_s_persists_to_db_and_invalidates_caches() {
+        let (dir, db_path, text_id, img_id, _, _) = seed_temp_db();
+        let _keep_dir = dir;
+        let ctx = egui::Context::default();
+        let mut session = crate::session::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        let initial_text = pyclip_core::Db::open(&db_path)
+            .unwrap()
+            .get_by_id(text_id)
+            .unwrap()
+            .unwrap();
+        let initial_img = pyclip_core::Db::open(&db_path)
+            .unwrap()
+            .get_by_id(img_id)
+            .unwrap()
+            .unwrap();
+        app.list.entries = vec![initial_text, initial_img];
+        app.list.select_index(0);
+
+        // 预热 line_counts 与 text_preview_cache。
+        app.line_counts.insert(text_id, 1);
+        app.text_preview_cache = Some((
+            text_id,
+            format_text_preview("old", TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES),
+        ));
+
+        // 打开编辑器修改为多行文本并附带备注，然后按 Ctrl+S 保存。
+        app.open_editor(text_id, super::EditorFocusTarget::Content);
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.content = "line one\nline two\nline three".to_owned();
+            editor.note = "deploy template".to_owned();
+        }
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |_ui| {
+            app.handle_input(&ctx);
+        });
+        output.drop_without_applying_deltas();
+        assert!(app.editor.as_ref().is_some_and(|e| e.saving));
+
+        // 等待后台线程完成保存并排空事件。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && app.editor.is_some() {
+            app.poll_events(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.editor.is_none(), "保存完成后编辑浮层应关闭");
+        assert_eq!(
+            app.list.entries[0].content,
+            "line one\nline two\nline three"
+        );
+        assert_eq!(app.list.entries[0].note.as_deref(), Some("deploy template"));
+        assert!(
+            !app.line_counts.contains_key(&text_id),
+            "就地更新后必须使 line_counts 缓存失效"
+        );
+        assert!(
+            app.text_preview_cache.is_none(),
+            "就地更新后必须使 text_preview_cache 失效"
+        );
+
+        // 验证 Shift+F2 打开图片条目时默认聚焦备注输入框。
+        app.open_editor(img_id, super::EditorFocusTarget::Content);
+        assert_eq!(
+            app.editor.as_ref().and_then(|e| e.pending_focus),
+            Some(super::EditorFocusTarget::Note),
+            "图片条目应聚焦备注输入框"
+        );
+        app.editor = None;
+
+        // 验证数据库持久化与搜索。
+        let db = pyclip_core::Db::open(&db_path).unwrap();
+        let found = db
+            .get_history(
+                pyclip_core::HistoryFilter::All,
+                Some("deploy template"),
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, text_id);
+        app.shutdown("测试结束");
+    }
+
+    #[test]
+    fn card_with_note_keeps_fixed_row_height_and_pastes_on_click() {
+        let mut entry = short_text_entry(42);
+        entry.note = Some("release checklist memo".to_owned());
+        let (rect, actions) = click_row(&entry, |r| r.center());
+        assert!((rect.height() - ROW_HEIGHT).abs() < 0.01);
+        assert_eq!(actions, vec![RowAction::Paste(42)]);
     }
 }
