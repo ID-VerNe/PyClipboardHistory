@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use pyclip_core::{
     CaptureEvent, ClearMode, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntry, HistoryFilter,
-    ImageStore, MIN_FUZZY_QUERY_CHARS, PruneReport, RetentionPolicy, StorageStats,
+    ImageStore, MIN_FUZZY_QUERY_CHARS, PrivacyConfig, PruneReport, RetentionPolicy, StorageStats,
     run_one_shot_cleanup, score_fuzzy_candidates,
 };
 
@@ -23,6 +23,9 @@ use crate::list::PAGE_SIZE;
 
 /// 默认剪贴板轮询间隔。
 const MONITOR_INTERVAL: Duration = Duration::from_millis(200);
+
+/// `app_settings` 表中隐私配置（JSON）的设置键。
+pub const PRIVACY_SETTING_KEY: &str = "privacy.config";
 
 /// UI 发给查询线程的请求。
 #[derive(Debug, Clone)]
@@ -119,6 +122,8 @@ pub struct DbSession {
     worker: Option<JoinHandle<()>>,
     monitor: Option<ClipboardMonitor>,
     images: ImageStore,
+    /// 当前生效的隐私配置（与监听器、数据库保持一致）。
+    privacy: PrivacyConfig,
     /// 与查询线程共享的连接句柄，退出时用于 WAL checkpoint。
     db: Arc<Mutex<Db>>,
     /// 是否已完成清理，避免 Drop 重复执行。
@@ -126,7 +131,7 @@ pub struct DbSession {
 }
 
 impl DbSession {
-    /// 打开数据库并启动查询线程与剪贴板监听。
+    /// 打开数据库并启动查询线程与剪贴板监听；隐私配置从数据库 `app_settings` 恢复。
     pub fn open(path: &Path, ctx: &egui::Context) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -136,6 +141,7 @@ impl DbSession {
         }
 
         let db = Db::open(path).map_err(|err| err.to_string())?;
+        let privacy = load_privacy_config(&db);
         // 图片目录从数据库路径派生；一次性孤儿清理失败只记录日志，不阻塞启动。
         let images = ImageStore::from_db_path(path);
         match run_one_shot_cleanup(&db, &images) {
@@ -176,8 +182,9 @@ impl DbSession {
         let monitor_db = Arc::clone(&db);
         let monitor_events = event_tx.clone();
         let monitor_ctx = ctx.clone();
-        let mut monitor =
-            ClipboardMonitor::new(monitor_db, MONITOR_INTERVAL).with_images(images.clone());
+        let mut monitor = ClipboardMonitor::new(monitor_db, MONITOR_INTERVAL)
+            .with_images(images.clone())
+            .with_privacy_config(privacy.clone());
         if let Err(err) = monitor.start_with_events(move |event| {
             let _ = monitor_events.send(AppEvent::Captured(event));
             monitor_ctx.request_repaint();
@@ -193,9 +200,15 @@ impl DbSession {
             worker: Some(worker),
             monitor: Some(monitor),
             images,
+            privacy,
             db: session_db,
             shutdown_done: false,
         })
+    }
+
+    /// 当前生效的隐私配置。
+    pub fn privacy_config(&self) -> &PrivacyConfig {
+        &self.privacy
     }
 
     /// 图片目录（供 GUI 回贴时校验与读取原图）。
@@ -236,6 +249,21 @@ impl DbSession {
         if let Some(monitor) = &self.monitor {
             monitor.set_paused(paused);
         }
+    }
+
+    /// 热更新剪贴板监听器的隐私配置（线程安全，无需重启监听线程）。
+    pub fn update_privacy_config(&self, config: PrivacyConfig) {
+        if let Some(monitor) = &self.monitor {
+            monitor.update_privacy_config(config);
+        }
+    }
+
+    /// 持久化隐私配置到 `app_settings` 并立即热更新监听器。
+    pub fn save_privacy_config(&mut self, config: PrivacyConfig) -> Result<(), String> {
+        self.set_app_setting(PRIVACY_SETTING_KEY, Some(&config.to_json()))?;
+        self.update_privacy_config(config.clone());
+        self.privacy = config;
+        Ok(())
     }
 
     /// 停止剪贴板监听线程（幂等）。
@@ -295,6 +323,21 @@ fn lock_db(db: &Arc<Mutex<Db>>) -> std::sync::MutexGuard<'_, Db> {
     match db.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// 从 `app_settings` 读取隐私配置；缺失或损坏时回退默认值（默认过滤隐私格式）。
+fn load_privacy_config(db: &Db) -> PrivacyConfig {
+    match db.get_app_setting(PRIVACY_SETTING_KEY) {
+        Ok(Some(raw)) => PrivacyConfig::from_json(&raw).unwrap_or_else(|err| {
+            eprintln!("[privacy] 隐私配置解析失败，已回退默认值: {err}");
+            PrivacyConfig::default()
+        }),
+        Ok(None) => PrivacyConfig::default(),
+        Err(err) => {
+            eprintln!("[privacy] 读取隐私配置失败，已回退默认值: {err}");
+            PrivacyConfig::default()
+        }
     }
 }
 
@@ -470,7 +513,7 @@ fn run_startup_prune(db: &Arc<Mutex<Db>>, images: &ImageStore) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppEvent, DbRequest, handle_request};
+    use super::{AppEvent, DbRequest, DbSession, handle_request};
     use pyclip_core::{Db, HistoryFilter, ImageStore};
     use std::sync::{Arc, Mutex};
 
@@ -919,5 +962,34 @@ mod tests {
             }
             other => panic!("期望 BulkCleared，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn privacy_config_persists_in_app_settings_and_reloads() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("clipboard.db");
+        let ctx = egui::Context::default();
+
+        {
+            let mut session = DbSession::open(&path, &ctx).expect("打开会话失败");
+            // 默认开启隐私格式过滤并预置常见密码管理器。
+            assert!(session.privacy_config().filter_privacy_formats);
+            assert!(session.privacy_config().is_process_excluded("KeePass.exe"));
+
+            let mut config = session.privacy_config().clone();
+            config.filter_privacy_formats = false;
+            assert!(config.add_excluded_process("vault*"));
+            session
+                .save_privacy_config(config.clone())
+                .expect("保存隐私配置应成功");
+            assert_eq!(session.privacy_config(), &config);
+            session.shutdown();
+        }
+
+        // 重新打开后应从 app_settings 恢复，而不是回退默认值。
+        let mut session = DbSession::open(&path, &ctx).expect("重新打开会话失败");
+        assert!(!session.privacy_config().filter_privacy_formats);
+        assert!(session.privacy_config().is_process_excluded("Vault.exe"));
+        session.shutdown();
     }
 }

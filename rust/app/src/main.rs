@@ -324,10 +324,29 @@ fn run_probe(options: &Options) {
     println!("轮询间隔: {} ms", options.interval_ms);
     println!("监听中，按 Ctrl+C 退出……");
 
+    // 隐私配置与 GUI 一致：从数据库 app_settings 读取，缺失或损坏时回退默认值。
+    let stored_privacy = match db.get_app_setting(crate::session::PRIVACY_SETTING_KEY) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("[privacy] 读取隐私配置失败，已回退默认设置: {err}");
+            None
+        }
+    };
+    let privacy = stored_privacy
+        .and_then(|raw| match pyclip_core::PrivacyConfig::from_json(&raw) {
+            Ok(config) => Some(config),
+            Err(err) => {
+                eprintln!("[privacy] 隐私配置解析失败，已回退默认设置: {err}");
+                None
+            }
+        })
+        .unwrap_or_default();
+
     let mut monitor = ClipboardMonitor::new(
         Arc::new(Mutex::new(db)),
         Duration::from_millis(options.interval_ms),
-    );
+    )
+    .with_privacy_config(privacy);
 
     if let Err(err) = monitor.start_with_handler(|capture| {
         let preview: String = capture.preview.chars().take(60).collect();

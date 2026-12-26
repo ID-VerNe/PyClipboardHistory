@@ -6,21 +6,26 @@
 use std::sync::OnceLock;
 
 use arboard::Clipboard;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::core::w;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::core::{PWSTR, w};
 
 use super::super::files::{
     CF_HDROP_FORMAT, DROPEFFECT_COPY, encode_dropfiles_utf16, parse_dropfiles_bytes,
 };
-use super::super::privacy::{PrivacyMarkers, parse_dword};
-use super::{CapturePayload, ClipboardReader};
+use super::super::privacy::{PrivacyMarkers, extract_executable_name, parse_dword};
+use super::{CapturePayload, CapturedItem, ClipboardReader};
 
 /// 判断是否需要读取剪贴板：序号变化（或首次读取）才读取。
 ///
@@ -204,18 +209,7 @@ fn read_clipboard_files() -> Option<Vec<String>> {
     parsed
 }
 
-/// 打开剪贴板并读取标准隐私格式标记；若剪贴板正被其他进程占用则返回 `None`。
-fn inspect_privacy_markers(ids: &PrivacyFormatIds) -> Option<PrivacyMarkers> {
-    let _guard = OpenClipboardGuard::open()?;
-    Some(PrivacyMarkers {
-        exclude_from_monitor: is_format_available(ids.exclude_from_monitor),
-        clipboard_viewer_ignore: is_format_available(ids.clipboard_viewer_ignore),
-        can_include_in_history: read_clipboard_dword(ids.can_include_in_history),
-        can_upload_to_cloud: read_clipboard_dword(ids.can_upload_to_cloud),
-    })
-}
-
-/// 打开剪贴板，在检查隐私标记通过后优先尝试读取 `CF_HDROP` 文件列表。
+/// 打开剪贴板，读取标准隐私格式标记与 `CF_HDROP` 文件列表（由调用方决定是否按标记跳过）。
 fn inspect_privacy_and_files(
     ids: &PrivacyFormatIds,
 ) -> Option<(PrivacyMarkers, Option<Vec<String>>)> {
@@ -226,12 +220,63 @@ fn inspect_privacy_and_files(
         can_include_in_history: read_clipboard_dword(ids.can_include_in_history),
         can_upload_to_cloud: read_clipboard_dword(ids.can_upload_to_cloud),
     };
-    let files = if markers.should_skip() {
-        None
-    } else {
-        read_clipboard_files()
-    };
+    let files = read_clipboard_files();
     Some((markers, files))
+}
+
+/// RAII 进程句柄守卫，保证离开作用域时总是调用 `CloseHandle`。
+struct ProcessHandleGuard(HANDLE);
+
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: 仅在 `OpenProcess` 成功返回有效句柄后构造本守卫并释放一次。
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// 通过 `GetClipboardOwner`（无所有者时回退 `GetForegroundWindow`）解析来源进程的可执行文件名。
+///
+/// 若 `OpenProcess` 被拒绝（例如提权进程）或查询失败，静默返回 `None`（fail-open），绝不阻塞轮询线程。
+fn resolve_source_process_name() -> Option<String> {
+    // SAFETY: `GetClipboardOwner` 与 `GetForegroundWindow` 无指针参数。
+    let hwnd: HWND = unsafe { GetClipboardOwner() }
+        .ok()
+        .filter(|hwnd| !hwnd.0.is_null())
+        .or_else(|| {
+            let fg = unsafe { GetForegroundWindow() };
+            (!fg.0.is_null()).then_some(fg)
+        })?;
+
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` 已校验非空，`pid` 为有效可写栈变量。
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+
+    // 使用最小权限 `PROCESS_QUERY_LIMITED_INFORMATION`；若权限不足（如提权进程）直接 fail-open。
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = ProcessHandleGuard(handle);
+
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    // SAFETY: `buffer` 有效且长度由 `len` 指明，调用成功后 `len` 为写入的 UTF-16 字符数（不含 NUL）。
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+
+    let written = (len as usize).min(buffer.len());
+    if written == 0 {
+        return None;
+    }
+    let full_path = String::from_utf16_lossy(&buffer[..written]);
+    extract_executable_name(&full_path)
 }
 
 /// 基于剪贴板序号的 Windows 读取器。
@@ -240,6 +285,7 @@ pub struct WindowsClipboardReader {
     last_sequence: Option<u32>,
     last_error_sequence: Option<u32>,
     privacy_formats: &'static PrivacyFormatIds,
+    filter_privacy_formats: bool,
 }
 
 impl WindowsClipboardReader {
@@ -250,6 +296,7 @@ impl WindowsClipboardReader {
             last_sequence: None,
             last_error_sequence: None,
             privacy_formats: PrivacyFormatIds::get(),
+            filter_privacy_formats: true,
         }
     }
 
@@ -276,14 +323,30 @@ impl Default for WindowsClipboardReader {
 
 impl ClipboardReader for WindowsClipboardReader {
     fn read(&mut self) -> Option<String> {
-        let sequence = self.next_capturable_sequence()?;
-        self.try_read_text(sequence)
+        self.read_with_source().map(|(text, _)| text)
     }
 
     fn read_capture(&mut self) -> Option<CapturePayload> {
-        let (sequence, files) = self.next_capturable_sequence_and_files()?;
+        self.read_capture_with_source().map(|item| item.payload)
+    }
+
+    fn set_filter_privacy_formats(&mut self, enabled: bool) {
+        self.filter_privacy_formats = enabled;
+    }
+
+    fn read_with_source(&mut self) -> Option<(String, Option<String>)> {
+        let (sequence, _, source_process) = self.next_capturable()?;
+        let text = self.try_read_text(sequence)?;
+        Some((text, source_process))
+    }
+
+    fn read_capture_with_source(&mut self) -> Option<CapturedItem> {
+        let (sequence, files, source_process) = self.next_capturable()?;
         if let Some(paths) = files {
-            return Some(CapturePayload::Files(paths));
+            return Some(CapturedItem {
+                payload: CapturePayload::Files(paths),
+                source_process,
+            });
         }
 
         // 图片优先：arboard 在 Windows 会依次尝试 CF_PNG、CF_DIBV5；
@@ -293,7 +356,7 @@ impl ClipboardReader for WindowsClipboardReader {
             clipboard.get_image()
         };
 
-        match image {
+        let payload = match image {
             Ok(image) if !image.bytes.is_empty() => Some(CapturePayload::Image {
                 width: image.width as u32,
                 height: image.height as u32,
@@ -310,7 +373,12 @@ impl ClipboardReader for WindowsClipboardReader {
                 }
                 self.try_read_text(sequence).map(CapturePayload::Text)
             }
-        }
+        }?;
+
+        Some(CapturedItem {
+            payload,
+            source_process,
+        })
     }
 
     fn skip_current(&mut self) -> Option<CapturePayload> {
@@ -322,38 +390,25 @@ impl ClipboardReader for WindowsClipboardReader {
 }
 
 impl WindowsClipboardReader {
-    /// 序号变化且不带隐私跳过标记时返回当前序号及可选的 `CF_HDROP` 文件列表。
-    fn next_capturable_sequence_and_files(&mut self) -> Option<(u32, Option<Vec<String>>)> {
-        // SAFETY: 该函数无参数、不涉及指针，仅查询当前窗口站的剪贴板序号。
-        let current = unsafe { GetClipboardSequenceNumber() };
-        if !should_read(self.last_sequence, current) {
-            return None;
-        }
-        let (markers, files) = inspect_privacy_and_files(self.privacy_formats)?;
-        self.last_sequence = Some(current);
-        if markers.should_skip() {
-            return None;
-        }
-        Some((current, files))
-    }
-
-    /// 序号变化且不带隐私跳过标记时返回当前序号。
+    /// 序号变化时打开剪贴板，返回序号、`CF_HDROP` 文件列表与来源进程名。
     ///
-    /// - 若 `OpenClipboard` 因其他进程占用失败，本 tick 安全跳过且不刷日志；
-    /// - 若检测到隐私格式，同样更新 `last_sequence` 后返回 `None`，后续 tick 不再重复检查。
-    fn next_capturable_sequence(&mut self) -> Option<u32> {
+    /// - 只在序号变化时读取；即使本次因隐私标记或读取失败跳过，同一序号也不会重复处理。
+    /// - 开启隐私格式过滤时，带标准隐私标记的内容直接跳过。
+    /// - 来源进程解析失败（例如提权进程）时返回 `None`（fail-open），不阻塞轮询。
+    fn next_capturable(&mut self) -> Option<(u32, Option<Vec<String>>, Option<String>)> {
         // SAFETY: 该函数无参数、不涉及指针，仅查询当前窗口站的剪贴板序号。
         let current = unsafe { GetClipboardSequenceNumber() };
         if !should_read(self.last_sequence, current) {
             return None;
         }
-        let markers = inspect_privacy_markers(self.privacy_formats)?;
+        let source_process = resolve_source_process_name();
+        let (markers, files) = inspect_privacy_and_files(self.privacy_formats)?;
         // 先记账再判定：即使本次因隐私格式跳过或后续读取失败，同一序号也不会被反复重试。
         self.last_sequence = Some(current);
-        if markers.should_skip() {
+        if self.filter_privacy_formats && markers.should_skip() {
             return None;
         }
-        Some(current)
+        Some((current, files, source_process))
     }
 
     /// 读取文本；空文本返回 `None`。

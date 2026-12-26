@@ -18,6 +18,15 @@ pub enum CapturePayload {
     Files(Vec<String>),
 }
 
+/// 一次剪贴板读取的完整结果（负载 + 可选来源进程可执行文件名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedItem {
+    /// 捕获到的文本或图片负载。
+    pub payload: CapturePayload,
+    /// 复制来源进程的可执行文件名（如 `keepass.exe`）；无法获取时为 `None`。
+    pub source_process: Option<String>,
+}
+
 /// 剪贴板读取器：每个 tick 调用一次。
 pub trait ClipboardReader {
     /// 读取当前剪贴板文本；本 tick 无新内容时返回 `None`。
@@ -28,6 +37,22 @@ pub trait ClipboardReader {
     /// 默认实现退化为文本读取，保证仅实现 `read` 的测试 reader 继续可用。
     fn read_capture(&mut self) -> Option<CapturePayload> {
         self.read().map(CapturePayload::Text)
+    }
+
+    /// 设置是否跳过 Windows 标准隐私剪贴板格式；非 Windows 或测试 reader 默认忽略。
+    fn set_filter_privacy_formats(&mut self, _enabled: bool) {}
+
+    /// 读取当前剪贴板文本及其来源进程名。
+    fn read_with_source(&mut self) -> Option<(String, Option<String>)> {
+        self.read().map(|text| (text, None))
+    }
+
+    /// 读取当前剪贴板内容（图片优先）及其来源进程名。
+    fn read_capture_with_source(&mut self) -> Option<CapturedItem> {
+        self.read_capture().map(|payload| CapturedItem {
+            payload,
+            source_process: None,
+        })
     }
 
     /// 推进读取器状态以跳过当前剪贴板内容（例如暂停后恢复监听时）。

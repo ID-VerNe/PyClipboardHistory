@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Stroke, Vec2, pos2};
 use pyclip_core::{
-    CaptureEvent, ClearMode, ExistingPathsSplit, HistoryEntry, RetentionPolicy, StorageStats,
-    file_display_name, parse_file_paths, partition_existing_paths,
+    CaptureEvent, ClearMode, ExistingPathsSplit, HistoryEntry, PrivacyConfig, RetentionPolicy,
+    StorageStats, file_display_name, parse_file_paths, partition_existing_paths,
 };
 
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
@@ -375,6 +375,12 @@ pub struct PyClipApp {
     autostart_state: system::AutostartState,
     /// 开机自启状态读取/写入失败时的内联错误提示。
     autostart_error: Option<String>,
+    /// 当前生效的隐私配置（隐私格式过滤 + 按应用排除列表）。
+    privacy_config: PrivacyConfig,
+    /// 隐私配置保存失败时的内联错误提示。
+    privacy_error: Option<String>,
+    /// 隐私设置中待添加的排除规则输入框内容。
+    privacy_new_pattern: String,
     pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
@@ -463,6 +469,9 @@ impl PyClipApp {
             hotkey_status: None,
             autostart_state: system::AutostartState::default(),
             autostart_error: None,
+            privacy_config: PrivacyConfig::default(),
+            privacy_error: None,
+            privacy_new_pattern: String::new(),
             pending_delete: None,
             system: Some(system::SystemIntegration::install(&cc.egui_ctx, None)),
             updater: {
@@ -528,6 +537,8 @@ impl PyClipApp {
                     ctx.clone(),
                 ));
                 session.set_paused(self.capture_paused);
+                self.privacy_config = session.privacy_config().clone();
+                self.privacy_error = None;
                 self.session = Some(session);
                 self.list = ListState::new();
                 self.query.clear();
@@ -1093,6 +1104,23 @@ impl PyClipApp {
                 self.set_notice(format!("更新开机自启失败：{err}"));
                 // 失败后重新读取真实状态，避免复选框显示与系统不一致。
                 self.refresh_autostart_state();
+            }
+        }
+    }
+
+    /// 保存隐私配置到数据库并立即热更新监听器。
+    fn persist_privacy_config(&mut self) {
+        self.privacy_error = None;
+        let config = self.privacy_config.clone();
+        let result = match self.session.as_mut() {
+            Some(session) => session.save_privacy_config(config),
+            None => Err("数据库尚未打开".to_owned()),
+        };
+        match result {
+            Ok(()) => self.set_info_notice("隐私设置已保存并即时生效"),
+            Err(err) => {
+                eprintln!("[privacy] 保存隐私设置失败: {err}");
+                self.privacy_error = Some(format!("保存隐私设置失败：{err}"));
             }
         }
     }
@@ -2432,6 +2460,7 @@ impl PyClipApp {
         ui.add_space(6.0);
 
         let mut hotkey_action: Option<HotkeyPanelAction> = None;
+        let mut privacy_action: Option<PrivacyPanelAction> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("settings-scroll")
@@ -2658,6 +2687,16 @@ impl PyClipApp {
                         autostart_error: self.autostart_error.as_deref(),
                     },
                 );
+                ui.add_space(10.0);
+
+                // 5. 隐私与排除卡片。
+                privacy_action = render_privacy_card(
+                    ui,
+                    palette,
+                    &self.privacy_config,
+                    &mut self.privacy_new_pattern,
+                    self.privacy_error.as_deref(),
+                );
             });
 
         match hotkey_action {
@@ -2672,6 +2711,30 @@ impl PyClipApp {
             }
             Some(HotkeyPanelAction::ToggleAutostart(enabled)) => {
                 self.set_launch_at_startup(enabled);
+            }
+            None => {}
+        }
+
+        match privacy_action {
+            Some(PrivacyPanelAction::SetFilter(enabled)) => {
+                self.privacy_config.filter_privacy_formats = enabled;
+                self.persist_privacy_config();
+            }
+            Some(PrivacyPanelAction::AddPattern(pattern)) => {
+                if self.privacy_config.add_excluded_process(&pattern) {
+                    self.privacy_new_pattern.clear();
+                    self.persist_privacy_config();
+                } else {
+                    self.privacy_error = Some("该规则为空或已存在于列表中".to_owned());
+                }
+            }
+            Some(PrivacyPanelAction::RemovePattern(index)) => {
+                self.privacy_config.remove_excluded_process(index);
+                self.persist_privacy_config();
+            }
+            Some(PrivacyPanelAction::ResetDefaults) => {
+                self.privacy_config.reset_default_excluded_processes();
+                self.persist_privacy_config();
             }
             None => {}
         }
@@ -4150,6 +4213,173 @@ fn render_tiered_clear_panel(
     action
 }
 
+/// 设置页「隐私与排除」分区的交互动作（绘制阶段只记录，绘制结束后统一处理）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrivacyPanelAction {
+    SetFilter(bool),
+    AddPattern(String),
+    RemovePattern(usize),
+    ResetDefaults,
+}
+
+/// 渲染设置页的「隐私与排除」卡片：隐私格式过滤开关与按应用排除列表。
+fn render_privacy_card(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    config: &PrivacyConfig,
+    new_pattern: &mut String,
+    error: Option<&str>,
+) -> Option<PrivacyPanelAction> {
+    let mut action = None;
+
+    egui::Frame::NONE
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(10.0)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("隐私与排除")
+                    .size(13.0)
+                    .strong()
+                    .color(palette.text),
+            );
+            ui.add_space(6.0);
+
+            let mut filter_enabled = config.filter_privacy_formats;
+            if ui
+                .checkbox(
+                    &mut filter_enabled,
+                    RichText::new("忽略带 Windows 隐私标记的内容（密码管理器推荐开启）")
+                        .size(12.0)
+                        .color(palette.text),
+                )
+                .changed()
+            {
+                action = Some(PrivacyPanelAction::SetFilter(filter_enabled));
+            }
+            ui.label(
+                RichText::new(
+                    "带 ExcludeClipboardContentFromMonitorProcessing / Clipboard Viewer Ignore \
+                     或 CanIncludeInClipboardHistory=0 的内容不会被记录。",
+                )
+                .size(10.5)
+                .color(palette.muted),
+            );
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "来源进程识别为尽力而为：以管理员身份运行的程序可能无法识别（此时内容会被记录）。",
+                )
+                .size(10.5)
+                .color(palette.warning_text),
+            );
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("排除的应用（{}）", config.excluded_processes.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, "恢复默认", palette, palette.muted).clicked() {
+                        action = Some(PrivacyPanelAction::ResetDefaults);
+                    }
+                });
+            });
+            ui.label(
+                RichText::new("支持大小写不敏感的可执行文件名与 * 通配符，例如 keepass.exe、vault*。")
+                    .size(10.5)
+                    .color(palette.muted),
+            );
+
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(palette.field)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(8.0)
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if config.excluded_processes.is_empty() {
+                        ui.label(
+                            RichText::new("（空：不排除任何应用）")
+                                .size(11.0)
+                                .color(palette.muted),
+                        );
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("privacy_excluded_processes")
+                        .max_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (index, pattern) in config.excluded_processes.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(pattern).size(11.5).color(palette.text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if action_button(ui, "删除", palette, palette.muted)
+                                                .clicked()
+                                            {
+                                                action = Some(PrivacyPanelAction::RemovePattern(
+                                                    index,
+                                                ));
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(new_pattern)
+                        .hint_text("例如 onepassword.exe 或 vault*")
+                        .desired_width((ui.available_width() - 64.0).max(80.0)),
+                );
+                let submitted = response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if action_button(ui, "添加", palette, palette.accent).clicked() || submitted {
+                    let pattern = new_pattern.trim().to_owned();
+                    if !pattern.is_empty() {
+                        action = Some(PrivacyPanelAction::AddPattern(pattern));
+                    }
+                }
+            });
+
+            if let Some(err) = error {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(palette.warning_bg)
+                    .stroke(Stroke::new(1.0, palette.warning_text))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).size(11.0).color(palette.warning_text));
+                    });
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("「暂停采集」为会话内状态，通过托盘 Pause capture 切换，不会写入配置。")
+                    .size(10.5)
+                    .color(palette.muted),
+            );
+        });
+
+    action
+}
+
 /// 设置页「快捷键与启动」分区的交互动作（绘制阶段只记录，绘制结束后统一处理）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyPanelAction {
@@ -5529,6 +5759,9 @@ mod tests {
             hotkey_status: None,
             autostart_state: crate::system::AutostartState::default(),
             autostart_error: None,
+            privacy_config: pyclip_core::PrivacyConfig::default(),
+            privacy_error: None,
+            privacy_new_pattern: String::new(),
             pending_delete: None,
             system: None,
             updater: crate::updater::Updater::in_memory(),
@@ -7295,5 +7528,49 @@ mod tests {
             assert!(action.is_none());
         });
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn privacy_card_renders_defaults_and_reports_no_action() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let config = pyclip_core::PrivacyConfig::default();
+        let mut new_pattern = String::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            ui.set_width(388.0);
+            let action = super::render_privacy_card(ui, &palette, &config, &mut new_pattern, None);
+            assert!(action.is_none());
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn privacy_config_edits_apply_to_memory_and_validate_patterns() {
+        let mut app = test_app(None);
+        // 无会话时保存会失败，但内存中的配置仍应先变更并给出内联错误。
+        app.privacy_config.add_excluded_process("vault*");
+        assert!(app.privacy_config.is_process_excluded("Vault.exe"));
+        assert!(!app.privacy_config.add_excluded_process("VAULT*"));
+        assert!(!app.privacy_config.add_excluded_process("  "));
+
+        app.privacy_config.remove_excluded_process(0);
+        app.privacy_config.reset_default_excluded_processes();
+        assert!(
+            app.privacy_config.is_process_excluded("1password.exe"),
+            "恢复默认应包含常见密码管理器"
+        );
+
+        app.persist_privacy_config();
+        assert!(
+            app.privacy_error
+                .as_deref()
+                .is_some_and(|err| err.contains("数据库尚未打开")),
+            "无会话时必须给出明确保存失败提示: {:?}",
+            app.privacy_error
+        );
     }
 }

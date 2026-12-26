@@ -201,6 +201,12 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
 - 开机自启：设置页开关；开启写入当前用户注册表 `HKCU\...\Run`（无需管理员），关闭时同时
   删除 Run 项与安装器计划任务（任务删除失败会明确报错）。显示状态取「计划任务或 Run 项
   任一生效」，因此安装版默认显示为已开启。
+- 隐私与排除：设置页可关闭 Windows 隐私格式过滤（`ExcludeClipboardContentFromMonitorProcessing`、
+  `Clipboard Viewer Ignore`、`CanIncludeInClipboardHistory=0`、`CanUploadToCloudClipboard=0`），
+  并维护按应用排除列表（大小写不敏感，支持 `*` 通配符，预置常见密码管理器）。
+  来源进程识别为尽力而为：以管理员身份运行的程序可能无法识别（此时内容会被记录）。
+  配置以 JSON 存于 `app_settings`（`privacy.config`），修改即时生效且跨重启保留；
+  「暂停采集」仍是会话内状态，不持久化。
 - 单实例：Windows 命名互斥量，第二实例唤起首实例窗口后以 0 退出；
   与 `--db` 无关；`--probe` 不参与单实例。
 - 退出清理（WM_CLOSE / Alt+F4 / 托盘 Quit）：停剪贴板监听 → 关闭查询线程 →

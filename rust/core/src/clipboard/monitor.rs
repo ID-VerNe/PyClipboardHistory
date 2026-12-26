@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::db::Db;
 use crate::image::{ImageError, ImageStore, finalize_image, prepare_image};
 
 use super::files::{FilesCapture, files_hash, files_preview, normalize_file_paths};
+use super::privacy::PrivacyConfig;
 use super::reader::{CapturePayload, ClipboardReader, default_reader};
 use super::{CaptureEvent, text_hash, text_preview};
 
@@ -71,6 +72,7 @@ pub struct ClipboardMonitor {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     resync_needed: Arc<AtomicBool>,
+    privacy: Arc<RwLock<PrivacyConfig>>,
     images: Option<ImageStore>,
     handle: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
@@ -85,6 +87,7 @@ impl ClipboardMonitor {
             stop: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             resync_needed: Arc::new(AtomicBool::new(false)),
+            privacy: Arc::new(RwLock::new(PrivacyConfig::default())),
             images: None,
             handle: None,
             worker: None,
@@ -95,6 +98,23 @@ impl ClipboardMonitor {
     pub fn with_images(mut self, images: ImageStore) -> Self {
         self.images = Some(images);
         self
+    }
+
+    /// 传入初始隐私配置（隐私格式开关与排除进程列表；暂停状态始终独立管理）。
+    pub fn with_privacy_config(self, config: PrivacyConfig) -> Self {
+        *self
+            .privacy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        self
+    }
+
+    /// 在运行期间热更新隐私配置（线程安全，无需重启监听线程；不影响暂停状态）。
+    pub fn update_privacy_config(&self, config: PrivacyConfig) {
+        *self
+            .privacy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
     }
 
     /// 设置暂停状态（线程安全）。
@@ -210,6 +230,7 @@ impl ClipboardMonitor {
         let stop = Arc::clone(&self.stop);
         let paused = Arc::clone(&self.paused);
         let resync_needed = Arc::clone(&self.resync_needed);
+        let privacy = Arc::clone(&self.privacy);
         let db = Arc::clone(&self.db);
         let interval = self.interval;
 
@@ -274,36 +295,51 @@ impl ClipboardMonitor {
                         continue;
                     }
 
+                    let filter_privacy_formats = privacy
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .filter_privacy_formats;
+                    reader.set_filter_privacy_formats(filter_privacy_formats);
+
                     if capture_images {
-                        match reader.read_capture() {
-                            Some(CapturePayload::Image {
-                                width,
-                                height,
-                                rgba,
-                            }) => {
-                                let signature = (width, height, rgba.len());
-                                // 与 Electron 一致的快路径：尺寸+字节长度相同则跳过。
-                                if last_image != Some(signature) {
-                                    last_image = Some(signature);
-                                    if let Some(tx) = &job_tx {
-                                        let _ = tx.send(ImageJob {
-                                            width,
-                                            height,
-                                            rgba,
-                                        });
+                        if let Some(captured) = reader.read_capture_with_source() {
+                            if is_source_excluded(&privacy, captured.source_process.as_deref()) {
+                                thread::sleep(interval);
+                                continue;
+                            }
+                            match captured.payload {
+                                CapturePayload::Image {
+                                    width,
+                                    height,
+                                    rgba,
+                                } => {
+                                    let signature = (width, height, rgba.len());
+                                    // 与 Electron 一致的快路径：尺寸+字节长度相同则跳过。
+                                    if last_image != Some(signature) {
+                                        last_image = Some(signature);
+                                        if let Some(tx) = &job_tx {
+                                            let _ = tx.send(ImageJob {
+                                                width,
+                                                height,
+                                                rgba,
+                                            });
+                                        }
                                     }
                                 }
+                                CapturePayload::Text(text) => {
+                                    handle_text(&db, &on_capture, &mut last_hash, text);
+                                }
+                                CapturePayload::Files(paths) => {
+                                    handle_files(&db, &on_capture, &mut last_hash, paths);
+                                }
                             }
-                            Some(CapturePayload::Text(text)) => {
-                                handle_text(&db, &on_capture, &mut last_hash, text);
-                            }
-                            Some(CapturePayload::Files(paths)) => {
-                                handle_files(&db, &on_capture, &mut last_hash, paths);
-                            }
-                            None => {}
                         }
-                    } else if let Some(text) = reader.read().filter(|text| !text.is_empty()) {
-                        handle_text(&db, &on_capture, &mut last_hash, text);
+                    } else if let Some((text, source_process)) = reader.read_with_source() {
+                        if !text.is_empty()
+                            && !is_source_excluded(&privacy, source_process.as_deref())
+                        {
+                            handle_text(&db, &on_capture, &mut last_hash, text);
+                        }
                     }
 
                     thread::sleep(interval);
@@ -345,6 +381,17 @@ impl Drop for ClipboardMonitor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// 判断来源进程是否命中当前排除规则；来源进程未知时按 fail-open 允许捕获。
+fn is_source_excluded(privacy: &Arc<RwLock<PrivacyConfig>>, source_process: Option<&str>) -> bool {
+    let Some(process_name) = source_process else {
+        return false;
+    };
+    privacy
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_process_excluded(process_name)
 }
 
 /// 恢复监听时推进读取器状态：同步内存去重签名但不写入数据库、不触发回调。
