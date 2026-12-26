@@ -53,5 +53,39 @@ pub fn text_preview(text: &str) -> String {
     text.chars().take(200).collect()
 }
 
+/// 统计文本的逻辑行数：同时兼容 `\r\n`、`\n` 与单独的 `\r`，末尾单个换行不额外计一行。
+pub fn count_lines(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut lines = 1usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if next < bytes.len() {
+                    lines += 1;
+                }
+                i = next;
+            }
+            b'\n' => {
+                let next = i + 1;
+                if next < bytes.len() {
+                    lines += 1;
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests;

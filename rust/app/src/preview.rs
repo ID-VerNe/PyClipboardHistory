@@ -281,38 +281,32 @@ impl TextPreviewContent {
     }
 }
 
-/// 统计文本的逻辑行数：同时兼容 `\r\n`、`\n` 与单独的 `\r`，末尾单个换行不额外计一行。
-pub fn count_lines(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return 0;
+pub use pyclip_core::count_lines;
+
+/// 判断轻量摘要卡片在悬停时是否需要展开文本预览浮层（无需读取完整 `content`）。
+pub fn should_show_text_preview_for_summary(
+    preview: &str,
+    line_count: Option<usize>,
+    char_count: Option<usize>,
+    single_line_width: f32,
+    available_width: f32,
+) -> bool {
+    if preview.is_empty() && char_count.unwrap_or(0) == 0 {
+        return false;
     }
-    let mut lines = 1usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                if next < bytes.len() {
-                    lines += 1;
-                }
-                i = next;
-            }
-            b'\n' => {
-                let next = i + 1;
-                if next < bytes.len() {
-                    lines += 1;
-                }
-                i = next;
-            }
-            _ => i += 1,
-        }
+    if line_count.is_some_and(|n| n > 1) {
+        return true;
     }
-    lines
+    if char_count.is_some_and(|n| n > INLINE_PREVIEW_MAX_CHARS) {
+        return true;
+    }
+    if preview
+        .chars()
+        .any(|ch| ch == '\n' || ch == '\r' || ch == '\t')
+    {
+        return true;
+    }
+    single_line_width > available_width
 }
 
 /// 判断文本/文件卡片在悬停时是否需要展开文本预览浮层。

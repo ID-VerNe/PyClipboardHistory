@@ -5,14 +5,15 @@
 //! - 剪贴板捕获通过 mpsc + `request_repaint` 增量刷新列表；
 //! - 列表使用 `ScrollArea::show_rows` 虚拟化，仅渲染可视行。
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Stroke, Vec2, pos2};
 use pyclip_core::{
-    CaptureEvent, ClearMode, ExistingPathsSplit, HistoryEntry, PrivacyConfig, RetentionPolicy,
-    StorageStats, file_display_name, parse_file_paths, partition_existing_paths,
+    CaptureEvent, ClearMode, HistoryEntrySummary, PrivacyConfig, RetentionPolicy, StorageStats,
+    file_display_name,
 };
 
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
@@ -22,10 +23,11 @@ use crate::list::{Filter, ListState, RowAction, should_trigger_fuzzy};
 use crate::platform;
 use crate::preview::{
     HoverOutcome, HoverState, PreviewCache, PreviewState, TEXT_PREVIEW_MAX_CHARS,
-    TEXT_PREVIEW_MAX_LINES, TextPreviewContent, count_lines, format_files_preview,
-    format_text_preview, panel_layout, should_show_text_preview, text_panel_layout,
+    TEXT_PREVIEW_MAX_LINES, TextPreviewContent, format_files_preview, format_text_preview,
+    panel_layout, should_show_text_preview_for_summary, text_panel_layout,
     text_panel_max_content_width,
 };
+use crate::restore::{RestoreJob, RestoreOutcome, RestorePayload, RestoreResult, RestoreWorker};
 use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::system::{self, SystemAction};
 use crate::theme;
@@ -177,10 +179,17 @@ struct Notice {
     action: Option<NoticeAction>,
 }
 
+/// 文本/文件悬停预览的异步加载状态。
+enum HoverTextState {
+    Loading,
+    Ready(TextPreviewContent),
+    Failed,
+}
+
 /// 待提交的延迟删除记录：5 秒窗口内保留原条目与索引，期间不触碰数据库与磁盘文件。
 #[derive(Debug, Clone)]
 struct PendingDelete {
-    entry: HistoryEntry,
+    entry: HistoryEntrySummary,
     index: usize,
     until: Instant,
 }
@@ -303,10 +312,12 @@ pub struct PyClipApp {
     preview: Option<PreviewCache>,
     /// 悬停预览状态机：停留超过延迟才展开，离开卡片立即收起。
     hover_preview: HoverState,
-    /// 当前活跃悬停文本条目的格式化缓存（条目 id 与格式化正文），避免超大文本每帧重算。
-    text_preview_cache: Option<(i64, TextPreviewContent)>,
-    /// 非图片条目的总行数缓存（按条目 id，内容不可变），避免每帧全量扫描大文本。
-    line_counts: HashMap<i64, usize>,
+    /// 当前活跃悬停文本/文件条目的按需加载与格式化缓存。
+    text_preview_cache: Option<(i64, HoverTextState)>,
+    /// 后台图片/文件剪贴板回贴工作线程（单通道 latest-wins）。
+    restore_worker: Option<RestoreWorker>,
+    /// 回贴代次：每次新的回贴请求、隐藏窗口或关闭会话递增，用于丢弃过期异步结果。
+    restore_generation: Arc<AtomicU64>,
     db_open_error: Option<String>,
     list: ListState,
     /// 搜索框实时文本；防抖后才写入 `list.query`。
@@ -427,7 +438,8 @@ impl PyClipApp {
             preview: None,
             hover_preview: HoverState::default(),
             text_preview_cache: None,
-            line_counts: HashMap::new(),
+            restore_worker: None,
+            restore_generation: Arc::new(AtomicU64::new(0)),
             db_open_error: None,
             list: ListState::new(),
             query: String::new(),
@@ -504,17 +516,26 @@ impl PyClipApp {
         app
     }
 
+    fn bump_restore_generation(&self) -> u64 {
+        self.restore_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn current_restore_generation(&self) -> u64 {
+        self.restore_generation.load(Ordering::Acquire)
+    }
+
     /// 打开（或重新打开）数据库并启动后台会话。
     fn try_open_db(&mut self, ctx: &egui::Context) {
         // 先提交旧会话中尚未落盘的延迟删除，再释放旧会话。
         self.commit_pending_delete(false);
+        self.bump_restore_generation();
         // 先释放旧会话（停止监听与查询线程），再重新打开。
+        self.restore_worker = None;
         self.session = None;
         self.thumbnails = None;
         self.preview = None;
         self.hover_preview = HoverState::default();
         self.text_preview_cache = None;
-        self.line_counts.clear();
         self.editor = None;
         self.db_open_error = None;
 
@@ -534,6 +555,12 @@ impl PyClipApp {
                 ));
                 self.preview = Some(PreviewCache::new(
                     session.image_store().clone(),
+                    ctx.clone(),
+                ));
+                self.restore_worker = Some(RestoreWorker::new(
+                    session.image_store().clone(),
+                    session.db_handle(),
+                    Arc::clone(&self.restore_generation),
                     ctx.clone(),
                 ));
                 session.set_paused(self.capture_paused);
@@ -564,7 +591,6 @@ impl PyClipApp {
         // 列表内容即将整体更换，悬停预览的旧状态不再有效。
         self.hover_preview = HoverState::default();
         self.text_preview_cache = None;
-        self.line_counts.clear();
         let (generation, filter, query) = self.list.begin_first();
         self.scroll_to_top = true;
 
@@ -796,6 +822,40 @@ impl PyClipApp {
                     }
                 }
             }
+            AppEvent::HoverContentLoaded { id, result } => {
+                if matches!(
+                    &self.text_preview_cache,
+                    Some((cached_id, HoverTextState::Loading)) if *cached_id == id
+                ) {
+                    let is_files = self
+                        .list
+                        .entries
+                        .iter()
+                        .find(|entry| entry.id == id)
+                        .is_some_and(|entry| entry.data_type == "FILES");
+                    match result {
+                        Ok(Some(raw)) if !raw.is_empty() => {
+                            let formatted = if is_files {
+                                format_files_preview(
+                                    &raw,
+                                    TEXT_PREVIEW_MAX_CHARS,
+                                    TEXT_PREVIEW_MAX_LINES,
+                                )
+                            } else {
+                                format_text_preview(
+                                    &raw,
+                                    TEXT_PREVIEW_MAX_CHARS,
+                                    TEXT_PREVIEW_MAX_LINES,
+                                )
+                            };
+                            self.text_preview_cache = Some((id, HoverTextState::Ready(formatted)));
+                        }
+                        _ => {
+                            self.text_preview_cache = Some((id, HoverTextState::Failed));
+                        }
+                    }
+                }
+            }
             AppEvent::Captured(event) => {
                 let (id, kind) = match &event {
                     CaptureEvent::Text(capture) => (capture.id, "文本"),
@@ -869,9 +929,8 @@ impl PyClipApp {
         println!("[list] 窗口重新显示：已重置搜索/筛选并刷新第一页");
     }
 
-    /// 使指定条目的行数缓存与文本悬停预览缓存失效（条目就地编辑后调用）。
+    /// 使指定条目的文本悬停预览缓存失效（条目就地编辑后调用）。
     fn invalidate_entry_caches(&mut self, id: i64) {
-        self.line_counts.remove(&id);
         if self
             .text_preview_cache
             .as_ref()
@@ -893,6 +952,21 @@ impl PyClipApp {
             return;
         };
         let is_text = entry.data_type == "TEXT";
+        let content = if is_text {
+            match self.session.as_ref() {
+                Some(session) => match session.get_entry_content(entry.id) {
+                    Ok(Some(full)) => full,
+                    Ok(None) => entry.preview.clone().unwrap_or_default(),
+                    Err(err) => {
+                        self.set_notice(format!("读取条目正文失败：{err}"));
+                        return;
+                    }
+                },
+                None => entry.preview.clone().unwrap_or_default(),
+            }
+        } else {
+            String::new()
+        };
         let focus = if is_text {
             requested_focus
         } else {
@@ -904,11 +978,7 @@ impl PyClipApp {
         self.editor = Some(ClipEditorState {
             entry_id: entry.id,
             data_type: entry.data_type,
-            content: if is_text {
-                entry.content
-            } else {
-                String::new()
-            },
+            content,
             note: entry.note.unwrap_or_default(),
             validation_error: None,
             saving: false,
@@ -1285,8 +1355,9 @@ impl PyClipApp {
         }
     }
 
-    /// 隐藏窗口前先提交任何待删除项，确保敏感条目不会滞留未删。
+    /// 隐藏窗口前先提交任何待删除项并作废进行中的异步回贴，确保敏感条目不会滞留未删。
     fn hide_window(&mut self, ctx: &egui::Context) {
+        self.bump_restore_generation();
         self.commit_pending_delete(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -1452,6 +1523,8 @@ impl PyClipApp {
             return;
         }
         self.shutdown_done = true;
+        self.bump_restore_generation();
+        self.restore_worker = None;
         // 在关闭查询线程前提交待删除项；`CloseSession` 会等待查询线程处理完队列再退出。
         self.commit_pending_delete(false);
         println!("[system] 开始退出清理（{reason}）");
@@ -1492,6 +1565,8 @@ impl PyClipApp {
         }
         self.session = None;
         self.thumbnails = None;
+        self.preview = None;
+        self.restore_worker = None;
         println!("[system] 退出清理完成");
     }
 
@@ -1849,17 +1924,27 @@ impl PyClipApp {
         else {
             return;
         };
+        let generation = self.bump_restore_generation();
         if entry.data_type == "IMAGE" {
-            self.paste_image(ctx, &entry, auto_paste);
+            self.dispatch_image_restore(&entry, generation, auto_paste);
             return;
         }
         if entry.data_type == "FILES" {
-            self.paste_files(ctx, &entry, auto_paste);
+            self.dispatch_files_restore(&entry, generation, auto_paste);
             return;
         }
-        match arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set_text(entry.content.clone()))
-        {
+        let text = match self.session.as_ref() {
+            Some(session) => match session.get_entry_content(entry.id) {
+                Ok(Some(content)) => content,
+                Ok(None) => entry.preview.clone().unwrap_or_default(),
+                Err(err) => {
+                    self.set_notice(format!("读取文本内容失败：{err}"));
+                    return;
+                }
+            },
+            None => entry.preview.clone().unwrap_or_default(),
+        };
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
             Ok(()) => self.finish_clipboard_write(ctx, entry.id, auto_paste),
             Err(err) => self.set_notice(format!("写入剪贴板失败：{err}")),
         }
@@ -1895,74 +1980,86 @@ impl PyClipApp {
         }
     }
 
-    /// 图片回贴：路径必须位于当前数据库的 images 目录内，读取原图后写入剪贴板。
-    fn paste_image(&mut self, ctx: &egui::Context, entry: &HistoryEntry, auto_paste: bool) {
-        let Some(session) = self.session.as_ref() else {
+    /// 派发后台图片回贴任务（不在 UI 线程解码原图或调用剪贴板 API）。
+    fn dispatch_image_restore(
+        &mut self,
+        entry: &HistoryEntrySummary,
+        generation: u64,
+        auto_paste: bool,
+    ) {
+        let Some(worker) = self.restore_worker.as_ref() else {
             self.set_notice("数据库尚未打开，无法回贴图片");
             return;
         };
-        let store = session.image_store();
-        let path = Path::new(&entry.content);
-        match store.decode_original_rgba(path) {
-            Ok((width, height, rgba)) => {
-                let image = arboard::ImageData {
-                    width: width as usize,
-                    height: height as usize,
-                    bytes: std::borrow::Cow::Owned(rgba),
-                };
-                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(image))
-                {
-                    Ok(()) => self.finish_clipboard_write(ctx, entry.id, auto_paste),
-                    Err(err) => self.set_notice(format!("写入剪贴板图片失败：{err}")),
-                }
+        let Some(path) = entry
+            .image_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+        else {
+            self.set_notice("读取原图失败：图片路径缺失");
+            return;
+        };
+        worker.submit(RestoreJob {
+            generation,
+            entry_id: entry.id,
+            auto_paste,
+            payload: RestorePayload::Image { path },
+        });
+    }
+
+    /// 派发后台文件回贴任务（路径存在性探测与剪贴板写入均在后台线程完成）。
+    fn dispatch_files_restore(
+        &mut self,
+        entry: &HistoryEntrySummary,
+        generation: u64,
+        auto_paste: bool,
+    ) {
+        let Some(worker) = self.restore_worker.as_ref() else {
+            self.set_notice("数据库尚未打开，无法回贴文件");
+            return;
+        };
+        worker.submit(RestoreJob {
+            generation,
+            entry_id: entry.id,
+            auto_paste,
+            payload: RestorePayload::Files {
+                entry_id: entry.id,
+                inline_content: None,
+            },
+        });
+    }
+
+    /// 排空后台回贴结果并应用最新代次。
+    fn poll_restore(&mut self, ctx: &egui::Context) {
+        let mut results = Vec::new();
+        if let Some(worker) = self.restore_worker.as_ref() {
+            while let Some(result) = worker.try_recv() {
+                results.push(result);
             }
-            Err(err) => self.set_notice(format!("读取原图失败：{err}")),
+        }
+        for result in results {
+            self.apply_restore_result(ctx, result);
         }
     }
 
-    /// 文件回贴：先检查每个路径是否仍存在；全部缺失时不修改剪贴板并提示，
-    /// 部分缺失时仅写入仍存在的路径并提示跳过数量，写入成功后走统一隐藏/自动粘贴流程。
-    fn paste_files(&mut self, ctx: &egui::Context, entry: &HistoryEntry, auto_paste: bool) {
-        let paths = parse_file_paths(&entry.content);
-        if paths.is_empty() {
-            self.set_notice("文件条目为空，无法写入剪贴板");
-            return;
+    /// 应用单条异步回贴结果；代次已过期时直接丢弃，不弹提示、不隐藏窗口、不自动粘贴。
+    fn apply_restore_result(&mut self, ctx: &egui::Context, result: RestoreResult) -> bool {
+        if result.generation != self.current_restore_generation() {
+            return false;
         }
-        let split = {
-            let paths_for_check = paths.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(partition_existing_paths(&paths_for_check));
-            });
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(split) => split,
-                Err(_) => {
-                    // UNC 或离线网络盘符的存在性检查可能阻塞数秒；超时后直接沿用全部路径，
-                    // 交由资源管理器在粘贴时判定有效性，避免冻结整个弹窗。
-                    ExistingPathsSplit {
-                        existing: paths,
-                        missing: Vec::new(),
-                    }
+        match result.outcome {
+            RestoreOutcome::Ok { info_notice } => {
+                if let Some(message) = info_notice {
+                    self.set_info_notice(message);
                 }
+                self.finish_clipboard_write(ctx, result.entry_id, result.auto_paste);
             }
-        };
-        if split.existing.is_empty() {
-            self.set_notice("原文件或文件夹已不存在，剪贴板未更改");
-            return;
-        }
-        match platform::write_files_to_clipboard(&split.existing) {
-            Ok(()) => {
-                if !split.missing.is_empty() {
-                    self.set_info_notice(format!(
-                        "已复制 {} 项，跳过 {} 个不存在的路径",
-                        split.existing.len(),
-                        split.missing.len()
-                    ));
-                }
-                self.finish_clipboard_write(ctx, entry.id, auto_paste);
+            RestoreOutcome::Err(err) => {
+                self.set_notice(err);
             }
-            Err(err) => self.set_notice(format!("写入剪贴板文件失败：{err}")),
         }
+        true
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -2906,7 +3003,6 @@ impl PyClipApp {
         let scroll_output = {
             let entries = &self.list.entries;
             let mut thumbnails = self.thumbnails.as_mut();
-            let line_counts = &mut self.line_counts;
             scroll.show_rows(ui, ROW_HEIGHT, total, |ui, range| {
                 let end = range.end;
                 for index in range {
@@ -2920,7 +3016,6 @@ impl PyClipApp {
                             &formatter,
                             &mut actions,
                             thumbnails.as_deref_mut(),
-                            line_counts,
                         ) {
                             hovered_card = Some((entry.id, rect));
                         }
@@ -3008,22 +3103,36 @@ impl PyClipApp {
                 .as_ref()
                 .is_none_or(|(cached_id, _)| *cached_id != id);
             if needs_refresh {
-                let raw = entry_full_text(&self.list.entries[entry_index]);
-                let formatted = if is_files {
-                    format_files_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES)
+                if let Some(session) = self.session.as_ref() {
+                    if session.send(DbRequest::FetchHoverContent { id }).is_ok() {
+                        self.text_preview_cache = Some((id, HoverTextState::Loading));
+                    } else {
+                        self.text_preview_cache = Some((id, HoverTextState::Failed));
+                    }
                 } else {
-                    format_text_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES)
-                };
-                self.text_preview_cache = Some((id, formatted));
+                    let raw = self.list.entries[entry_index]
+                        .preview
+                        .as_deref()
+                        .unwrap_or("");
+                    let formatted = if is_files {
+                        format_files_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES)
+                    } else {
+                        format_text_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES)
+                    };
+                    self.text_preview_cache = Some((id, HoverTextState::Ready(formatted)));
+                }
             }
-            if let Some((_, formatted)) = self.text_preview_cache.as_ref() {
+            if let Some((_, HoverTextState::Ready(formatted))) = self.text_preview_cache.as_ref() {
                 paint_text_hover_preview(ctx, palette, card_rect, formatted);
             }
             return;
         }
 
         self.text_preview_cache = None;
-        let content_path = self.list.entries[entry_index].content.as_str();
+        let content_path = self.list.entries[entry_index]
+            .image_path
+            .as_deref()
+            .unwrap_or("");
         let thumbnail_path = self.list.entries[entry_index].thumbnail_path.as_deref();
         let preview = match self.preview.as_mut() {
             Some(cache) => cache.get(content_path),
@@ -3162,6 +3271,7 @@ impl eframe::App for PyClipApp {
         // 先同步本帧 IME 组合/提交状态，再处理键盘导航与激活，避免误吞 IME 候选键或回车。
         self.track_ime(ctx);
         self.poll_events(ctx);
+        self.poll_restore(ctx);
         self.handle_input(ctx);
         self.poll_search(ctx);
         self.expire_notice(ctx);
@@ -3253,13 +3363,12 @@ impl Drop for PyClipApp {
 fn render_row(
     ui: &mut egui::Ui,
     palette: &Palette,
-    entry: &HistoryEntry,
+    entry: &HistoryEntrySummary,
     index: usize,
     selected: bool,
     formatter: &TimestampFormatter,
     actions: &mut Vec<RowAction>,
     thumbnails: Option<&mut ThumbnailCache>,
-    line_counts: &mut HashMap<i64, usize>,
 ) -> Option<Rect> {
     let desired = Vec2::new(ui.available_width(), ROW_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
@@ -3270,15 +3379,11 @@ fn render_row(
     let hovered = response.hovered();
     let is_image = entry.data_type == "IMAGE";
     let is_files = entry.data_type == "FILES";
-    let raw_text = if is_image { "" } else { entry_full_text(entry) };
     let files_summary = is_files.then(|| files_row_summary(entry));
-    // 行数按条目 id 缓存：文本内容创建后不可变，避免每帧对可视行的大文本重复全量扫描。
     let line_count = if is_image || is_files {
         0
     } else {
-        *line_counts
-            .entry(entry.id)
-            .or_insert_with(|| count_lines(raw_text))
+        entry.line_count.unwrap_or(0)
     };
     let mut needs_text_preview = false;
 
@@ -3449,7 +3554,11 @@ fn render_row(
                 .as_deref()
                 .map(str::trim)
                 .filter(|note| !note.is_empty());
-            if files_summary.is_some() && hovered && !raw_text.is_empty() {
+            if files_summary.is_some()
+                && hovered
+                && (entry.first_file_path.is_some()
+                    || entry.preview.as_deref().is_some_and(|p| !p.is_empty()))
+            {
                 needs_text_preview = true;
             }
             ui.horizontal(|ui| {
@@ -3504,8 +3613,13 @@ fn render_row(
                             )
                             .size()
                             .x;
-                        needs_text_preview =
-                            should_show_text_preview(raw_text, single_line_width, available_width);
+                        needs_text_preview = should_show_text_preview_for_summary(
+                            entry.preview.as_deref().unwrap_or(""),
+                            entry.line_count,
+                            entry.char_count,
+                            single_line_width,
+                            available_width,
+                        );
                     }
                     ui.add(
                         egui::Label::new(
@@ -3910,15 +4024,17 @@ struct FilesRowSummary {
     path_preview: String,
 }
 
-fn files_row_summary(entry: &HistoryEntry) -> FilesRowSummary {
-    // content 由 `serialize_file_paths` 写入，每行一个已规范化路径；
-    // 这里直接扫描行，避免每帧对全部路径做去重/规范化分配。
-    let mut lines = entry.content.lines().filter(|line| !line.trim().is_empty());
-    let Some(first) = lines.next() else {
+fn files_row_summary(entry: &HistoryEntrySummary) -> FilesRowSummary {
+    let Some(first) = entry
+        .first_file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
         let fallback = entry.preview.as_deref().unwrap_or("文件").to_owned();
         return FilesRowSummary {
             primary_name: fallback,
-            count: 0,
+            count: entry.line_count.unwrap_or(0),
             path_preview: String::new(),
         };
     };
@@ -3937,30 +4053,17 @@ fn files_row_summary(entry: &HistoryEntry) -> FilesRowSummary {
         .unwrap_or_default();
     FilesRowSummary {
         primary_name,
-        count: 1 + lines.count(),
+        count: entry.line_count.unwrap_or(1).max(1),
         path_preview,
     }
 }
 
-/// 获取文本/文件条目的完整原始内容（优先 `content`，为空时回退 `preview`）。
-fn entry_full_text(entry: &HistoryEntry) -> &str {
-    if !entry.content.is_empty() {
-        &entry.content
-    } else {
-        entry.preview.as_deref().unwrap_or("")
-    }
-}
-
 /// 行内预览：单行显示，换行/制表符折叠为空格，最多 240 个字符。
-fn preview_text(entry: &HistoryEntry) -> String {
+fn preview_text(entry: &HistoryEntrySummary) -> String {
     if entry.data_type == "IMAGE" {
         return "图片 · 点击贴回原图".to_owned();
     }
-    let raw = entry
-        .preview
-        .as_deref()
-        .filter(|preview| !preview.is_empty())
-        .unwrap_or(&entry.content);
+    let raw = entry.preview.as_deref().unwrap_or("");
 
     let mut text = String::with_capacity(raw.len().min(1024));
     text.extend(raw.chars().take(240).map(|ch| {
@@ -5083,14 +5186,17 @@ mod tests {
         SCREEN_MARGIN, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES, format_text_preview,
     };
     use eframe::egui::Pos2;
-    use pyclip_core::HistoryEntry;
+    use pyclip_core::HistoryEntrySummary;
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
 
     /// 用无头 egui 在卡片上模拟一次真实左键点击（移动 → 按下 → 抬起）。
     ///
     /// `point` 接收卡片矩形并返回点击位置；返回卡片矩形与本次点击触发的行内操作。
-    fn click_row(entry: &HistoryEntry, point: impl Fn(Rect) -> Pos2) -> (Rect, Vec<RowAction>) {
+    fn click_row(
+        entry: &HistoryEntrySummary,
+        point: impl Fn(Rect) -> Pos2,
+    ) -> (Rect, Vec<RowAction>) {
         let palette = Palette::for_theme(egui::Theme::Dark);
         let formatter = TimestampFormatter::now();
         let ctx = egui::Context::default();
@@ -5121,7 +5227,6 @@ mod tests {
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
-                                    &mut std::collections::HashMap::new(),
                                 );
                                 let mut rect = row_rect.borrow_mut();
                                 if *rect == Rect::NOTHING {
@@ -5165,7 +5270,7 @@ mod tests {
 
     /// 用无头 egui 把指针移到卡片上的指定位置，返回 `render_row` 报告的
     /// 悬停图片卡片矩形（仅悬停的图片卡片会返回 `Some`）。
-    fn hover_row(entry: &HistoryEntry, point: impl Fn(Rect) -> Pos2) -> Option<Rect> {
+    fn hover_row(entry: &HistoryEntrySummary, point: impl Fn(Rect) -> Pos2) -> Option<Rect> {
         let palette = Palette::for_theme(egui::Theme::Dark);
         let formatter = TimestampFormatter::now();
         let ctx = egui::Context::default();
@@ -5197,7 +5302,6 @@ mod tests {
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
-                                    &mut std::collections::HashMap::new(),
                                 );
                                 *hovered.borrow_mut() = result;
                                 let mut rect = row_rect.borrow_mut();
@@ -5226,58 +5330,72 @@ mod tests {
     }
 
     /// 长 ASCII 文本：不依赖系统中文字体，截断后的预览 Label 也铺满整行宽度。
-    fn long_text_entry(id: i64) -> HistoryEntry {
+    fn long_text_entry(id: i64) -> HistoryEntrySummary {
         let text = "The quick brown fox jumps over the lazy dog. ".repeat(6);
-        HistoryEntry {
+        let char_count = text.chars().count();
+        HistoryEntrySummary {
             id,
             timestamp: "2020-01-01 08:00:00".to_owned(),
             data_type: "TEXT".to_owned(),
-            preview: Some(text.clone()),
-            content: text,
+            preview: Some(text),
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: Some(1),
+            char_count: Some(char_count),
+            image_path: None,
+            first_file_path: None,
         }
     }
 
-    fn short_text_entry(id: i64) -> HistoryEntry {
+    fn short_text_entry(id: i64) -> HistoryEntrySummary {
         let text = "hello world".to_owned();
-        HistoryEntry {
+        let char_count = text.chars().count();
+        HistoryEntrySummary {
             id,
             timestamp: "2020-01-01 08:00:00".to_owned(),
             data_type: "TEXT".to_owned(),
-            preview: Some(text.clone()),
-            content: text,
+            preview: Some(text),
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: Some(1),
+            char_count: Some(char_count),
+            image_path: None,
+            first_file_path: None,
         }
     }
 
-    fn multiline_text_entry(id: i64) -> HistoryEntry {
-        let text = "line 1\n\tindented line 2\nline 3".to_owned();
-        HistoryEntry {
+    fn multiline_text_entry(id: i64) -> HistoryEntrySummary {
+        let text = "line 1\n\tindented line 2\nline 3";
+        HistoryEntrySummary {
             id,
             timestamp: "2020-01-01 08:00:00".to_owned(),
             data_type: "TEXT".to_owned(),
             preview: Some("line 1 indented line 2 line 3".to_owned()),
-            content: text,
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: Some(3),
+            char_count: Some(text.chars().count()),
+            image_path: None,
+            first_file_path: None,
         }
     }
 
-    fn image_entry(id: i64) -> HistoryEntry {
-        HistoryEntry {
+    fn image_entry(id: i64) -> HistoryEntrySummary {
+        HistoryEntrySummary {
             id,
             timestamp: "2020-01-01 08:00:00".to_owned(),
             data_type: "IMAGE".to_owned(),
-            content: "C:/images/img_1.png".to_owned(),
             preview: Some("[Image]".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: None,
+            char_count: None,
+            image_path: Some("C:/images/img_1.png".to_owned()),
+            first_file_path: None,
         }
     }
 
@@ -5355,15 +5473,18 @@ mod tests {
         );
 
         // 悬停在多路径文件卡片上：同样返回卡片矩形。
-        let files = HistoryEntry {
+        let files = HistoryEntrySummary {
             id: 15,
             timestamp: "2020-01-01 08:00:00".to_owned(),
             data_type: "FILES".to_owned(),
             preview: Some("C:/a.txt C:/b.txt".to_owned()),
-            content: "C:/a.txt\nC:/b.txt".to_owned(),
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: Some(2),
+            char_count: Some(17),
+            image_path: None,
+            first_file_path: Some("C:/a.txt".to_owned()),
         };
         assert!(
             hover_row(&files, |r| r.center()).is_some(),
@@ -5395,7 +5516,7 @@ mod tests {
         let row_rect = RefCell::new(Rect::NOTHING);
         let overlay_rect = RefCell::new(Rect::NOTHING);
         let formatted = format_text_preview(
-            &entry.content,
+            entry.preview.as_deref().unwrap_or(""),
             TEXT_PREVIEW_MAX_CHARS,
             TEXT_PREVIEW_MAX_LINES,
         );
@@ -5426,7 +5547,6 @@ mod tests {
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
-                                    &mut std::collections::HashMap::new(),
                                 );
                                 let mut rect = row_rect.borrow_mut();
                                 if *rect == Rect::NOTHING {
@@ -5716,7 +5836,8 @@ mod tests {
             preview: None,
             hover_preview: super::HoverState::default(),
             text_preview_cache: None,
-            line_counts: std::collections::HashMap::new(),
+            restore_worker: None,
+            restore_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             db_open_error: None,
             list: super::ListState::new(),
             query: String::new(),
@@ -5806,10 +5927,13 @@ mod tests {
         (dir, db_path, text_id, image.id, image.content, thumb)
     }
 
-    fn load_all_from_db(db_path: &std::path::Path, allowed_ids: &[i64]) -> Vec<HistoryEntry> {
+    fn load_all_from_db(
+        db_path: &std::path::Path,
+        allowed_ids: &[i64],
+    ) -> Vec<HistoryEntrySummary> {
         let db = pyclip_core::Db::open(db_path).expect("重新打开测试数据库失败");
         let mut entries = db
-            .get_history(pyclip_core::HistoryFilter::All, None, 50, 0)
+            .get_history_summaries(pyclip_core::HistoryFilter::All, None, 50, 0)
             .expect("读取历史失败");
         // 监听线程启动瞬间可能已把真实系统剪贴板写入临时库，只保留种子记录保证测试确定。
         entries.retain(|entry| allowed_ids.contains(&entry.id));
@@ -5868,7 +5992,10 @@ mod tests {
             app.list.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
             original_ids
         );
-        assert_eq!(app.list.entries[image_pos].content, img_path);
+        assert_eq!(
+            app.list.entries[image_pos].image_path.as_deref(),
+            Some(img_path.as_str())
+        );
         assert_eq!(
             app.list.entries[image_pos].thumbnail_path.as_deref(),
             Some(thumb_path.as_str())
@@ -6048,7 +6175,7 @@ mod tests {
         app.schedule_delete_at(&ctx, 2, Instant::now());
 
         // 满页 50 条的 FirstPage 包含待删除项 id=2：应过滤掉 id=2，但 has_more 仍为 true。
-        let full_page: Vec<HistoryEntry> =
+        let full_page: Vec<HistoryEntrySummary> =
             (1..=crate::list::PAGE_SIZE).map(long_text_entry).collect();
         app.handle_event(
             &ctx,
@@ -7164,7 +7291,7 @@ mod tests {
         let mut app = test_app(Some(session));
         let seeded = pyclip_core::Db::open(&db_path)
             .unwrap()
-            .get_by_id(text_id)
+            .get_entry_summary_by_id(text_id)
             .unwrap()
             .unwrap();
         assert_eq!(seeded.note.as_deref(), Some("existing note"));
@@ -7201,7 +7328,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(app.editor.is_none(), "清空备注保存完成后编辑浮层应关闭");
-        assert_eq!(app.list.entries[0].content, "kept text content");
+        assert_eq!(
+            app.list.entries[0].preview.as_deref(),
+            Some("kept text content")
+        );
         assert!(
             app.list.entries[0].note.is_none(),
             "列表条目备注应被清空为 None"
@@ -7296,22 +7426,25 @@ mod tests {
         let mut app = test_app(Some(session));
         let initial_text = pyclip_core::Db::open(&db_path)
             .unwrap()
-            .get_by_id(text_id)
+            .get_entry_summary_by_id(text_id)
             .unwrap()
             .unwrap();
         let initial_img = pyclip_core::Db::open(&db_path)
             .unwrap()
-            .get_by_id(img_id)
+            .get_entry_summary_by_id(img_id)
             .unwrap()
             .unwrap();
         app.list.entries = vec![initial_text, initial_img];
         app.list.select_index(0);
 
-        // 预热 line_counts 与 text_preview_cache。
-        app.line_counts.insert(text_id, 1);
+        // 预热 text_preview_cache。
         app.text_preview_cache = Some((
             text_id,
-            format_text_preview("old", TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES),
+            super::HoverTextState::Ready(format_text_preview(
+                "old",
+                TEXT_PREVIEW_MAX_CHARS,
+                TEXT_PREVIEW_MAX_LINES,
+            )),
         ));
 
         // 打开编辑器修改为多行文本并附带备注，然后按 Ctrl+S 保存。
@@ -7344,15 +7477,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(app.editor.is_none(), "保存完成后编辑浮层应关闭");
+        assert_eq!(app.list.entries[0].line_count, Some(3));
         assert_eq!(
-            app.list.entries[0].content,
-            "line one\nline two\nline three"
+            app.list.entries[0].char_count,
+            Some("line one\nline two\nline three".chars().count())
         );
         assert_eq!(app.list.entries[0].note.as_deref(), Some("deploy template"));
-        assert!(
-            !app.line_counts.contains_key(&text_id),
-            "就地更新后必须使 line_counts 缓存失效"
-        );
         assert!(
             app.text_preview_cache.is_none(),
             "就地更新后必须使 text_preview_cache 失效"
@@ -7393,30 +7523,36 @@ mod tests {
 
     #[test]
     fn files_row_summary_extracts_primary_name_count_and_parent_path() {
-        let single = HistoryEntry {
+        let single = HistoryEntrySummary {
             id: 1,
             timestamp: "2026-12-07 10:00:00".to_owned(),
             data_type: "FILES".to_owned(),
-            content: r"C:\Users\Alice\Docs\report.pdf".to_owned(),
             preview: Some("report.pdf".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: Some(1),
+            char_count: Some(30),
+            image_path: None,
+            first_file_path: Some(r"C:\Users\Alice\Docs\report.pdf".to_owned()),
         };
         let summary = super::files_row_summary(&single);
         assert_eq!(summary.primary_name, "report.pdf");
         assert_eq!(summary.count, 1);
         assert_eq!(summary.path_preview, r"C:\Users\Alice\Docs");
 
-        let multi = HistoryEntry {
+        let multi = HistoryEntrySummary {
             id: 2,
             timestamp: "2026-12-07 10:00:00".to_owned(),
             data_type: "FILES".to_owned(),
-            content: "C:\\report.pdf\nC:\\notes.txt".to_owned(),
             preview: Some("report.pdf 等 2 项".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: Some(2),
+            char_count: Some(26),
+            image_path: None,
+            first_file_path: Some(r"C:\report.pdf".to_owned()),
         };
         let summary = super::files_row_summary(&multi);
         assert_eq!(summary.primary_name, "report.pdf");
@@ -7631,5 +7767,87 @@ mod tests {
             "无会话时必须给出明确保存失败提示: {:?}",
             app.privacy_error
         );
+    }
+
+    #[test]
+    fn apply_restore_result_ignores_stale_generation_and_applies_current() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+        let gen1 = app.bump_restore_generation();
+        let gen2 = app.bump_restore_generation();
+
+        // 过期代次的结果必须被静默丢弃：不设置错误/提示、不隐藏窗口。
+        let applied = app.apply_restore_result(
+            &ctx,
+            super::RestoreResult {
+                generation: gen1,
+                entry_id: 10,
+                auto_paste: true,
+                outcome: super::RestoreOutcome::Err("不应显示".to_owned()),
+            },
+        );
+        assert!(!applied);
+        assert!(app.notice.is_none());
+
+        // 匹配当前代次的结果应被应用：部分跳过提示应写入 notice，并调用 hide_window 递增代次。
+        let applied = app.apply_restore_result(
+            &ctx,
+            super::RestoreResult {
+                generation: gen2,
+                entry_id: 11,
+                auto_paste: false,
+                outcome: super::RestoreOutcome::Ok {
+                    info_notice: Some("已复制 1 项，跳过 1 个不存在的路径".to_owned()),
+                },
+            },
+        );
+        assert!(applied);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("跳过 1 个")),
+            "部分跳过提示应展示"
+        );
+        assert!(
+            app.current_restore_generation() > gen2,
+            "finish_clipboard_write -> hide_window 应递增代次作废旧任务"
+        );
+    }
+
+    #[test]
+    fn hover_content_loaded_event_populates_ready_preview_and_ignores_stale_id() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+        app.list.entries = vec![multiline_text_entry(42)];
+        app.text_preview_cache = Some((42, super::HoverTextState::Loading));
+
+        // 不匹配 id 的响应应被忽略，不覆盖当前 Loading 状态。
+        app.handle_event(
+            &ctx,
+            super::AppEvent::HoverContentLoaded {
+                id: 99,
+                result: Ok(Some("stale".to_owned())),
+            },
+        );
+        assert!(matches!(
+            app.text_preview_cache,
+            Some((42, super::HoverTextState::Loading))
+        ));
+
+        // 匹配 id 的响应应转换为 Ready 并保留完整多行正文。
+        app.handle_event(
+            &ctx,
+            super::AppEvent::HoverContentLoaded {
+                id: 42,
+                result: Ok(Some("line 1\n\tindented line 2\nline 3".to_owned())),
+            },
+        );
+        match &app.text_preview_cache {
+            Some((42, super::HoverTextState::Ready(content))) => {
+                assert_eq!(content.total_lines, 3);
+                assert!(content.body.contains("indented line 2"));
+            }
+            _ => panic!("期望 HoverTextState::Ready"),
+        }
     }
 }

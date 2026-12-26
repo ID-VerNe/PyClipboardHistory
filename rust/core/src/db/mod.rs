@@ -14,16 +14,17 @@ mod models;
 mod tests;
 
 pub use error::DbError;
-pub use models::{HistoryEntry, HistoryFilter};
+pub use models::{HistoryEntry, HistoryEntrySummary, HistoryFilter};
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-use crate::clipboard::{text_hash, text_preview};
+use crate::clipboard::{count_lines, text_hash, text_preview};
 use crate::image::ImageStore;
 use crate::search::{
     FuzzyQuery, FuzzyScratch, MIN_FUZZY_QUERY_CHARS, char_mask, derive_pinyin, normalize_candidate,
@@ -213,7 +214,7 @@ pub struct PruneReport {
     pub images_removed: usize,
 }
 
-/// 基表建表语句与四个索引。
+/// 基表建表语句与索引。
 const SCHEMA_BASE: &str = r#"
 CREATE TABLE IF NOT EXISTS clipboard_history (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -225,11 +226,14 @@ CREATE TABLE IF NOT EXISTS clipboard_history (
   is_favorite INTEGER DEFAULT 0 NOT NULL,
   thumbnail_path TEXT,
   content_hash TEXT,
-  note TEXT
+  note TEXT,
+  line_count INTEGER,
+  char_count INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_history(content_hash);
 CREATE INDEX IF NOT EXISTS idx_timestamp_desc ON clipboard_history(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_favorite_ts ON clipboard_history(is_favorite, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_favorite_ts_id ON clipboard_history(is_favorite, timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_type_ts ON clipboard_history(data_type, timestamp DESC);
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
@@ -286,11 +290,15 @@ const SEARCH_SUBQUERY: &str = r#"(
 /// 历史列表查询的公共 SELECT 列。
 const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite, note FROM clipboard_history";
 
+/// 轻量级列表摘要投影列：对 TEXT 行跳过读取完整 `content`。
+const SELECT_SUMMARY_COLUMNS: &str = "SELECT id, timestamp, data_type, preview, thumbnail_path, is_favorite, note, line_count, char_count, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, CASE WHEN data_type = 'FILES' THEN CASE WHEN instr(content, char(10)) > 0 THEN substr(content, 1, instr(content, char(10)) - 1) ELSE content END ELSE NULL END FROM clipboard_history";
+
 /// IMAGE 记录的路径对：`(content, thumbnail_path)`。
 pub type ImagePathPair = (Option<String>, Option<String>);
 
-/// 待清理候选行：`(id, data_type, content, thumbnail_path)`。
-type PruneCandidate = (i64, String, String, Option<String>);
+/// 待清理候选行：`(id, data_type, image_path, thumbnail_path)`。
+/// 仅在 `data_type == "IMAGE"` 时填充 `image_path`，避免清理时读取超大文本正文。
+type PruneCandidate = (i64, String, Option<String>, Option<String>);
 
 /// 模糊兜底的候选行：已转小写的正文、全拼与备注及其 64 位字符存在位图。
 #[derive(Debug, Clone)]
@@ -596,6 +604,14 @@ impl Db {
                 ))?;
             }
         }
+        // line_count / char_count 为文本摘要持久化统计列，不在 FTS 索引中。
+        for column in ["line_count", "char_count"] {
+            if !self.column_exists("clipboard_history", column)? {
+                self.conn.execute_batch(&format!(
+                    "ALTER TABLE clipboard_history ADD COLUMN {column} INTEGER"
+                ))?;
+            }
+        }
         Ok(())
     }
 
@@ -747,11 +763,121 @@ impl Db {
         Ok(entries)
     }
 
+    /// 按筛选条件查询轻量级历史摘要（省略 TEXT 行的完整 `content`）。
+    pub fn get_history_summaries(
+        &self,
+        filter: HistoryFilter,
+        query: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<HistoryEntrySummary>, DbError> {
+        let token = query.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut params: Vec<Value> = Vec::new();
+        let sql = match token {
+            Some(token) => {
+                let like = format!("%{token}%");
+                let mut sql = String::from(SELECT_SUMMARY_COLUMNS);
+                sql.push_str(" WHERE ");
+                if let Some(data_type) = filter.data_type() {
+                    sql.push_str("data_type = ? AND ");
+                    params.push(Value::Text(data_type.to_string()));
+                } else if filter.favorites_only() {
+                    sql.push_str("is_favorite = 1 AND ");
+                }
+                sql.push_str("id IN ");
+                sql.push_str(SEARCH_SUBQUERY);
+                sql.push_str(" ORDER BY timestamp DESC LIMIT ? OFFSET ?");
+                for _ in 0..5 {
+                    params.push(Value::Text(like.clone()));
+                }
+                sql
+            }
+            None => {
+                let mut sql = String::from(SELECT_SUMMARY_COLUMNS);
+                if let Some(data_type) = filter.data_type() {
+                    sql.push_str(" WHERE data_type = ?");
+                    params.push(Value::Text(data_type.to_string()));
+                } else if filter.favorites_only() {
+                    sql.push_str(" WHERE is_favorite = 1");
+                }
+                sql.push_str(" ORDER BY timestamp DESC LIMIT ? OFFSET ?");
+                sql
+            }
+        };
+
+        params.push(Value::Integer(limit));
+        params.push(Value::Integer(offset));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), map_entry_summary)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
     /// 按 id 查询单条记录。
     pub fn get_by_id(&self, id: i64) -> Result<Option<HistoryEntry>, DbError> {
         let sql = format!("{SELECT_COLUMNS} WHERE id = ?");
         let entry = self.conn.query_row(&sql, [id], map_entry).optional()?;
         Ok(entry)
+    }
+
+    /// 按 id 查询单条轻量摘要。
+    pub fn get_entry_summary_by_id(&self, id: i64) -> Result<Option<HistoryEntrySummary>, DbError> {
+        let sql = format!("{SELECT_SUMMARY_COLUMNS} WHERE id = ?");
+        let entry = self
+            .conn
+            .query_row(&sql, [id], map_entry_summary)
+            .optional()?;
+        Ok(entry)
+    }
+
+    /// 按 id 读取单条记录的完整 `content`（供按需粘贴、悬停预览与编辑使用）。
+    pub fn get_entry_content(&self, id: i64) -> Result<Option<String>, DbError> {
+        let content = self
+            .conn
+            .query_row(
+                "SELECT content FROM clipboard_history WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(content)
+    }
+
+    /// 幂等后台回填旧库缺失的 `line_count` 与 `char_count`（不触发 FTS 重建）。
+    pub fn backfill_text_metrics(&self) -> Result<usize, DbError> {
+        let mut rows: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, content FROM clipboard_history
+                 WHERE data_type IN ('TEXT', 'FILES')
+                   AND (line_count IS NULL OR char_count IS NULL)",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in mapped {
+                rows.push(row?);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE clipboard_history SET line_count = ?, char_count = ? WHERE id = ?",
+            )?;
+            for (id, content) in &rows {
+                let line_count = count_lines(content) as i64;
+                let char_count = content.chars().count() as i64;
+                stmt.execute(params![line_count, char_count, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
     }
 
     /// 按内容哈希查询已有记录的 id。
@@ -871,6 +997,30 @@ impl Db {
         Ok(entries)
     }
 
+    /// 按 id 批量取轻量级摘要，按 timestamp 倒序（省略 TEXT 行的完整 `content`）。
+    pub fn fetch_entry_summaries_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<HistoryEntrySummary>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "{SELECT_SUMMARY_COLUMNS} WHERE id IN ({placeholders}) ORDER BY timestamp DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(ids.iter().copied().map(Value::Integer)),
+            map_entry_summary,
+        )?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
     /// 确保模糊候选缓存已加载（TEXT 行，按 timestamp 倒序）。
     fn ensure_fuzzy_cache(&self) -> Result<(), DbError> {
         if self.fuzzy_cache.borrow().is_some() {
@@ -952,10 +1102,30 @@ impl Db {
 
     /// 缓存已加载时，移除被删除的条目。
     fn cache_remove(&self, id: i64) {
+        self.cache_remove_ids(&[id]);
+    }
+
+    /// 缓存已加载时，按写时复制（`Arc::make_mut`）增量移除一组被淘汰或删除的条目 ID。
+    fn cache_remove_ids(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
         let mut cache = self.fuzzy_cache.borrow_mut();
-        if let Some(candidates) = cache.as_mut() {
-            if candidates.iter().any(|candidate| candidate.id == id) {
-                Arc::make_mut(candidates).retain(|candidate| candidate.id != id);
+        let Some(candidates) = cache.as_mut() else {
+            return;
+        };
+        if ids.len() == 1 {
+            let target = ids[0];
+            if candidates.iter().any(|candidate| candidate.id == target) {
+                Arc::make_mut(candidates).retain(|candidate| candidate.id != target);
+            }
+        } else {
+            let id_set: HashSet<i64> = ids.iter().copied().collect();
+            if candidates
+                .iter()
+                .any(|candidate| id_set.contains(&candidate.id))
+            {
+                Arc::make_mut(candidates).retain(|candidate| !id_set.contains(&candidate.id));
             }
         }
     }
@@ -979,8 +1149,8 @@ impl Db {
 
     /// 新增记录；按 hash 去重，重复时仅提升 timestamp 并返回原 id。
     ///
-    /// 新插入的 `TEXT` 行会派生并写入 `content_pinyin` / `content_initials`；
-    /// 重复内容只提升时间戳，不改写拼音列；图片等其他类型保持 `NULL`。
+    /// 新插入的 `TEXT` / `FILES` 行会派生并写入 `content_pinyin` / `content_initials`
+    /// 以及 `line_count` / `char_count`；重复内容只提升时间戳；图片等其他类型保持 `NULL`。
     pub fn add_entry(
         &self,
         data_type: &str,
@@ -989,12 +1159,38 @@ impl Db {
         preview: Option<&str>,
         thumbnail_path: Option<&str>,
     ) -> Result<i64, DbError> {
+        let (id, pruned_images) = self.add_entry_returning_pruned_images(
+            data_type,
+            content,
+            content_hash,
+            preview,
+            thumbnail_path,
+        )?;
+        if !pruned_images.is_empty() {
+            let store = ImageStore::from_db_path(&self.path);
+            for (img, thumb) in &pruned_images {
+                store.remove_entry_files(img.as_deref(), thumb.as_deref());
+            }
+        }
+        Ok(id)
+    }
+
+    /// 新增记录并执行数据库侧保留策略裁剪，但不直接删除磁盘上的淘汰图片文件，
+    /// 而是返回待清理的 [`ImagePathPair`] 供调用方在释放 `Mutex<Db>` 后再执行文件删除。
+    pub fn add_entry_returning_pruned_images(
+        &self,
+        data_type: &str,
+        content: &str,
+        content_hash: &str,
+        preview: Option<&str>,
+        thumbnail_path: Option<&str>,
+    ) -> Result<(i64, Vec<ImagePathPair>), DbError> {
         if let Some(id) = self.get_by_hash(content_hash)? {
             self.conn.execute(
                 "UPDATE clipboard_history SET timestamp = CURRENT_TIMESTAMP WHERE id = ?",
                 [id],
             )?;
-            return Ok(id);
+            return Ok((id, Vec::new()));
         }
 
         let is_searchable_text = data_type == "TEXT" || data_type == "FILES";
@@ -1007,11 +1203,19 @@ impl Db {
             Some((pinyin, initials)) => (Some(pinyin), Some(initials)),
             None => (None, None),
         };
+        let (line_count, char_count) = if is_searchable_text {
+            (
+                Some(count_lines(content) as i64),
+                Some(content.chars().count() as i64),
+            )
+        } else {
+            (None, None)
+        };
 
         self.conn.execute(
             r#"INSERT INTO clipboard_history
-                 (data_type, content, preview, thumbnail_path, content_hash, content_pinyin, content_initials)
-               VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+                 (data_type, content, preview, thumbnail_path, content_hash, content_pinyin, content_initials, line_count, char_count)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
             params![
                 data_type,
                 content,
@@ -1019,7 +1223,9 @@ impl Db {
                 thumbnail_path,
                 content_hash,
                 content_pinyin,
-                content_initials
+                content_initials,
+                line_count,
+                char_count
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -1040,7 +1246,7 @@ impl Db {
         } else {
             0
         };
-        self.prune_history_with_policy(
+        let (_report, pruned_images) = self.prune_history_with_policy_db_only(
             &store,
             RetentionPolicy {
                 max_entries: policy.max_entries,
@@ -1049,7 +1255,7 @@ impl Db {
                 protect_favorites: policy.protect_favorites,
             },
         )?;
-        Ok(id)
+        Ok((id, pruned_images))
     }
 
     /// 按当前持久化的保留策略清理历史并删除关联图片文件。
@@ -1057,127 +1263,165 @@ impl Db {
         self.prune_history_with_policy(store, self.retention_policy.get())
     }
 
+    /// 按当前持久化的保留策略仅清理数据库行，返回待在锁外删除的淘汰图片路径。
+    pub fn prune_history_db_only(
+        &self,
+        store: &ImageStore,
+    ) -> Result<(PruneReport, Vec<ImagePathPair>), DbError> {
+        self.prune_history_with_policy_db_only(store, self.retention_policy.get())
+    }
+
     /// 按指定保留策略清理历史：依次执行天数过期、条数上限、图片目录存储上限；
-    /// 任一规则设为 `0` 时跳过该规则；先删图片文件再删数据库行，并在删除后使模糊缓存失效。
+    /// 任一规则设为 `0` 时跳过该规则；删除关联图片文件与数据库行，并增量淘汰模糊缓存。
     pub fn prune_history_with_policy(
         &self,
         store: &ImageStore,
         policy: RetentionPolicy,
     ) -> Result<PruneReport, DbError> {
-        let mut total = PruneReport::default();
+        let (report, pruned_images) = self.prune_history_with_policy_db_only(store, policy)?;
+        for (img, thumb) in &pruned_images {
+            store.remove_entry_files(img.as_deref(), thumb.as_deref());
+        }
+        Ok(report)
+    }
 
-        // 1. 按最大保留天数与最大保留条数清理。
-        let candidates = self.select_age_and_count_prune_candidates(policy)?;
-        if !candidates.is_empty() {
-            let report = self.delete_candidate_rows(store, &candidates)?;
-            total.removed += report.removed;
-            total.images_removed += report.images_removed;
+    /// 按指定保留策略仅删除数据库行并增量更新模糊缓存，返回待在锁外删除的图片路径列表。
+    pub fn prune_history_with_policy_db_only(
+        &self,
+        store: &ImageStore,
+        policy: RetentionPolicy,
+    ) -> Result<(PruneReport, Vec<ImagePathPair>), DbError> {
+        let mut total = PruneReport::default();
+        let mut removed_ids: Vec<i64> = Vec::new();
+        let mut pruned_images: Vec<ImagePathPair> = Vec::new();
+
+        // 1a. 按最大保留天数清理（先删过期行，确保后续条数上限查询无需嵌套子查询）。
+        if policy.max_age_days > 0 {
+            let candidates = self.select_age_prune_candidates(policy)?;
+            if !candidates.is_empty() {
+                let report = self.delete_candidate_rows_db_only(
+                    &candidates,
+                    &mut removed_ids,
+                    &mut pruned_images,
+                )?;
+                total.removed += report.removed;
+                total.images_removed += report.images_removed;
+            }
+        }
+
+        // 1b. 按最大保留条数清理（直接走 idx_favorite_ts_id 索引顺序扫描，无临时 B-Tree）。
+        if policy.max_entries > 0 {
+            let candidates = self.select_count_prune_candidates(policy)?;
+            if !candidates.is_empty() {
+                let report = self.delete_candidate_rows_db_only(
+                    &candidates,
+                    &mut removed_ids,
+                    &mut pruned_images,
+                )?;
+                total.removed += report.removed;
+                total.images_removed += report.images_removed;
+            }
         }
 
         // 2. 按图片目录存储上限清理（从最旧的符合条件图片开始淘汰）。
         if policy.max_image_storage_mb > 0 {
             let max_bytes = policy.max_image_storage_mb.saturating_mul(1024 * 1024);
-            let report =
-                self.prune_image_storage_bytes(store, max_bytes, policy.protect_favorites)?;
+            let report = self.prune_image_storage_bytes_db_only(
+                store,
+                max_bytes,
+                policy.protect_favorites,
+                &mut removed_ids,
+                &mut pruned_images,
+            )?;
             total.removed += report.removed;
             total.images_removed += report.images_removed;
         }
 
-        if total.removed > 0 {
-            self.invalidate_fuzzy_cache();
+        if !removed_ids.is_empty() {
+            self.cache_remove_ids(&removed_ids);
         }
 
-        Ok(total)
+        Ok((total, pruned_images))
     }
 
-    /// 查询因超过保留天数或超出最大条数需要删除的候选行。
-    fn select_age_and_count_prune_candidates(
+    /// 构造按保留天数淘汰的直接索引查询 SQL（仅 IMAGE 行读取 `content`）。
+    fn age_prune_sql(protect_favorites: bool) -> &'static str {
+        if protect_favorites {
+            "SELECT id, data_type, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, thumbnail_path
+             FROM clipboard_history
+             WHERE is_favorite = 0
+               AND timestamp IS NOT NULL
+               AND timestamp < datetime('now', ?1)
+             ORDER BY timestamp DESC, id DESC"
+        } else {
+            "SELECT id, data_type, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, thumbnail_path
+             FROM clipboard_history
+             WHERE timestamp IS NOT NULL
+               AND timestamp < datetime('now', ?1)"
+        }
+    }
+
+    /// 构造按保留条数淘汰的直接索引查询 SQL（仅 IMAGE 行读取 `content`）。
+    fn count_prune_sql(protect_favorites: bool) -> &'static str {
+        if protect_favorites {
+            "SELECT id, data_type, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, thumbnail_path
+             FROM clipboard_history
+             WHERE is_favorite = 0
+             ORDER BY timestamp DESC, id DESC
+             LIMIT -1 OFFSET ?1"
+        } else {
+            "SELECT id, data_type, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, thumbnail_path
+             FROM clipboard_history
+             ORDER BY timestamp DESC, id DESC
+             LIMIT -1 OFFSET ?1"
+        }
+    }
+
+    /// 查询因超过保留天数需要删除的候选行。
+    fn select_age_prune_candidates(
         &self,
         policy: RetentionPolicy,
     ) -> Result<Vec<PruneCandidate>, DbError> {
-        let fav_filter = if policy.protect_favorites {
-            "is_favorite = 0"
-        } else {
-            "1 = 1"
-        };
-        let has_age = policy.max_age_days > 0;
-        let has_count = policy.max_entries > 0;
-        if !has_age && !has_count {
-            return Ok(Vec::new());
-        }
-
-        let mut candidates: Vec<PruneCandidate> = Vec::new();
-        if has_age && has_count {
-            let age_modifier = format!("-{} days", policy.max_age_days);
-            let max_entries = i64::try_from(policy.max_entries).unwrap_or(i64::MAX);
-            let sql = format!(
-                "SELECT id, data_type, content, thumbnail_path
-                 FROM clipboard_history
-                 WHERE {fav_filter}
-                   AND (
-                     (timestamp IS NOT NULL AND timestamp < datetime('now', ?1))
-                     OR id IN (
-                       SELECT id FROM clipboard_history
-                       WHERE {fav_filter}
-                         AND (timestamp IS NULL OR timestamp >= datetime('now', ?1))
-                       ORDER BY timestamp DESC, id DESC
-                       LIMIT -1 OFFSET ?2
-                     )
-                   )"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![age_modifier, max_entries], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            for row in rows {
-                candidates.push(row?);
-            }
-        } else if has_age {
-            let age_modifier = format!("-{} days", policy.max_age_days);
-            let sql = format!(
-                "SELECT id, data_type, content, thumbnail_path
-                 FROM clipboard_history
-                 WHERE {fav_filter}
-                   AND timestamp IS NOT NULL
-                   AND timestamp < datetime('now', ?1)"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![age_modifier], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            for row in rows {
-                candidates.push(row?);
-            }
-        } else {
-            let max_entries = i64::try_from(policy.max_entries).unwrap_or(i64::MAX);
-            let sql = format!(
-                "SELECT id, data_type, content, thumbnail_path
-                 FROM clipboard_history
-                 WHERE {fav_filter}
-                   AND id IN (
-                     SELECT id FROM clipboard_history
-                     WHERE {fav_filter}
-                     ORDER BY timestamp DESC, id DESC
-                     LIMIT -1 OFFSET ?1
-                   )"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![max_entries], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            for row in rows {
-                candidates.push(row?);
-            }
+        let age_modifier = format!("-{} days", policy.max_age_days);
+        let sql = Self::age_prune_sql(policy.protect_favorites);
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![age_modifier], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
         }
         Ok(candidates)
     }
 
-    /// 按图片磁盘总字节数上限从最旧图片开始淘汰（受保护收藏图片不删除）。
-    fn prune_image_storage_bytes(
+    /// 查询因超出最大保留条数需要删除的候选行。
+    fn select_count_prune_candidates(
+        &self,
+        policy: RetentionPolicy,
+    ) -> Result<Vec<PruneCandidate>, DbError> {
+        let max_entries = i64::try_from(policy.max_entries).unwrap_or(i64::MAX);
+        let sql = Self::count_prune_sql(policy.protect_favorites);
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![max_entries], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        Ok(candidates)
+    }
+
+    /// 按图片磁盘总字节数上限从最旧图片开始淘汰（受保护收藏图片不删除）；
+    /// 仅删除数据库行并把关联图片路径追加到 `pruned_images`。
+    fn prune_image_storage_bytes_db_only(
         &self,
         store: &ImageStore,
         max_bytes: u64,
         protect_favorites: bool,
+        removed_ids: &mut Vec<i64>,
+        pruned_images: &mut Vec<ImagePathPair>,
     ) -> Result<PruneReport, DbError> {
         let mut image_rows: Vec<(i64, String, Option<String>, bool, u64)> = Vec::new();
         {
@@ -1217,26 +1461,26 @@ impl Db {
                 continue;
             }
             total_bytes = total_bytes.saturating_sub(size);
-            to_delete.push((id, "IMAGE".to_owned(), content, thumbnail_path));
+            to_delete.push((id, "IMAGE".to_owned(), Some(content), thumbnail_path));
         }
 
         if to_delete.is_empty() {
             return Ok(PruneReport::default());
         }
-        self.delete_candidate_rows(store, &to_delete)
+        self.delete_candidate_rows_db_only(&to_delete, removed_ids, pruned_images)
     }
 
-    /// 先删关联图片文件，再在事务中批量删除候选数据库行。
-    fn delete_candidate_rows(
+    /// 在事务中批量删除候选数据库行，并收集被删除的 ID 与待在锁外清理的 IMAGE 路径对。
+    fn delete_candidate_rows_db_only(
         &self,
-        store: &ImageStore,
         candidates: &[PruneCandidate],
+        removed_ids: &mut Vec<i64>,
+        pruned_images: &mut Vec<ImagePathPair>,
     ) -> Result<PruneReport, DbError> {
         let mut images_removed = 0usize;
-        for (_, data_type, content, thumbnail_path) in candidates {
+        for (_, data_type, image_path, thumbnail_path) in candidates {
             if data_type == "IMAGE" {
-                // 先删原图与缩略图（单文件删除失败容忍），再删 DB 行。
-                store.remove_entry_files(Some(content), thumbnail_path.as_deref());
+                pruned_images.push((image_path.clone(), thumbnail_path.clone()));
                 images_removed += 1;
             }
         }
@@ -1247,7 +1491,11 @@ impl Db {
             {
                 let mut stmt = tx.prepare("DELETE FROM clipboard_history WHERE id = ?")?;
                 for (id, _, _, _) in candidates {
-                    removed += stmt.execute([id])?;
+                    let count = stmt.execute([id])?;
+                    if count > 0 {
+                        removed += count;
+                        removed_ids.push(*id);
+                    }
                 }
             }
             tx.commit()?;
@@ -1401,9 +1649,12 @@ impl Db {
                     return Err(DbError::DuplicateContent);
                 }
 
+                let line_count = count_lines(new_content) as i64;
+                let char_count = new_content.chars().count() as i64;
+
                 self.conn.execute(
                     "UPDATE clipboard_history
-                     SET content = ?, preview = ?, content_hash = ?, content_pinyin = ?, content_initials = ?, note = ?
+                     SET content = ?, preview = ?, content_hash = ?, content_pinyin = ?, content_initials = ?, note = ?, line_count = ?, char_count = ?
                      WHERE id = ?",
                     params![
                         new_content,
@@ -1412,6 +1663,8 @@ impl Db {
                         content_pinyin,
                         content_initials,
                         normalized_note,
+                        line_count,
+                        char_count,
                         id
                     ],
                 )?;
@@ -1535,5 +1788,28 @@ fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         thumbnail_path: row.get(5)?,
         is_favorite: row.get::<_, i64>(6)? != 0,
         note: row.get(7)?,
+    })
+}
+
+/// 将查询行映射为轻量级 `HistoryEntrySummary`。
+fn map_entry_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntrySummary> {
+    let line_count = row
+        .get::<_, Option<i64>>(7)?
+        .and_then(|v| usize::try_from(v).ok());
+    let char_count = row
+        .get::<_, Option<i64>>(8)?
+        .and_then(|v| usize::try_from(v).ok());
+    Ok(HistoryEntrySummary {
+        id: row.get(0)?,
+        timestamp: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        data_type: row.get(2)?,
+        preview: row.get(3)?,
+        thumbnail_path: row.get(4)?,
+        is_favorite: row.get::<_, i64>(5)? != 0,
+        note: row.get(6)?,
+        line_count,
+        char_count,
+        image_path: row.get(9)?,
+        first_file_path: row.get(10)?,
     })
 }
