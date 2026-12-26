@@ -5372,10 +5372,13 @@ mod tests {
 
         // 收到 FirstPage 后底栏恢复正常状态。
         let generation = app.list.generation;
-        app.handle_event(super::AppEvent::FirstPage {
-            generation,
-            result: Ok(vec![long_text_entry(1)]),
-        });
+        app.handle_event(
+            &ctx,
+            super::AppEvent::FirstPage {
+                generation,
+                result: Ok(vec![long_text_entry(1)]),
+            },
+        );
         assert!(!app.list.loading_first);
         assert_eq!(footer_status_text(&app.list), ("已加载全部", false));
 
