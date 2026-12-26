@@ -1887,3 +1887,38 @@ fn files_filter_fts_pinyin_and_fuzzy_search() {
     assert_ne!(text_id, files_id);
     assert_ne!(img_id, files_id);
 }
+
+#[test]
+fn app_settings_round_trip_and_delete() {
+    let (_dir, db) = temp_db();
+
+    // 不存在的键返回 None。
+    assert_eq!(db.get_app_setting("ui.hotkey").unwrap(), None);
+
+    db.set_app_setting("ui.hotkey", Some("Ctrl+Shift+V"))
+        .unwrap();
+    assert_eq!(
+        db.get_app_setting("ui.hotkey").unwrap().as_deref(),
+        Some("Ctrl+Shift+V")
+    );
+
+    // 覆盖写入保持单行。
+    db.set_app_setting("ui.hotkey", Some("Ctrl+Alt+F9"))
+        .unwrap();
+    assert_eq!(
+        db.get_app_setting("ui.hotkey").unwrap().as_deref(),
+        Some("Ctrl+Alt+F9")
+    );
+
+    // 删除后恢复 None，且不影响其他键。
+    db.set_app_setting("ui.launch", Some("1")).unwrap();
+    db.set_app_setting("ui.hotkey", None).unwrap();
+    assert_eq!(db.get_app_setting("ui.hotkey").unwrap(), None);
+    assert_eq!(
+        db.get_app_setting("ui.launch").unwrap().as_deref(),
+        Some("1")
+    );
+
+    // 删除不存在的键不报错。
+    db.set_app_setting("ui.hotkey", None).unwrap();
+}

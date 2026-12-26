@@ -50,6 +50,8 @@ const NOTICE_DURATION: Duration = Duration::from_secs(4);
 const UNDO_DELETE_WINDOW: Duration = Duration::from_secs(5);
 /// 卡片内“删除”与“收藏”按钮之间的额外水平间距，降低误触概率。
 const DELETE_FAVORITE_GAP: f32 = 8.0;
+/// `app_settings` 表中已保存全局快捷键的设置键。
+const HOTKEY_SETTING_KEY: &str = "ui.hotkey";
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 
@@ -363,6 +365,16 @@ pub struct PyClipApp {
     retention_form: RetentionForm,
     /// 最近一次从数据库与图片目录汇总的实时统计。
     storage_stats: Option<StorageStats>,
+    /// 是否正在录制新的全局快捷键（期间暂停所有普通快捷键）。
+    recording_hotkey: bool,
+    /// 快捷键录制或重绑失败时的内联错误提示。
+    hotkey_error: Option<String>,
+    /// 快捷键重绑成功后的内联确认提示。
+    hotkey_status: Option<String>,
+    /// 最近一次读取的开机自启生效状态（计划任务 + 用户注册表项）。
+    autostart_state: system::AutostartState,
+    /// 开机自启状态读取/写入失败时的内联错误提示。
+    autostart_error: Option<String>,
     pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
@@ -446,8 +458,13 @@ impl PyClipApp {
             retention_policy: RetentionPolicy::default(),
             retention_form: RetentionForm::from_policy(RetentionPolicy::default()),
             storage_stats: None,
+            recording_hotkey: false,
+            hotkey_error: None,
+            hotkey_status: None,
+            autostart_state: system::AutostartState::default(),
+            autostart_error: None,
             pending_delete: None,
-            system: Some(system::SystemIntegration::install(&cc.egui_ctx)),
+            system: Some(system::SystemIntegration::install(&cc.egui_ctx, None)),
             updater: {
                 let updater = Updater::new();
                 updater.start_scheduler(cc.egui_ctx.clone());
@@ -462,6 +479,19 @@ impl PyClipApp {
             dispatched_row_actions: Vec::new(),
         };
         app.try_open_db(&cc.egui_ctx);
+        // 启动时校验用户 Run 自启项：便携版 exe 被移动后自动同步路径。
+        match std::env::current_exe() {
+            Ok(exe_path) => match system::reconcile_autostart(&exe_path) {
+                Ok(true) => println!(
+                    "[autostart] 已更新开机自启路径为 {}",
+                    system::format_autostart_command(&exe_path)
+                ),
+                Ok(false) => {}
+                Err(err) => eprintln!("[autostart] 启动校验开机自启失败: {err}"),
+            },
+            Err(err) => eprintln!("[autostart] 无法确定当前程序路径: {err}"),
+        }
+        app.refresh_autostart_state();
         app
     }
 
@@ -504,6 +534,7 @@ impl PyClipApp {
                 self.debounce.reset();
                 self.reload_first(true);
                 self.request_retention_state();
+                self.restore_saved_hotkey();
             }
             Err(err) => {
                 eprintln!("[db] 打开数据库失败 {}: {err}", path.display());
@@ -817,8 +848,10 @@ impl PyClipApp {
         self.editor = None;
         self.clear_confirm_open = std::mem::take(&mut self.pending_clear_confirm);
         self.settings_open = std::mem::take(&mut self.pending_settings_open);
+        self.recording_hotkey = false;
         if self.settings_open {
             self.retention_form = RetentionForm::from_policy(self.retention_policy);
+            self.refresh_autostart_state();
             self.request_retention_state();
         }
         self.reload_first(false);
@@ -922,6 +955,8 @@ impl PyClipApp {
         self.pending_clear_confirm = false;
         self.settings_open = true;
         self.retention_form = RetentionForm::from_policy(self.retention_policy);
+        self.recording_hotkey = false;
+        self.refresh_autostart_state();
         self.request_retention_state();
     }
 
@@ -930,7 +965,136 @@ impl PyClipApp {
         self.settings_open = false;
         self.pending_settings_open = false;
         self.retention_form.validation_error = None;
+        self.recording_hotkey = false;
+        self.hotkey_error = None;
         self.pending_focus = true;
+    }
+
+    /// 从数据库恢复已保存的全局快捷键；环境变量覆盖期间不覆盖当前生效值。
+    fn restore_saved_hotkey(&mut self) {
+        if self
+            .system
+            .as_ref()
+            .is_none_or(|system| system.hotkey_env_override())
+        {
+            return;
+        }
+        let saved = match self.session.as_ref() {
+            Some(session) => session.get_app_setting(HOTKEY_SETTING_KEY),
+            None => return,
+        };
+        let saved = match saved {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("[settings] 读取已保存快捷键失败: {err}");
+                return;
+            }
+        };
+        let Some(saved) = saved.filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        let saved = saved.trim().to_owned();
+        if self
+            .system
+            .as_ref()
+            .is_some_and(|system| system.hotkey_label() == saved)
+        {
+            return;
+        }
+        self.apply_hotkey_change_inner(&saved, true);
+    }
+
+    /// 应用新的全局快捷键：先在系统层实时重绑（失败自动回滚），成功后再持久化。
+    fn apply_hotkey_change(&mut self, spec: &str) {
+        self.apply_hotkey_change_inner(spec, false);
+    }
+
+    /// 重绑实现；`quiet` 为真时（启动恢复）不显示成功提示。
+    fn apply_hotkey_change_inner(&mut self, spec: &str, quiet: bool) {
+        self.recording_hotkey = false;
+        self.hotkey_error = None;
+        if !quiet {
+            self.hotkey_status = None;
+        }
+
+        let result = match self.system.as_mut() {
+            Some(system) => system.rebind_hotkey(spec),
+            None => Err("系统集成尚未初始化".to_owned()),
+        };
+
+        match result {
+            Ok(bound) => {
+                let persisted = match self.session.as_ref() {
+                    Some(session) => session.set_app_setting(HOTKEY_SETTING_KEY, Some(&bound)),
+                    None => Err("数据库尚未打开".to_owned()),
+                };
+                match persisted {
+                    Ok(()) => {
+                        if !quiet {
+                            self.hotkey_status = Some(format!("快捷键已更新为 {bound} 并已保存"));
+                        }
+                    }
+                    Err(err) => {
+                        self.hotkey_error =
+                            Some(format!("快捷键 {bound} 已生效，但保存失败：{err}"));
+                    }
+                }
+            }
+            Err(err) => self.hotkey_error = Some(err),
+        }
+    }
+
+    /// 读取当前开机自启生效状态（计划任务或用户注册表项任一存在即视为开启）。
+    fn refresh_autostart_state(&mut self) {
+        let exe_path = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                self.autostart_error = Some(format!("无法确定当前程序路径：{err}"));
+                return;
+            }
+        };
+        match system::autostart_state(&exe_path) {
+            Ok(state) => {
+                self.autostart_state = state;
+                self.autostart_error = None;
+            }
+            Err(err) => {
+                eprintln!("[autostart] 读取开机自启状态失败: {err}");
+                self.autostart_error = Some(err);
+            }
+        }
+    }
+
+    /// 开关开机自启：开启写入用户 Run 项，关闭同时清理 Run 项与安装器计划任务。
+    fn set_launch_at_startup(&mut self, enabled: bool) {
+        self.autostart_error = None;
+        let exe_path = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                let message = format!("无法确定当前程序路径：{err}");
+                self.autostart_error = Some(message.clone());
+                self.set_notice(message);
+                return;
+            }
+        };
+
+        match system::set_autostart(enabled, &exe_path) {
+            Ok(state) => {
+                self.autostart_state = state;
+                self.set_info_notice(if enabled {
+                    "已开启开机自启（登录时静默驻留托盘）"
+                } else {
+                    "已关闭开机自启（Run 项与计划任务均已清理）"
+                });
+            }
+            Err(err) => {
+                eprintln!("[autostart] 更新开机自启失败: {err}");
+                self.autostart_error = Some(err.clone());
+                self.set_notice(format!("更新开机自启失败：{err}"));
+                // 失败后重新读取真实状态，避免复选框显示与系统不一致。
+                self.refresh_autostart_state();
+            }
+        }
     }
 
     /// 校验设置表单并提交到后台保存与立即清理。
@@ -1165,7 +1329,12 @@ impl PyClipApp {
             let mut hid = false;
             let mut toggle_pause = false;
             let mut check_updates = false;
+            // 录制新快捷键期间忽略全局快捷键事件，避免旧组合键触发窗口隐藏/显示。
+            let recording_hotkey = self.recording_hotkey;
             for event in events {
+                if recording_hotkey && event == system::SystemEvent::HotkeyPressed {
+                    continue;
+                }
                 match system::plan_action(event, visible) {
                     SystemAction::ShowWindow => {
                         system.show_window(event.label());
@@ -1412,6 +1581,21 @@ impl PyClipApp {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
+        // 录制新快捷键时暂停所有普通快捷键（包括 Esc 隐藏、Ctrl+F 搜索与列表导航）。
+        if self.settings_open && self.recording_hotkey {
+            if let Some(capture) = capture_recorded_hotkey(ctx) {
+                match capture {
+                    HotkeyCapture::Cancelled => self.recording_hotkey = false,
+                    HotkeyCapture::Captured(spec) => self.apply_hotkey_change(&spec),
+                    HotkeyCapture::Invalid(err) => {
+                        self.hotkey_error = Some(err);
+                        self.hotkey_status = None;
+                    }
+                }
+            }
+            return;
+        }
+
         let escape_pressed =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if escape_pressed && self.editor.is_some() {
@@ -2242,10 +2426,12 @@ impl PyClipApp {
         }
     }
 
-    /// 内联设置页：实时存储汇总、保留策略配置与分级批量清空。
+    /// 内联设置页：实时存储汇总、保留策略配置、分级批量清空与快捷键/启动设置。
     fn render_settings_view(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         self.render_notice(ui, palette);
         ui.add_space(6.0);
+
+        let mut hotkey_action: Option<HotkeyPanelAction> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("settings-scroll")
@@ -2442,7 +2628,53 @@ impl PyClipApp {
                         }
                     }
                 }
+
+                ui.add_space(10.0);
+
+                // 4. 快捷键与启动卡片。
+                hotkey_action = render_hotkey_autostart_card(
+                    ui,
+                    palette,
+                    &HotkeyAutostartViewModel {
+                        active_hotkey: self
+                            .system
+                            .as_ref()
+                            .map(|system| system.hotkey_label().to_owned())
+                            .unwrap_or_else(|| system::DEFAULT_HOTKEY.to_owned()),
+                        hotkey_registered: self
+                            .system
+                            .as_ref()
+                            .is_some_and(|system| system.hotkey_registered()),
+                        env_override: self
+                            .system
+                            .as_ref()
+                            .is_some_and(|system| system.hotkey_env_override()),
+                        recording_hotkey: self.recording_hotkey,
+                        hotkey_error: self.hotkey_error.as_deref(),
+                        hotkey_status: self.hotkey_status.as_deref(),
+                        autostart_enabled: self.autostart_state.is_enabled(),
+                        autostart_task: self.autostart_state.scheduled_task,
+                        autostart_run: self.autostart_state.run_value,
+                        autostart_error: self.autostart_error.as_deref(),
+                    },
+                );
             });
+
+        match hotkey_action {
+            Some(HotkeyPanelAction::StartRecording) => {
+                self.recording_hotkey = true;
+                self.hotkey_error = None;
+                self.hotkey_status = None;
+            }
+            Some(HotkeyPanelAction::CancelRecording) => self.recording_hotkey = false,
+            Some(HotkeyPanelAction::ResetHotkey) => {
+                self.apply_hotkey_change(system::DEFAULT_HOTKEY);
+            }
+            Some(HotkeyPanelAction::ToggleAutostart(enabled)) => {
+                self.set_launch_at_startup(enabled);
+            }
+            None => {}
+        }
     }
 
     fn render_font_warning(&self, ui: &mut egui::Ui, palette: &Palette) {
@@ -3918,6 +4150,379 @@ fn render_tiered_clear_panel(
     action
 }
 
+/// 设置页「快捷键与启动」分区的交互动作（绘制阶段只记录，绘制结束后统一处理）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyPanelAction {
+    StartRecording,
+    CancelRecording,
+    ResetHotkey,
+    ToggleAutostart(bool),
+}
+
+/// 快捷键录制器在一帧内捕获到的按键结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HotkeyCapture {
+    /// 按下纯 Esc 取消录制（不隐藏主窗口）。
+    Cancelled,
+    /// 捕获到合法的修饰键 + 主键组合。
+    Captured(String),
+    /// 捕获到非法组合（例如缺少修饰键或不支持的键位）。
+    Invalid(String),
+}
+
+/// 「快捷键与启动」分区渲染所需的只读状态快照。
+struct HotkeyAutostartViewModel<'a> {
+    active_hotkey: String,
+    hotkey_registered: bool,
+    env_override: bool,
+    recording_hotkey: bool,
+    hotkey_error: Option<&'a str>,
+    hotkey_status: Option<&'a str>,
+    autostart_enabled: bool,
+    autostart_task: bool,
+    autostart_run: bool,
+    autostart_error: Option<&'a str>,
+}
+
+/// 渲染设置页的「快捷键与启动」卡片（全局快捷键录制 + 开机自启开关）。
+fn render_hotkey_autostart_card(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    model: &HotkeyAutostartViewModel<'_>,
+) -> Option<HotkeyPanelAction> {
+    let mut action = None;
+
+    // 卡片 1：全局唤起快捷键。
+    egui::Frame::NONE
+        .fill(palette.card)
+        .stroke(Stroke::new(
+            1.0,
+            if model.recording_hotkey {
+                palette.accent
+            } else {
+                palette.border
+            },
+        ))
+        .corner_radius(10.0)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("全局唤起快捷键")
+                        .size(13.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (status_text, status_color) = if model.hotkey_registered {
+                        ("已生效", palette.accent)
+                    } else {
+                        ("注册失败", palette.warning_text)
+                    };
+                    ui.label(RichText::new(status_text).size(11.0).color(status_color));
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("点击下方按钮后按下新的「修饰键 + 主键」组合（如 Ctrl+Shift+V），修改后立即生效。")
+                    .size(11.0)
+                    .color(palette.muted),
+            );
+
+            if model.env_override {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(palette.field)
+                    .stroke(Stroke::new(1.0, palette.accent))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!(
+                                "当前会话由环境变量 {} 覆盖为 {}；在此修改会写入数据库设置，但下次启动仍会被环境变量覆盖。",
+                                system::HOTKEY_ENV,
+                                model.active_hotkey
+                            ))
+                            .size(11.0)
+                            .color(palette.text),
+                        );
+                    });
+            }
+
+            ui.add_space(8.0);
+            let (box_text, box_fill, box_border) = if model.recording_hotkey {
+                (
+                    "请按下新的组合键…（按 Esc 取消）".to_owned(),
+                    palette.card_selected,
+                    palette.accent,
+                )
+            } else {
+                (
+                    model.active_hotkey.clone(),
+                    palette.field,
+                    palette.border,
+                )
+            };
+            let record_box = ui.add_sized(
+                Vec2::new(ui.available_width(), 32.0),
+                egui::Button::new(RichText::new(box_text).size(13.0).strong().color(palette.text))
+                    .fill(box_fill)
+                    .stroke(Stroke::new(
+                        if model.recording_hotkey { 1.5 } else { 1.0 },
+                        box_border,
+                    ))
+                    .corner_radius(8.0),
+            );
+            if record_box.clicked() {
+                action = Some(if model.recording_hotkey {
+                    HotkeyPanelAction::CancelRecording
+                } else {
+                    HotkeyPanelAction::StartRecording
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if model.recording_hotkey {
+                    if action_button(ui, "取消录制", palette, palette.muted).clicked() {
+                        action = Some(HotkeyPanelAction::CancelRecording);
+                    }
+                } else if action_button(ui, "录制快捷键", palette, palette.accent).clicked() {
+                    action = Some(HotkeyPanelAction::StartRecording);
+                }
+                if action_button(ui, "恢复默认 (Ctrl+Alt+V)", palette, palette.muted).clicked() {
+                    action = Some(HotkeyPanelAction::ResetHotkey);
+                }
+            });
+
+            if let Some(err) = model.hotkey_error {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(palette.warning_bg)
+                    .stroke(Stroke::new(1.0, palette.warning_text))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).size(11.0).color(palette.warning_text));
+                    });
+            } else if let Some(status) = model.hotkey_status {
+                ui.add_space(8.0);
+                ui.label(RichText::new(status).size(11.0).color(palette.accent));
+            }
+        });
+
+    ui.add_space(10.0);
+
+    // 卡片 2：开机自启（计划任务 / 用户注册表双机制）。
+    egui::Frame::NONE
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(10.0)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("开机自启")
+                    .size(13.0)
+                    .strong()
+                    .color(palette.text),
+            );
+            ui.add_space(6.0);
+            let mut enabled = model.autostart_enabled;
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    RichText::new("登录 Windows 时自动启动（静默驻留托盘）")
+                        .size(12.0)
+                        .color(palette.text),
+                )
+                .changed()
+            {
+                action = Some(HotkeyPanelAction::ToggleAutostart(enabled));
+            }
+            ui.add_space(4.0);
+            let mechanism = match (model.autostart_task, model.autostart_run) {
+                (true, true) => "已由安装器计划任务与用户注册表项同时启用",
+                (true, false) => "已由安装器计划任务启用",
+                (false, true) => "已由用户注册表 Run 项启用",
+                (false, false) => "未启用",
+            };
+            ui.label(
+                RichText::new(format!(
+                    "当前状态：{mechanism}。开启时写入 HKCU\\...\\Run（无需管理员）；关闭时会同时清理 Run 项与计划任务。"
+                ))
+                .size(10.5)
+                .color(palette.muted),
+            );
+            if let Some(err) = model.autostart_error {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(palette.warning_bg)
+                    .stroke(Stroke::new(1.0, palette.warning_text))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("开机自启同步失败：{err}"))
+                                .size(11.0)
+                                .color(palette.warning_text),
+                        );
+                    });
+            }
+        });
+
+    action
+}
+
+/// 在快捷键录制模式下检查当前帧按键，返回取消、合法组合或校验错误。
+fn capture_recorded_hotkey(ctx: &egui::Context) -> Option<HotkeyCapture> {
+    ctx.input(|input| {
+        for event in &input.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+            {
+                let has_modifier =
+                    modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.mac_cmd;
+                if *key == egui::Key::Escape && !has_modifier {
+                    return Some(HotkeyCapture::Cancelled);
+                }
+                return Some(match format_recorded_hotkey(*modifiers, *key) {
+                    Ok(spec) => HotkeyCapture::Captured(spec),
+                    Err(err) => HotkeyCapture::Invalid(err),
+                });
+            }
+        }
+        None
+    })
+}
+
+/// 将 `egui` 修饰键与主键格式化为 `global-hotkey` 规范字符串并校验。
+fn format_recorded_hotkey(modifiers: egui::Modifiers, key: egui::Key) -> Result<String, String> {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if modifiers.ctrl {
+        parts.push("Ctrl");
+    }
+    if modifiers.alt {
+        parts.push("Alt");
+    }
+    if modifiers.shift {
+        parts.push("Shift");
+    }
+    if modifiers.mac_cmd {
+        parts.push("Super");
+    }
+    if parts.is_empty() {
+        return Err("请至少按下一个修饰键（Ctrl / Alt / Shift）加主键".to_owned());
+    }
+    let key_token = egui_key_to_hotkey_token(key)
+        .ok_or_else(|| format!("暂不支持将该按键作为全局快捷键：{key:?}"))?;
+    parts.push(key_token);
+    let spec = parts.join("+");
+    system::validate_user_hotkey(&spec)?;
+    Ok(spec)
+}
+
+/// 把 egui 按键映射为 `global-hotkey` 可解析的键名。
+fn egui_key_to_hotkey_token(key: egui::Key) -> Option<&'static str> {
+    Some(match key {
+        egui::Key::A => "A",
+        egui::Key::B => "B",
+        egui::Key::C => "C",
+        egui::Key::D => "D",
+        egui::Key::E => "E",
+        egui::Key::F => "F",
+        egui::Key::G => "G",
+        egui::Key::H => "H",
+        egui::Key::I => "I",
+        egui::Key::J => "J",
+        egui::Key::K => "K",
+        egui::Key::L => "L",
+        egui::Key::M => "M",
+        egui::Key::N => "N",
+        egui::Key::O => "O",
+        egui::Key::P => "P",
+        egui::Key::Q => "Q",
+        egui::Key::R => "R",
+        egui::Key::S => "S",
+        egui::Key::T => "T",
+        egui::Key::U => "U",
+        egui::Key::V => "V",
+        egui::Key::W => "W",
+        egui::Key::X => "X",
+        egui::Key::Y => "Y",
+        egui::Key::Z => "Z",
+        egui::Key::Num0 => "0",
+        egui::Key::Num1 => "1",
+        egui::Key::Num2 => "2",
+        egui::Key::Num3 => "3",
+        egui::Key::Num4 => "4",
+        egui::Key::Num5 => "5",
+        egui::Key::Num6 => "6",
+        egui::Key::Num7 => "7",
+        egui::Key::Num8 => "8",
+        egui::Key::Num9 => "9",
+        egui::Key::F1 => "F1",
+        egui::Key::F2 => "F2",
+        egui::Key::F3 => "F3",
+        egui::Key::F4 => "F4",
+        egui::Key::F5 => "F5",
+        egui::Key::F6 => "F6",
+        egui::Key::F7 => "F7",
+        egui::Key::F8 => "F8",
+        egui::Key::F9 => "F9",
+        egui::Key::F10 => "F10",
+        egui::Key::F11 => "F11",
+        egui::Key::F12 => "F12",
+        egui::Key::F13 => "F13",
+        egui::Key::F14 => "F14",
+        egui::Key::F15 => "F15",
+        egui::Key::F16 => "F16",
+        egui::Key::F17 => "F17",
+        egui::Key::F18 => "F18",
+        egui::Key::F19 => "F19",
+        egui::Key::F20 => "F20",
+        egui::Key::F21 => "F21",
+        egui::Key::F22 => "F22",
+        egui::Key::F23 => "F23",
+        egui::Key::F24 => "F24",
+        egui::Key::Space => "Space",
+        egui::Key::Tab => "Tab",
+        egui::Key::Enter => "Enter",
+        egui::Key::Backspace => "Backspace",
+        egui::Key::Insert => "Insert",
+        egui::Key::Delete => "Delete",
+        egui::Key::Home => "Home",
+        egui::Key::End => "End",
+        egui::Key::PageUp => "PageUp",
+        egui::Key::PageDown => "PageDown",
+        egui::Key::ArrowUp => "Up",
+        egui::Key::ArrowDown => "Down",
+        egui::Key::ArrowLeft => "Left",
+        egui::Key::ArrowRight => "Right",
+        egui::Key::Minus => "Minus",
+        egui::Key::Equals => "Equal",
+        egui::Key::OpenBracket => "BracketLeft",
+        egui::Key::CloseBracket => "BracketRight",
+        egui::Key::Backslash => "Backslash",
+        egui::Key::Semicolon => "Semicolon",
+        egui::Key::Quote => "Quote",
+        egui::Key::Comma => "Comma",
+        egui::Key::Period => "Period",
+        egui::Key::Slash => "Slash",
+        egui::Key::Backtick => "Backquote",
+        _ => return None,
+    })
+}
+
 fn update_banner_button(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -4919,6 +5524,11 @@ mod tests {
                 pyclip_core::RetentionPolicy::default(),
             ),
             storage_stats: None,
+            recording_hotkey: false,
+            hotkey_error: None,
+            hotkey_status: None,
+            autostart_state: crate::system::AutostartState::default(),
+            autostart_error: None,
             pending_delete: None,
             system: None,
             updater: crate::updater::Updater::in_memory(),
@@ -6547,5 +7157,143 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         assert!(!app.settings_open, "按 Esc 应先关闭内联设置页");
+    }
+
+    #[test]
+    fn hotkey_recorder_captures_modifier_combos_and_cancels_on_bare_escape() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0));
+        let run_capture =
+            |key: egui::Key, modifiers: egui::Modifiers| -> Option<super::HotkeyCapture> {
+                let ctx = egui::Context::default();
+                let mut result = None;
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(raw, |ui| {
+                    result = super::capture_recorded_hotkey(ui.ctx());
+                });
+                output.drop_without_applying_deltas();
+                result
+            };
+
+        assert_eq!(
+            run_capture(
+                egui::Key::V,
+                egui::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..egui::Modifiers::NONE
+                }
+            ),
+            Some(super::HotkeyCapture::Captured("Ctrl+Alt+V".to_owned()))
+        );
+        assert_eq!(
+            run_capture(
+                egui::Key::Space,
+                egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..egui::Modifiers::NONE
+                }
+            ),
+            Some(super::HotkeyCapture::Captured(
+                "Ctrl+Shift+Space".to_owned()
+            ))
+        );
+        assert_eq!(
+            run_capture(egui::Key::Escape, egui::Modifiers::NONE),
+            Some(super::HotkeyCapture::Cancelled)
+        );
+        assert!(matches!(
+            run_capture(egui::Key::V, egui::Modifiers::NONE),
+            Some(super::HotkeyCapture::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn recording_hotkey_cancels_without_closing_settings_or_hiding_window() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0));
+        let mut app = test_app(None);
+        app.open_settings();
+        app.recording_hotkey = true;
+        app.pending_focus = false;
+
+        // 录制期间按 Esc 只取消录制，不关闭设置页，也不隐藏窗口。
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            app.handle_input(ui.ctx());
+        });
+        let hide_issued = output.viewport_output.values().any(|vp| {
+            vp.commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::Visible(false)))
+        });
+        output.drop_without_applying_deltas();
+
+        assert!(!app.recording_hotkey, "按 Esc 应取消录制");
+        assert!(app.settings_open, "取消录制不应关闭设置页");
+        assert!(!hide_issued, "取消录制不应隐藏主窗口");
+    }
+
+    #[test]
+    fn format_recorded_hotkey_rejects_bare_keys() {
+        assert_eq!(
+            super::format_recorded_hotkey(
+                egui::Modifiers {
+                    ctrl: true,
+                    ..egui::Modifiers::NONE
+                },
+                egui::Key::F8
+            ),
+            Ok("Ctrl+F8".to_owned())
+        );
+        assert!(super::format_recorded_hotkey(egui::Modifiers::NONE, egui::Key::F8).is_err());
+    }
+
+    #[test]
+    fn hotkey_autostart_card_renders_within_popup_width() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let model = super::HotkeyAutostartViewModel {
+            active_hotkey: "Ctrl+Shift+V".to_owned(),
+            hotkey_registered: true,
+            env_override: true,
+            recording_hotkey: false,
+            hotkey_error: None,
+            hotkey_status: Some("快捷键已更新"),
+            autostart_enabled: true,
+            autostart_task: true,
+            autostart_run: false,
+            autostart_error: None,
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            ui.set_width(388.0);
+            let action = super::render_hotkey_autostart_card(ui, &palette, &model);
+            assert!(action.is_none());
+        });
+        output.drop_without_applying_deltas();
     }
 }

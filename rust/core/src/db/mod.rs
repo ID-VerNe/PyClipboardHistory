@@ -510,6 +510,36 @@ impl Db {
         self.load_retention_policy_from_db()
     }
 
+    /// 读取任意应用设置项；不存在时返回 `None`。
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM app_settings WHERE key = ?1")?;
+        let mut rows = stmt.query([key])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 写入（`Some`）或删除（`None`）单个应用设置项。
+    pub fn set_app_setting(&self, key: &str, value: Option<&str>) -> Result<(), DbError> {
+        match value {
+            Some(value) => {
+                self.conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM app_settings WHERE key = ?1", [key])?;
+            }
+        }
+        Ok(())
+    }
+
     /// 持久化保存保留策略到 `app_settings` 表，并更新内存缓存。
     pub fn set_retention_policy(&self, mut policy: RetentionPolicy) -> Result<(), DbError> {
         if policy.max_age_days < 0 {

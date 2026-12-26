@@ -7,11 +7,12 @@
 // 但类型仍被 `SystemIntegration` 引用；显式豁免 dead_code 以保证跨平台 clippy 全绿。
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use global_hotkey::hotkey::HotKey;
 
-use super::WindowController;
+use super::{AutostartState, RebindError, WindowController};
 
 /// 非 Windows：单实例不启用，始终视作首实例。
 pub struct SingleInstanceGuard;
@@ -51,6 +52,13 @@ pub fn install_tray(_controller: Arc<WindowController>) -> Result<TrayHandle, St
 pub struct HotkeyHandle;
 
 impl HotkeyHandle {
+    pub fn rebind(&mut self, _hotkey: HotKey) -> Result<(), RebindError> {
+        Err(RebindError {
+            message: "全局快捷键仅支持 Windows".to_owned(),
+            rolled_back: false,
+        })
+    }
+
     pub fn unregister(self) {}
 }
 
@@ -58,6 +66,21 @@ impl HotkeyHandle {
 pub fn install_hotkey(
     _controller: Arc<WindowController>,
     _hotkey: &HotKey,
-) -> Result<HotkeyHandle, String> {
+) -> Result<(HotkeyHandle, Result<(), String>), String> {
     Err("全局快捷键仅支持 Windows".to_owned())
+}
+
+/// 非 Windows：开机自启状态恒为关闭。
+pub fn autostart_state(_exe_path: &Path) -> Result<AutostartState, String> {
+    Ok(AutostartState::default())
+}
+
+/// 非 Windows：开机自启不支持，必须返回明确错误而不是假成功。
+pub fn set_autostart(_enabled: bool, _exe_path: &Path) -> Result<AutostartState, String> {
+    Err("开机自启仅支持 Windows".to_owned())
+}
+
+/// 非 Windows：开机自启校验无操作。
+pub fn reconcile_autostart(_exe_path: &Path) -> Result<bool, String> {
+    Ok(false)
 }
