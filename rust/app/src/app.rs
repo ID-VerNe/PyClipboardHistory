@@ -1624,12 +1624,30 @@ impl PyClipApp {
             return;
         }
 
-        let escape_pressed =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if escape_pressed && self.editor.is_some() {
-            self.editor = None;
+        let ime_busy = self.ime_composing || self.ime_commit_frame;
+        if self.editor.is_some() {
+            // 编辑器打开时屏蔽所有列表导航快捷键（方向键、回车、删除、Ctrl+1..0 等）；
+            // IME 组合态下不拦截 Esc 与保存快捷键，交由输入法取消候选或上屏。
+            if !ime_busy {
+                if ctx
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    self.editor = None;
+                } else if ctx
+                    .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+                {
+                    self.submit_editor_save(false);
+                } else if ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                }) {
+                    self.submit_editor_save(true);
+                }
+            }
             return;
         }
+
+        let escape_pressed =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if escape_pressed && self.clear_confirm_open {
             self.clear_confirm_open = false;
             self.pending_clear_confirm = false;
@@ -1640,23 +1658,6 @@ impl PyClipApp {
         } else if escape_hides_window(self.auto_hide, escape_pressed) {
             // Esc 只在自动隐藏模式下隐藏窗口；`--no-auto-hide` 用于调试/常驻可见，不应被 Esc 关闭。
             self.hide_window(ctx);
-            return;
-        }
-
-        let ime_busy = self.ime_composing || self.ime_commit_frame;
-        if self.editor.is_some() {
-            // 编辑器打开时屏蔽所有列表导航快捷键（方向键、回车、删除、Ctrl+1..0 等），
-            // 仅响应 Ctrl+S 保存与 Ctrl+Enter 保存并复制。
-            if !ime_busy {
-                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
-                {
-                    self.submit_editor_save(false);
-                } else if ctx.input_mut(|input| {
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                }) {
-                    self.submit_editor_save(true);
-                }
-            }
             return;
         }
 
@@ -7132,21 +7133,46 @@ mod tests {
         send_key(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
         assert!(app.pending_delete.is_none(), "编辑期间 Delete 不应触发删除");
 
-        // 按 Esc 只关闭编辑浮层，不隐藏主窗口。
+        // IME 组合态或提交帧按 Esc 不应关闭编辑浮层，交由输入法取消候选。
+        app.ime_composing = true;
+        send_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.editor.is_some(), "IME 组合态按 Esc 不应关闭编辑浮层");
+
+        app.ime_composing = false;
+        app.ime_commit_frame = true;
+        send_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.editor.is_some(), "IME 提交帧按 Esc 不应关闭编辑浮层");
+
+        // 退出 IME 组合态后，按 Esc 只关闭编辑浮层，不隐藏主窗口。
+        app.ime_commit_frame = false;
         send_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(app.editor.is_none(), "按 Esc 应关闭编辑浮层");
     }
 
     #[test]
     fn editor_validation_rejects_empty_text_and_allows_clearing_note() {
-        let mut app = test_app(None);
-        let mut entry = short_text_entry(10);
-        entry.note = Some("existing note".to_owned());
-        app.list.entries = vec![entry];
+        let (dir, db_path, text_id, _, _, _) = seed_temp_db();
+        let _keep_dir = dir;
+        {
+            let db = pyclip_core::Db::open(&db_path).unwrap();
+            db.update_entry(text_id, None, Some("existing note"))
+                .unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut session = crate::session::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        let seeded = pyclip_core::Db::open(&db_path)
+            .unwrap()
+            .get_by_id(text_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seeded.note.as_deref(), Some("existing note"));
+        app.list.entries = vec![seeded];
 
-        app.open_editor(10, super::EditorFocusTarget::Content);
-        let editor = app.editor.as_mut().unwrap();
-        editor.content = "   \n  ".to_owned();
+        // 1. 空白文本保存必须被内联校验拒绝。
+        app.open_editor(text_id, super::EditorFocusTarget::Content);
+        app.editor.as_mut().unwrap().content = "   \n  ".to_owned();
         app.submit_editor_save(false);
         let editor = app.editor.as_ref().unwrap();
         assert!(!editor.saving);
@@ -7154,6 +7180,39 @@ mod tests {
             editor.validation_error.is_some(),
             "空白文本保存必须显示内联校验错误"
         );
+
+        // 2. 恢复有效文本并将备注置为空白时允许保存并清空备注。
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.content = "kept text content".to_owned();
+            editor.note = "   ".to_owned();
+        }
+        app.submit_editor_save(false);
+        assert!(
+            app.editor
+                .as_ref()
+                .is_some_and(|e| e.saving && e.validation_error.is_none()),
+            "清空备注应通过校验并进入保存状态"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && app.editor.is_some() {
+            app.poll_events(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.editor.is_none(), "清空备注保存完成后编辑浮层应关闭");
+        assert_eq!(app.list.entries[0].content, "kept text content");
+        assert!(
+            app.list.entries[0].note.is_none(),
+            "列表条目备注应被清空为 None"
+        );
+        let persisted = pyclip_core::Db::open(&db_path)
+            .unwrap()
+            .get_by_id(text_id)
+            .unwrap()
+            .unwrap();
+        assert!(persisted.note.is_none(), "数据库中的备注应被清空为 NULL");
+        app.shutdown("测试结束");
     }
 
     #[test]

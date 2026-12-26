@@ -691,7 +691,7 @@ impl Db {
     /// 按筛选条件查询历史，支持可选的子串搜索。
     ///
     /// 搜索语义与 Electron 一致：`trim()` 后作为单个 `%token%`，对
-    /// content / preview / content_pinyin / content_initials 四列 LIKE 后 UNION，
+    /// content / preview / content_pinyin / content_initials / note 五列 LIKE 后 UNION，
     /// 外层 `id IN (子查询)`，再按 timestamp 倒序分页。
     pub fn get_history(
         &self,
