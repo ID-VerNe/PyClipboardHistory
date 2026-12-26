@@ -203,6 +203,20 @@ impl DbSession {
         &self.images
     }
 
+    /// 同步读取单个应用设置项（单行查询，供启动时恢复快捷键等轻量配置）。
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, String> {
+        lock_db(&self.db)
+            .get_app_setting(key)
+            .map_err(|err| err.to_string())
+    }
+
+    /// 同步写入（`Some`）或删除（`None`）单个应用设置项。
+    pub fn set_app_setting(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        lock_db(&self.db)
+            .set_app_setting(key, value)
+            .map_err(|err| err.to_string())
+    }
+
     /// 提交一个请求；会话关闭后返回错误。
     pub fn send(&self, request: DbRequest) -> Result<(), String> {
         self.request_tx

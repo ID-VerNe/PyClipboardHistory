@@ -1,5 +1,9 @@
 //! Windows 专属系统集成实现：命名互斥量、激活窗口、托盘与全局快捷键。
 
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -8,10 +12,14 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HINSTANCE, HWND,
-    LPARAM, LRESULT, SetLastError, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE,
+    HINSTANCE, HWND, LPARAM, LRESULT, SetLastError, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, PostMessageW, RegisterClassW,
@@ -20,8 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::{
-    MENU_CHECK_UPDATES, MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SETTINGS, MENU_SHOW, MENU_TOGGLE_PAUSE,
-    SystemEvent, WindowController, pause_menu_label, tray_tooltip,
+    AutostartOutcome, AutostartState, HotkeyRegistrar, HotkeyState, MENU_CHECK_UPDATES,
+    MENU_CLEAR_HISTORY, MENU_QUIT, MENU_SETTINGS, MENU_SHOW, MENU_TOGGLE_PAUSE, RebindError,
+    SystemEvent, WindowController, autostart_value_matches, format_autostart_command,
+    pause_menu_label, tray_tooltip,
 };
 
 /// 单实例互斥量名称（会话内唯一，与 `--db` 无关）。
@@ -30,6 +40,14 @@ const INSTANCE_MUTEX: PCWSTR = w!("Local\\PyClipboardHistory.Rust.SingleInstance
 const ACTIVATOR_CLASS: PCWSTR = w!("PyClipboardHistoryActivator");
 /// 第二实例发往激活窗口的自定义消息。
 const ACTIVATOR_MESSAGE: u32 = WM_APP + 1;
+/// Windows 用户级开机自启注册表路径。
+const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Windows 开机自启注册表值名。
+const AUTOSTART_VALUE_W: PCWSTR = w!("PyClipboardHistory");
+/// 安装器注册的计划任务名（与 `installer/autostart.ps1` 保持一致）。
+const AUTOSTART_TASK_NAME: &str = "PyClipboardHistory";
+/// 创建子进程时不弹控制台窗口。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static ACTIVATOR_CONTROLLER: OnceLock<Weak<WindowController>> = OnceLock::new();
 
@@ -257,37 +275,253 @@ fn load_icon() -> Result<tray_icon::Icon, String> {
         .map_err(|err| format!("转换托盘图标失败: {err}"))
 }
 
-/// 全局快捷键句柄；Drop 时自动注销（底层窗口销毁即解除注册）。
-pub struct HotkeyHandle {
-    manager: GlobalHotKeyManager,
-    hotkey: HotKey,
-}
+impl HotkeyRegistrar for GlobalHotKeyManager {
+    fn register_hotkey(&mut self, hotkey: HotKey) -> Result<(), String> {
+        self.register(hotkey).map_err(|err| format!("{err}"))
+    }
 
-impl HotkeyHandle {
-    /// 显式注销快捷键。
-    pub fn unregister(self) {
-        let _ = self.manager.unregister(self.hotkey);
+    fn unregister_hotkey(&mut self, hotkey: HotKey) -> Result<(), String> {
+        self.unregister(hotkey).map_err(|err| format!("{err}"))
     }
 }
 
-/// 注册全局快捷键并安装事件处理器。
+/// 全局快捷键句柄；即使首次注册冲突也保留管理器，支持运行时重新绑定。
+pub struct HotkeyHandle {
+    state: HotkeyState<GlobalHotKeyManager>,
+}
+
+impl HotkeyHandle {
+    /// 运行时重绑快捷键；若新快捷键注册失败则自动回滚旧快捷键。
+    pub fn rebind(&mut self, hotkey: HotKey) -> Result<(), RebindError> {
+        self.state.rebind(hotkey)
+    }
+
+    /// 显式注销当前活跃快捷键。
+    pub fn unregister(mut self) {
+        self.state.unregister();
+    }
+}
+
+/// 创建快捷键管理器、安装事件处理器，并尝试注册初始快捷键。
+///
+/// 若初始快捷键冲突，仍返回 `Ok((handle, Err(msg)))`，以便后续在设置页中直接重绑。
 pub fn install_hotkey(
     controller: Arc<WindowController>,
     hotkey: &HotKey,
-) -> Result<HotkeyHandle, String> {
+) -> Result<(HotkeyHandle, Result<(), String>), String> {
     let manager =
         GlobalHotKeyManager::new().map_err(|err| format!("创建快捷键管理器失败: {err}"))?;
-    manager.register(*hotkey).map_err(|err| format!("{err}"))?;
 
-    let id = hotkey.id();
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.id() == id && event.state() == HotKeyState::Pressed {
-            controller.push(SystemEvent::HotkeyPressed);
+        if event.state() == HotKeyState::Pressed {
+            let active_id = controller.hotkey_id();
+            if active_id != 0 && event.id() == active_id {
+                controller.push(SystemEvent::HotkeyPressed);
+            }
         }
     }));
 
-    Ok(HotkeyHandle {
-        manager,
-        hotkey: *hotkey,
+    let mut state = HotkeyState::new(manager);
+    let initial = state.rebind(*hotkey).map_err(|err| err.message);
+    Ok((HotkeyHandle { state }, initial))
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+/// 读取当前 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\PyClipboardHistory` 字符串值。
+fn read_run_command() -> Result<Option<String>, String> {
+    let mut byte_len = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            AUTOSTART_VALUE_W,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    status
+        .ok()
+        .map_err(|err| format!("读取开机自启注册表项失败: {err}"))?;
+    if byte_len == 0 {
+        return Ok(Some(String::new()));
+    }
+
+    let mut buffer = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            AUTOSTART_VALUE_W,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut byte_len),
+        )
+    };
+    status
+        .ok()
+        .map_err(|err| format!("读取开机自启注册表值失败: {err}"))?;
+    let unit_len = (byte_len as usize) / 2;
+    let slice = &buffer[..unit_len.min(buffer.len())];
+    let trimmed = match slice.iter().position(|&unit| unit == 0) {
+        Some(pos) => &slice[..pos],
+        None => slice,
+    };
+    Ok(Some(String::from_utf16_lossy(trimmed)))
+}
+
+/// 写入或删除用户级 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 自启项。
+fn write_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
+    if enabled {
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        status
+            .ok()
+            .map_err(|err| format!("打开开机自启注册表键失败: {err}"))?;
+        let _guard = RegKeyGuard(hkey);
+
+        let command = format_autostart_command(exe_path);
+        let wide: Vec<u16> = OsStr::new(&command)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
+        let status = unsafe { RegSetValueExW(hkey, AUTOSTART_VALUE_W, None, REG_SZ, Some(&bytes)) };
+        status
+            .ok()
+            .map_err(|err| format!("写入开机自启注册表项失败: {err}"))?;
+        Ok(())
+    } else {
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        status
+            .ok()
+            .map_err(|err| format!("打开开机自启注册表键失败: {err}"))?;
+        let _guard = RegKeyGuard(hkey);
+
+        let status = unsafe { RegDeleteValueW(hkey, AUTOSTART_VALUE_W) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        status
+            .ok()
+            .map_err(|err| format!("删除开机自启注册表项失败: {err}"))?;
+        Ok(())
+    }
+}
+
+/// 查询安装器注册的计划任务 `PyClipboardHistory` 是否存在。
+///
+/// 使用 `schtasks /Query`（隐藏控制台窗口），无需管理员权限即可判定。
+fn autostart_task_exists() -> bool {
+    std::process::Command::new("schtasks")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// 删除安装器注册的计划任务；失败时返回可读错误（需要管理员权限）。
+fn delete_autostart_task() -> Result<(), String> {
+    let output = std::process::Command::new("schtasks")
+        .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("无法执行 schtasks 删除计划任务 {AUTOSTART_TASK_NAME}：{err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if stderr.trim().is_empty() && stdout.trim().is_empty() {
+        output.status.to_string()
+    } else {
+        let combined = format!("{} {}", stdout.trim(), stderr.trim());
+        combined.trim().to_owned()
+    };
+    Err(format!(
+        "删除计划任务 {AUTOSTART_TASK_NAME} 失败（可能需要以管理员身份运行）：{detail}"
+    ))
+}
+
+/// 读取当前开机自启状态：计划任务或用户注册表项任一存在即视为已开启。
+pub fn autostart_state(exe_path: &Path) -> Result<AutostartState, String> {
+    let current = read_run_command()?;
+    Ok(AutostartState {
+        scheduled_task: autostart_task_exists(),
+        run_value: autostart_value_matches(current.as_deref(), exe_path),
     })
+}
+
+/// 开关开机自启：开启时写入 Run 项；关闭时同时清理 Run 项与计划任务。
+pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<AutostartOutcome, String> {
+    if enabled {
+        write_run_value(true, exe_path)?;
+        return Ok(AutostartOutcome {
+            state: autostart_state(exe_path)?,
+            warning: None,
+        });
+    }
+
+    write_run_value(false, exe_path)?;
+    // 关闭必须让两种机制都失效；计划任务删除失败要明确报错而不是静默忽略。
+    if autostart_task_exists() {
+        delete_autostart_task()?;
+    }
+    Ok(AutostartOutcome {
+        state: autostart_state(exe_path)?,
+        warning: None,
+    })
+}
+
+/// 启动时校验开机自启：Run 项指向已移动的便携版 exe 时自动更新路径。
+pub fn reconcile_autostart(exe_path: &Path) -> Result<bool, String> {
+    let current = read_run_command()?;
+    let Some(value) = current else {
+        return Ok(false);
+    };
+    if value.trim().is_empty() || autostart_value_matches(Some(&value), exe_path) {
+        return Ok(false);
+    }
+    write_run_value(true, exe_path)?;
+    Ok(true)
 }
