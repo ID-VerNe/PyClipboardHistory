@@ -33,6 +33,8 @@ pub const HOTKEY_ENV: &str = "PYCLIP_HOTKEY";
 
 /// 托盘菜单项 id。
 pub(crate) const MENU_SHOW: &str = "show";
+#[cfg(windows)]
+pub(crate) const MENU_SETTINGS: &str = "settings";
 pub(crate) const MENU_CLEAR_HISTORY: &str = "clear_history";
 pub(crate) const MENU_TOGGLE_PAUSE: &str = "toggle_pause";
 pub(crate) const MENU_CHECK_UPDATES: &str = "check_updates";
@@ -67,8 +69,10 @@ pub enum SystemEvent {
     HotkeyPressed,
     /// 托盘左键单击/双击，或菜单 Show。
     TrayActivate,
-    /// 托盘菜单 Clear History：唤起窗口并打开非收藏清空确认。
+    /// 托盘菜单 Clear History：唤起窗口并打开分级批量清空面板。
     ClearHistory,
+    /// 托盘菜单 Settings：唤起窗口并打开内联保留策略与存储设置页。
+    OpenSettings,
     /// 第二个实例请求唤起窗口。
     SecondInstance,
     /// 托盘菜单暂停/恢复捕获切换。
@@ -86,6 +90,7 @@ impl SystemEvent {
             Self::HotkeyPressed => "全局快捷键",
             Self::TrayActivate => "托盘",
             Self::ClearHistory => "托盘清空历史",
+            Self::OpenSettings => "托盘设置",
             Self::SecondInstance => "第二实例",
             Self::TogglePause => "托盘暂停切换",
             Self::CheckUpdates => "托盘检查更新",
@@ -108,6 +113,7 @@ pub fn plan_action(event: SystemEvent, visible: bool) -> SystemAction {
         }
         SystemEvent::TrayActivate | SystemEvent::SecondInstance => SystemAction::ShowWindow,
         SystemEvent::ClearHistory => SystemAction::ShowClearConfirm,
+        SystemEvent::OpenSettings => SystemAction::ShowSettings,
         SystemEvent::TogglePause => SystemAction::TogglePause,
         SystemEvent::CheckUpdates => SystemAction::ShowCheckUpdates,
         SystemEvent::Quit => SystemAction::RequestClose,
@@ -120,6 +126,7 @@ pub enum SystemAction {
     ShowWindow,
     HideWindow,
     ShowClearConfirm,
+    ShowSettings,
     TogglePause,
     ShowCheckUpdates,
     RequestClose,
@@ -374,7 +381,7 @@ impl SystemIntegration {
         let tray = match imp::install_tray(Arc::clone(&controller)) {
             Ok(handle) => {
                 println!(
-                    "[tray] 托盘图标与菜单已创建（Show / Clear History / Pause capture / Check for Updates / Quit）"
+                    "[tray] 托盘图标与菜单已创建（Show / Pause capture / Settings / Clear History / Check for Updates / Quit）"
                 );
                 Some(handle)
             }
@@ -574,6 +581,14 @@ mod tests {
         assert_eq!(
             plan_action(SystemEvent::ClearHistory, true),
             SystemAction::ShowClearConfirm
+        );
+        assert_eq!(
+            plan_action(SystemEvent::OpenSettings, false),
+            SystemAction::ShowSettings
+        );
+        assert_eq!(
+            plan_action(SystemEvent::OpenSettings, true),
+            SystemAction::ShowSettings
         );
         assert_eq!(
             plan_action(SystemEvent::TogglePause, true),
