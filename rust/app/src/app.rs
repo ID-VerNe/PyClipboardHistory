@@ -1072,7 +1072,8 @@ impl PyClipApp {
                     }
                 }
                 KeyboardAction::PasteSlot(slot) => {
-                    if !self.search_results_stale()
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
                         && let Some(id) = self.list.entry_id_at(slot)
                     {
                         self.list.select_index(slot);
@@ -4529,13 +4530,24 @@ mod tests {
         assert!(app.list.generation > gen_before);
         assert!(app.dispatched_row_actions.is_empty());
 
-        // 场景 3：防抖待触发或 query != list.query 时，Ctrl+1 不得粘贴旧槽位。
+        // 场景 3：防抖待触发时按 Ctrl+1，与 Enter 一致先冲刷搜索词并重查，不得粘贴旧槽位。
         let mut app = test_app(None);
         app.list.entries = vec![image_entry(10), image_entry(20)];
         app.list.select_index(0);
+        let gen_before = app.list.generation;
         app.query = "pending".to_owned();
         app.debounce.note_change(&app.query, Instant::now());
         run_key(&mut app, egui::Key::Num1, egui::Modifiers::COMMAND);
+        assert!(!app.debounce.has_pending(), "Ctrl+1 应立即冲刷防抖");
+        assert_eq!(app.list.query, "pending", "Ctrl+1 应提交当前搜索词");
+        assert!(
+            app.list.generation > gen_before,
+            "Ctrl+1 应触发 reload_first"
+        );
+        assert!(
+            app.list.entries.is_empty(),
+            "reload_first(true) 应清空旧列表"
+        );
         assert!(
             app.dispatched_row_actions.is_empty(),
             "防抖待触发时 Ctrl+1 不得粘贴旧条目"
