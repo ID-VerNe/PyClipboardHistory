@@ -57,6 +57,10 @@ pub enum RowAction {
     PasteAuto(i64),
     /// 切换收藏。
     ToggleFavorite(i64),
+    /// 编辑条目内容与备注（F2 或点击编辑按钮）。
+    Edit(i64),
+    /// 编辑条目备注（Shift+F2）。
+    EditNote(i64),
     /// 删除记录。
     Delete(i64),
 }
@@ -286,6 +290,16 @@ impl ListState {
         self.more_error = None;
     }
 
+    /// 就地更新一条记录（保持原位置与选中状态）；列表中不存在时返回 `false`。
+    pub fn update_entry(&mut self, updated: HistoryEntry) -> bool {
+        if let Some(slot) = self.entries.iter_mut().find(|entry| entry.id == updated.id) {
+            *slot = updated;
+            true
+        } else {
+            false
+        }
+    }
+
     /// 本地更新收藏状态；收藏筛选下取消收藏会立即移出列表。
     pub fn set_favorite(&mut self, id: i64, value: bool) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
@@ -364,6 +378,11 @@ impl ListState {
             CaptureEvent::Text(capture) => (capture.id, capture.timestamp.as_str()),
             CaptureEvent::Image(capture) => (capture.id, capture.timestamp.as_str()),
         };
+        let existing_note = self
+            .entries
+            .iter()
+            .find(|existing| existing.id == id)
+            .and_then(|existing| existing.note.clone());
         self.upsert_entry(HistoryEntry {
             id,
             timestamp: timestamp.to_owned(),
@@ -372,6 +391,7 @@ impl ListState {
             preview: Some(preview.to_owned()),
             thumbnail_path: thumbnail,
             is_favorite,
+            note: existing_note,
         });
         true
     }
@@ -448,6 +468,7 @@ mod tests {
             preview: Some(format!("preview-{id}")),
             thumbnail_path: None,
             is_favorite: false,
+            note: None,
         }
     }
 
@@ -991,5 +1012,28 @@ mod tests {
         single.restore_entry(only_idx, only);
         assert_eq!(single.selected_index(), Some(0));
         assert_eq!(single.selected_id(), Some(99));
+    }
+
+    #[test]
+    fn update_entry_replaces_in_place_and_capture_preserves_existing_note() {
+        let mut state = ListState::new();
+        let (generation, _, _) = state.begin_first();
+        state.apply_first(generation, vec![entry(1), entry(2), entry(3)]);
+        state.select_index(1);
+
+        let mut edited = entry(2);
+        edited.content = "edited content".to_owned();
+        edited.preview = Some("edited content".to_owned());
+        edited.note = Some("important label".to_owned());
+        assert!(state.update_entry(edited));
+        assert_eq!(state.selected_index(), Some(1));
+        assert_eq!(state.entries[1].content, "edited content");
+        assert_eq!(state.entries[1].note.as_deref(), Some("important label"));
+        assert!(!state.update_entry(entry(999)));
+
+        // 重复复制同一条记录时应保留已附加的备注。
+        assert!(state.on_capture(&text_capture(2, "edited content", false)));
+        assert_eq!(state.entries[0].id, 2);
+        assert_eq!(state.entries[0].note.as_deref(), Some("important label"));
     }
 }

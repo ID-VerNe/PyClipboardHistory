@@ -49,6 +49,13 @@ pub enum DbRequest {
     Delete {
         id: i64,
     },
+    /// 编辑已有条目的内容（仅 TEXT）与/或备注（任意类型）。
+    UpdateEntry {
+        id: i64,
+        content: Option<String>,
+        note: Option<String>,
+        copy_after_save: bool,
+    },
     /// 清空所有非收藏记录（保留收藏条目，先删图片文件再删数据库行）。
     ClearNonFavorites,
 }
@@ -77,6 +84,11 @@ pub enum AppEvent {
     Deleted {
         id: i64,
         result: Result<(), String>,
+    },
+    EntryUpdated {
+        id: i64,
+        copy_after_save: bool,
+        result: Result<HistoryEntry, String>,
     },
     HistoryCleared {
         result: Result<usize, String>,
@@ -350,6 +362,21 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                     }
                     guard.delete_entry(id).map_err(|err| err.to_string())
                 })(),
+            }
+        }
+        DbRequest::UpdateEntry {
+            id,
+            content,
+            note,
+            copy_after_save,
+        } => {
+            let guard = lock_db(db);
+            AppEvent::EntryUpdated {
+                id,
+                copy_after_save,
+                result: guard
+                    .update_entry(id, content.as_deref(), note.as_deref())
+                    .map_err(|err| err.to_string()),
             }
         }
         DbRequest::ClearNonFavorites => {
@@ -690,5 +717,36 @@ mod tests {
             std::path::Path::new(&fav_img_thumb).exists(),
             "过期收藏缩略图应保留"
         );
+    }
+
+    #[test]
+    fn update_entry_request_updates_text_and_note_on_worker() {
+        let (_dir, db, images) = temp_db();
+        let id = seed(&db, "original command", "h-orig-cmd");
+
+        let event = handle_request(
+            &db,
+            &images,
+            DbRequest::UpdateEntry {
+                id,
+                content: Some("fixed command".to_owned()),
+                note: Some("deploy memo".to_owned()),
+                copy_after_save: true,
+            },
+        );
+        match event {
+            AppEvent::EntryUpdated {
+                id: got_id,
+                copy_after_save,
+                result,
+            } => {
+                assert_eq!(got_id, id);
+                assert!(copy_after_save);
+                let entry = result.expect("更新应成功");
+                assert_eq!(entry.content, "fixed command");
+                assert_eq!(entry.note.as_deref(), Some("deploy memo"));
+            }
+            other => panic!("期望 EntryUpdated，实际 {other:?}"),
+        }
     }
 }

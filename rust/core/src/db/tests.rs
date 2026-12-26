@@ -1198,3 +1198,264 @@ fn clear_non_favorites_removes_rows_images_and_invalidates_fuzzy_cache() {
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, fav_text);
 }
+
+#[test]
+fn update_text_entry_syncs_columns_fts_and_fuzzy_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clipboard.db");
+    let id = {
+        let db = Db::open(&path).unwrap();
+        let id = db
+            .add_entry(
+                "TEXT",
+                "old original snippet",
+                "h-orig",
+                Some("old original snippet"),
+                None,
+            )
+            .unwrap();
+        // 预热模糊缓存。
+        assert_eq!(
+            db.fuzzy_search("origianl", HistoryFilter::All, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let entry = db
+            .update_entry(id, Some("更新后的剪贴板模板"), Some("  部署脚本备注  "))
+            .unwrap();
+        assert_eq!(entry.content, "更新后的剪贴板模板");
+        assert_eq!(entry.preview.as_deref(), Some("更新后的剪贴板模板"));
+        assert_eq!(entry.note.as_deref(), Some("部署脚本备注"));
+
+        // 旧文本不再命中 FTS 或模糊搜索。
+        assert!(
+            db.get_history(HistoryFilter::All, Some("original"), 10, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.fuzzy_search("origianl", HistoryFilter::All, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 新文本、新拼音、新备注均命中 FTS。
+        assert_eq!(
+            db.get_history(HistoryFilter::All, Some("剪贴板模板"), 10, 0)
+                .unwrap()[0]
+                .id,
+            id
+        );
+        assert_eq!(
+            db.get_history(HistoryFilter::All, Some("gengxinhoude"), 10, 0)
+                .unwrap()[0]
+                .id,
+            id
+        );
+        assert_eq!(
+            db.get_history(HistoryFilter::All, Some("部署脚本"), 10, 0)
+                .unwrap()[0]
+                .id,
+            id
+        );
+
+        // 模糊搜索同时命中新拼音和备注。
+        assert_eq!(
+            db.fuzzy_search("gengxinho", HistoryFilter::All, 10)
+                .unwrap()[0]
+                .id,
+            id
+        );
+        assert_eq!(
+            db.fuzzy_search("部署脚本备", HistoryFilter::All, 10)
+                .unwrap()[0]
+                .id,
+            id
+        );
+        assert!(!db.fts_health_check().unwrap());
+        id
+    };
+
+    // 重新打开数据库，验证 FTS 健康且仍可搜索，清空备注也生效。
+    let db = Db::open(&path).unwrap();
+    assert!(!db.fts_health_check().unwrap());
+    assert_eq!(
+        db.get_history(HistoryFilter::All, Some("部署脚本"), 10, 0)
+            .unwrap()[0]
+            .id,
+        id
+    );
+
+    let cleared = db.update_entry(id, None, Some("   ")).unwrap();
+    assert!(cleared.note.is_none());
+    assert!(
+        db.get_history(HistoryFilter::All, Some("部署脚本"), 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn update_image_entry_updates_note_only_and_makes_it_searchable() {
+    let (_dir, db) = temp_db();
+    let img_id = db
+        .add_entry(
+            "IMAGE",
+            "images/screenshot.png",
+            "h-img-note",
+            Some("[Image]"),
+            Some("thumbs/screenshot.webp"),
+        )
+        .unwrap();
+
+    // 即使传入 content，图片条目也只更新 note，绝不改写图片路径。
+    let entry = db
+        .update_entry(
+            img_id,
+            Some("should be ignored"),
+            Some("architecture diagram"),
+        )
+        .unwrap();
+    assert_eq!(entry.content, "images/screenshot.png");
+    assert_eq!(
+        entry.thumbnail_path.as_deref(),
+        Some("thumbs/screenshot.webp")
+    );
+    assert_eq!(entry.note.as_deref(), Some("architecture diagram"));
+
+    // FTS5 搜索（All 与 Image 筛选）命中图片备注。
+    let hits = db
+        .get_history(HistoryFilter::Image, Some("architecture"), 10, 0)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, img_id);
+
+    // 模糊搜索（All 筛选）也能通过备注 typo 命中图片，但不污染 Text 筛选。
+    let fuzzy_all = db
+        .fuzzy_search("archtecture", HistoryFilter::All, 10)
+        .unwrap();
+    assert_eq!(fuzzy_all.len(), 1);
+    assert_eq!(fuzzy_all[0].id, img_id);
+    assert!(
+        db.fuzzy_search("archtecture", HistoryFilter::Text, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn update_entry_rejects_empty_text_and_duplicate_content() {
+    let (_dir, db) = temp_db();
+    let first = db
+        .add_entry(
+            "TEXT",
+            "first clip",
+            &crate::clipboard::text_hash("first clip"),
+            None,
+            None,
+        )
+        .unwrap();
+    let second = db
+        .add_entry(
+            "TEXT",
+            "second clip",
+            &crate::clipboard::text_hash("second clip"),
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 纯空白文本保存必须被拒绝。
+    assert!(matches!(
+        db.update_entry(first, Some("   \n\t  "), Some("note")),
+        Err(DbError::EmptyContent)
+    ));
+    assert_eq!(db.get_by_id(first).unwrap().unwrap().content, "first clip");
+
+    // 改为与 second 相同内容时必须拒绝保存，且不覆盖任一记录。
+    assert!(matches!(
+        db.update_entry(first, Some("second clip"), Some("edited copy")),
+        Err(DbError::DuplicateContent)
+    ));
+    let first_entry = db.get_by_id(first).unwrap().unwrap();
+    assert_eq!(first_entry.content, "first clip");
+    assert_eq!(first_entry.note, None);
+    assert_eq!(db.history_count().unwrap(), 2, "不应删除或新增条目");
+    assert_eq!(
+        db.get_by_id(second).unwrap().unwrap().content,
+        "second clip"
+    );
+
+    // 不存在的 id 返回 NotFound。
+    assert!(matches!(
+        db.update_entry(999_999, Some("x"), None),
+        Err(DbError::NotFound(999_999))
+    ));
+}
+
+#[test]
+fn legacy_db_without_note_column_upgrades_fts_once_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+
+    // 构造旧版数据库：clipboard_history 无 note 列，clipboard_history_fts 只有 4 列且无 AU 触发器。
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE clipboard_history (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+              data_type TEXT NOT NULL,
+              content TEXT NOT NULL,
+              preview TEXT,
+              preview_base64 TEXT,
+              is_favorite INTEGER DEFAULT 0 NOT NULL,
+              thumbnail_path TEXT,
+              content_hash TEXT,
+              content_pinyin TEXT,
+              content_initials TEXT
+            );
+            CREATE VIRTUAL TABLE clipboard_history_fts USING fts5(
+              content, preview, content_pinyin, content_initials,
+              content='clipboard_history', content_rowid=id, tokenize='trigram'
+            );
+            CREATE TRIGGER clipboard_history_ai AFTER INSERT ON clipboard_history BEGIN
+              INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials)
+              VALUES (new.id, new.content, new.preview, new.content_pinyin, new.content_initials);
+            END;
+            CREATE TRIGGER clipboard_history_ad AFTER DELETE ON clipboard_history BEGIN
+              INSERT INTO clipboard_history_fts(clipboard_history_fts, rowid, content, preview, content_pinyin, content_initials)
+              VALUES ('delete', old.id, old.content, old.preview, old.content_pinyin, old.content_initials);
+            END;
+            INSERT INTO clipboard_history (data_type, content, preview, content_hash)
+            VALUES ('TEXT', 'legacy snippet', 'legacy snippet', 'h-legacy');
+            "#,
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path).unwrap();
+    assert!(db.column_exists("clipboard_history", "note").unwrap());
+    assert!(db.column_exists("clipboard_history_fts", "note").unwrap());
+    assert!(master_has(&db, "trigger", "clipboard_history_au"));
+    assert!(!db.fts_health_check().unwrap());
+
+    let existing = db
+        .get_history(HistoryFilter::All, Some("legacy"), 10, 0)
+        .unwrap();
+    assert_eq!(existing.len(), 1);
+    assert!(existing[0].note.is_none());
+
+    // 升级后可以直接添加备注并搜索。
+    let id = existing[0].id;
+    db.update_entry(id, None, Some("upgraded-memo")).unwrap();
+    let by_note = db
+        .get_history(HistoryFilter::All, Some("upgraded-memo"), 10, 0)
+        .unwrap();
+    assert_eq!(by_note.len(), 1);
+    assert_eq!(by_note[0].id, id);
+    assert!(!db.fts_health_check().unwrap());
+}
