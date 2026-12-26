@@ -549,6 +549,15 @@ impl PyClipApp {
         }
     }
 
+    /// 清空搜索词并立即重新加载当前筛选下的第一页（跳过防抖并保持搜索框聚焦）。
+    fn clear_search(&mut self) {
+        self.query.clear();
+        self.list.query.clear();
+        self.debounce.reset();
+        self.pending_focus = true;
+        self.reload_first(false);
+    }
+
     /// 窗口重新获得焦点：重置搜索/筛选并刷新第一页。
     ///
     /// egui 0.38 没有独立的“窗口已显示”事件，用焦点 false→true 近似；
@@ -1066,7 +1075,10 @@ impl PyClipApp {
                     }
                 }
                 KeyboardAction::DeleteSelected => {
-                    if let Some(id) = self.list.selected_id() {
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
+                        && let Some(id) = self.list.selected_id()
+                    {
                         self.handle_row_action(ctx, RowAction::Delete(id));
                         self.scroll_to_selected = true;
                     }
@@ -1127,7 +1139,7 @@ impl PyClipApp {
         if let Some(text) = self.debounce.poll(now, ime_busy) {
             println!("[search] 防抖触发查询: {text:?}");
             self.list.query = text;
-            self.reload_first(true);
+            self.reload_first(false);
             return;
         }
         if self.debounce.has_pending() {
@@ -1564,27 +1576,63 @@ impl PyClipApp {
     }
 
     fn render_search(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut self.query)
-                .id_salt("clipboard-search")
-                .hint_text("搜索剪贴板历史（Ctrl+F）")
-                .font(FontId::proportional(14.0))
-                .text_color(palette.text)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(palette.field)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(10.0)
-                        .inner_margin(Margin {
-                            left: 12,
-                            right: 12,
-                            top: 9,
-                            bottom: 9,
-                        }),
+        let has_query = !self.query.is_empty();
+        let mut clear_clicked = false;
+        let mut response = None;
+        ui.horizontal(|ui| {
+            let clear_btn_size = 22.0;
+            let clear_reserve = if has_query {
+                clear_btn_size + ui.spacing().item_spacing.x
+            } else {
+                0.0
+            };
+            // 预留搜索框左右内边距（12 + 8），避免加号按钮被挤出行外。
+            let input_width = (ui.available_width() - clear_reserve - 20.0).max(60.0);
+            response = Some(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .id_salt("clipboard-search")
+                        .hint_text("搜索剪贴板历史（Ctrl+F）")
+                        .font(FontId::proportional(14.0))
+                        .text_color(palette.text)
+                        .desired_width(input_width)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(palette.field)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(10.0)
+                                .inner_margin(Margin {
+                                    left: 12,
+                                    right: 8,
+                                    top: 7,
+                                    bottom: 7,
+                                }),
+                        ),
                 ),
-        );
+            );
+            if has_query {
+                ui.scope(|ui| {
+                    ui.spacing_mut().button_padding = Vec2::ZERO;
+                    let clear_btn = ui
+                        .add_sized(
+                            Vec2::new(clear_btn_size, clear_btn_size),
+                            egui::Button::new(RichText::new("×").size(14.0).color(palette.muted))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(6.0),
+                        )
+                        .on_hover_text("清空搜索");
+                    if clear_btn.clicked() {
+                        clear_clicked = true;
+                    }
+                });
+            }
+        });
+        let response = response.expect("搜索框应在每帧渲染");
         self.search_id = Some(response.id);
-        if response.changed() {
+        if clear_clicked {
+            self.clear_search();
+        } else if response.changed() {
             self.debounce.note_change(&self.query, Instant::now());
             // 输入事件所在帧的 logic 已经跑过，这里主动安排下一次轮询。
             ctx.request_repaint_after(DEFAULT_DEBOUNCE);
@@ -1612,7 +1660,7 @@ impl PyClipApp {
                         .min_size(Vec2::new(0.0, 26.0));
                 if ui.add(button).clicked() && self.list.filter != filter {
                     self.list.filter = filter;
-                    self.reload_first(true);
+                    self.reload_first(false);
                 }
             }
 
@@ -1774,14 +1822,17 @@ impl PyClipApp {
 
         if self.list.entries.is_empty() {
             if self.list.loading_first {
-                placeholder_card(ui, palette, "正在加载剪贴板历史…");
+                placeholder_card(ui, palette, "正在加载剪贴板历史…", None);
             } else if let Some(error) = self.list.error.clone() {
                 if error_card(ui, palette, &error, "重试查询") {
                     self.reload_first(false);
                 }
             } else {
                 let (title, hint) = empty_message(self.list.filter, &self.list.query);
-                placeholder_card(ui, palette, &format!("{title}\n{hint}"));
+                let action = (!self.list.query.trim().is_empty()).then_some("清空搜索");
+                if placeholder_card(ui, palette, &format!("{title}\n{hint}"), action) {
+                    self.clear_search();
+                }
             }
             return;
         }
@@ -1996,15 +2047,7 @@ impl PyClipApp {
     fn render_footer(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         ui.add_space(4.0);
         let count = self.list.entries.len();
-        let (text, retry) = if self.list.loading_more {
-            ("正在加载更多…".to_owned(), false)
-        } else if self.list.more_error.is_some() {
-            ("加载更多失败，点击重试".to_owned(), true)
-        } else if self.list.has_more {
-            ("滚动加载更多".to_owned(), false)
-        } else {
-            ("已加载全部".to_owned(), false)
-        };
+        let (text, retry) = footer_status_text(&self.list);
         ui.horizontal(|ui| {
             let label = ui.add(
                 egui::Label::new(
@@ -2559,7 +2602,13 @@ fn empty_message(filter: Filter, query: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn placeholder_card(ui: &mut egui::Ui, palette: &Palette, message: &str) {
+fn placeholder_card(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    message: &str,
+    action: Option<&str>,
+) -> bool {
+    let mut clicked = false;
     egui::Frame::NONE
         .fill(palette.card)
         .stroke(Stroke::new(1.0, palette.border))
@@ -2576,8 +2625,27 @@ fn placeholder_card(ui: &mut egui::Ui, palette: &Palette, message: &str) {
                     };
                     ui.label(rich);
                 }
+                if let Some(action_label) = action {
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(action_label)
+                                    .size(12.0)
+                                    .color(palette.on_accent),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(8.0)
+                            .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        clicked = true;
+                    }
+                }
             });
         });
+    clicked
 }
 
 fn error_card(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> bool {
@@ -2851,9 +2919,24 @@ fn consume_list_keyboard_action(
     })
 }
 
-/// 判断 Esc 是否应隐藏窗口：仅当自动隐藏开启时生效。
+/// 计算列表底栏状态文案及是否允许点击重试。
 ///
-/// `--no-auto-hide` 用于调试/常驻可见，此时 Esc 既不隐藏也不退出。
+/// 列表已有可见条目且正在刷新第一页（搜索防抖/切换筛选/清空搜索）时，
+/// 展示轻量的刷新提示，避免整页闪白到加载卡片。
+fn footer_status_text(list: &ListState) -> (&'static str, bool) {
+    if list.loading_first && !list.entries.is_empty() {
+        ("正在更新列表…", false)
+    } else if list.loading_more {
+        ("正在加载更多…", false)
+    } else if list.more_error.is_some() {
+        ("加载更多失败，点击重试", true)
+    } else if list.has_more {
+        ("滚动加载更多", false)
+    } else {
+        ("已加载全部", false)
+    }
+}
+
 fn escape_hides_window(auto_hide: bool, escape_pressed: bool) -> bool {
     auto_hide && escape_pressed
 }
@@ -2936,9 +3019,9 @@ fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
 mod tests {
     use super::{
         ClearConfirmAction, KeyboardAction, Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2,
-        consume_list_keyboard_action, escape_hides_window, paint_failed_image_hover_preview,
-        paint_text_hover_preview, pos2, render_clear_confirm_bar, render_row,
-        scroll_offset_for_row, should_auto_hide, slot_badge_label,
+        consume_list_keyboard_action, escape_hides_window, footer_status_text,
+        paint_failed_image_hover_preview, paint_text_hover_preview, pos2, render_clear_confirm_bar,
+        render_row, scroll_offset_for_row, should_auto_hide, slot_badge_label,
     };
     use crate::format::TimestampFormatter;
     use crate::preview::{
@@ -4587,5 +4670,324 @@ mod tests {
                 RowAction::PasteAuto(20),
             ]
         );
+
+        // 场景 6：首屏加载中按 Delete 不得删除尚未刷新完成的旧行；加载完成后恢复。
+        let mut app = test_app(None);
+        app.list.entries = vec![image_entry(10), image_entry(20)];
+        app.list.select_index(0);
+        app.list.loading_first = true;
+
+        run_key(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(
+            app.dispatched_row_actions.is_empty(),
+            "首屏加载中不得删除旧行"
+        );
+
+        app.list.loading_first = false;
+        run_key(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(app.dispatched_row_actions, vec![RowAction::Delete(10)]);
+    }
+
+    #[test]
+    fn clear_search_resets_query_debounce_focus_and_keeps_rows_during_reload() {
+        let (_dir, db_path, text_id, image_id, _, _) = seed_temp_db();
+        let ctx = egui::Context::default();
+        let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+        app.list.filter = crate::list::Filter::Text;
+        app.query = "hello".to_owned();
+        app.list.query = "hello".to_owned();
+        app.debounce.note_change("hello", Instant::now());
+        let gen_before = app.list.generation;
+
+        app.clear_search();
+
+        assert!(app.query.is_empty());
+        assert!(app.list.query.is_empty());
+        assert!(!app.debounce.has_pending());
+        assert!(app.pending_focus);
+        assert_eq!(app.list.filter, crate::list::Filter::Text);
+        assert_eq!(app.list.generation, gen_before + 1);
+        assert!(app.list.loading_first);
+        assert_eq!(app.list.entries.len(), 2);
+
+        app.shutdown("clear_search test");
+    }
+
+    #[test]
+    fn search_bar_inline_clear_button_resets_query_and_keeps_focus() {
+        let (_dir, db_path, text_id, image_id, _, _) = seed_temp_db();
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+        app.query = "hello".to_owned();
+        app.list.query = "hello".to_owned();
+        app.debounce.note_change("hello", Instant::now());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let bar_rect = RefCell::new(Rect::NOTHING);
+
+        let render = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                let ui_ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            let top = ui.cursor().min;
+                            let width = ui.available_width();
+                            app.render_search(ui, &palette, &ui_ctx);
+                            let bottom = ui.cursor().min.y;
+                            if *bar_rect.borrow() == Rect::NOTHING && bottom > top.y {
+                                *bar_rect.borrow_mut() =
+                                    Rect::from_min_max(top, pos2(top.x + width, bottom));
+                            }
+                        });
+                });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        let rect = *bar_rect.borrow();
+        let clear_pos = pos2(rect.right() - 18.0, rect.center().y);
+        let gen_before = app.list.generation;
+
+        render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(clear_pos),
+                egui::Event::PointerButton {
+                    pos: clear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: clear_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert!(app.query.is_empty(), "点击搜索栏内联清空按钮应清空输入框");
+        assert!(app.list.query.is_empty(), "应同步清空生效搜索词");
+        assert!(!app.debounce.has_pending(), "应取消待触发防抖");
+        assert_eq!(app.list.generation, gen_before + 1, "应立即触发重新加载");
+        assert!(app.list.loading_first);
+        assert_eq!(app.list.entries.len(), 2, "重新加载期间应保留已有可见行");
+        let search_id = app.search_id.expect("应记录搜索框 Id");
+        assert!(
+            ctx.memory(|m| m.has_focus(search_id)),
+            "点击内联清空按钮后应保持搜索框聚焦"
+        );
+
+        app.shutdown("inline search clear test");
+    }
+
+    #[test]
+    fn empty_search_card_clear_button_resets_query_and_reloads() {
+        let (_dir, db_path, _, _, _, _) = seed_temp_db();
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        app.query = "no-such-item".to_owned();
+        app.list.query = "no-such-item".to_owned();
+        app.list.entries.clear();
+        app.debounce.note_change("no-such-item", Instant::now());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let card_rect = RefCell::new(Rect::NOTHING);
+
+        let render = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                let ui_ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            let top = ui.cursor().min;
+                            let width = ui.available_width();
+                            app.render_body(ui, &palette, &ui_ctx);
+                            let bottom = ui.cursor().min.y;
+                            if *card_rect.borrow() == Rect::NOTHING && bottom > top.y {
+                                *card_rect.borrow_mut() =
+                                    Rect::from_min_max(top, pos2(top.x + width, bottom));
+                            }
+                        });
+                });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        let rect = *card_rect.borrow();
+        let button_pos = pos2(rect.center().x, rect.bottom() - 30.0);
+        let gen_before = app.list.generation;
+
+        render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(button_pos),
+                egui::Event::PointerButton {
+                    pos: button_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: button_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert!(app.query.is_empty(), "点击空搜索卡片按钮应清空输入框");
+        assert!(app.list.query.is_empty(), "点击空搜索卡片按钮应清空搜索词");
+        assert!(!app.debounce.has_pending());
+        assert!(app.pending_focus);
+        assert_eq!(app.list.generation, gen_before + 1);
+        assert!(app.list.loading_first);
+
+        app.shutdown("empty search card clear test");
+    }
+
+    #[test]
+    fn debounced_search_and_filter_switch_keep_rows_visible_with_footer_status() {
+        let (_dir, db_path, text_id, image_id, _, _) = seed_temp_db();
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
+        session.stop_monitor();
+        let mut app = test_app(Some(session));
+        app.list.entries = load_all_from_db(&db_path, &[text_id, image_id]);
+
+        // 1) 防抖触发搜索：保留已有行并进入 loading_first，底栏显示“正在更新列表…”。
+        let past = Instant::now() - super::DEFAULT_DEBOUNCE - Duration::from_millis(50);
+        app.debounce.note_change("keep", past);
+        app.poll_search(&ctx);
+        assert_eq!(app.list.query, "keep");
+        assert!(app.list.loading_first);
+        assert_eq!(
+            app.list.entries.len(),
+            2,
+            "防抖搜索期间不应清空已展示的历史行"
+        );
+        assert_eq!(footer_status_text(&app.list), ("正在更新列表…", false));
+
+        // 收到 FirstPage 后底栏恢复正常状态。
+        let generation = app.list.generation;
+        app.handle_event(super::AppEvent::FirstPage {
+            generation,
+            result: Ok(vec![long_text_entry(1)]),
+        });
+        assert!(!app.list.loading_first);
+        assert_eq!(footer_status_text(&app.list), ("已加载全部", false));
+
+        // 2) 切换筛选标签：同样保留已有行并进入 loading_first。
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let filter_rect = RefCell::new(Rect::NOTHING);
+        let render_filters = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            let top = ui.cursor().min;
+                            let width = ui.available_width();
+                            app.render_filters(ui, &palette);
+                            let bottom = ui.cursor().min.y;
+                            if *filter_rect.borrow() == Rect::NOTHING && bottom > top.y {
+                                *filter_rect.borrow_mut() =
+                                    Rect::from_min_max(top, pos2(top.x + width, bottom));
+                            }
+                        });
+                });
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        render_filters(&mut app, vec![]);
+        render_filters(&mut app, vec![]);
+        let rect = *filter_rect.borrow();
+        // 沿筛选条横向点击第二个标签（文本）。
+        let mut switched = false;
+        let mut x = rect.left() + 50.0;
+        while x < rect.left() + 140.0 {
+            let pos = pos2(x, rect.center().y);
+            render_filters(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            render_filters(
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            if app.list.filter != crate::list::Filter::All {
+                switched = true;
+                break;
+            }
+            x += 8.0;
+        }
+        assert!(switched, "应成功点击切换到其他筛选标签");
+        assert!(app.list.loading_first);
+        assert_eq!(
+            app.list.entries.len(),
+            1,
+            "切换筛选标签期间应保留已有可见行"
+        );
+        assert_eq!(footer_status_text(&app.list), ("正在更新列表…", false));
+
+        app.shutdown("stable reload test");
     }
 }
