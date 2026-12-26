@@ -14,6 +14,8 @@ pub enum CapturePayload {
         height: u32,
         rgba: Vec<u8>,
     },
+    /// 文件/文件夹路径列表（来自 Windows `CF_HDROP`）。
+    Files(Vec<String>),
 }
 
 /// 剪贴板读取器：每个 tick 调用一次。
@@ -21,7 +23,7 @@ pub trait ClipboardReader {
     /// 读取当前剪贴板文本；本 tick 无新内容时返回 `None`。
     fn read(&mut self) -> Option<String>;
 
-    /// 读取当前剪贴板内容，图片优先。
+    /// 读取当前剪贴板内容（文件优先于图片与文本）。
     ///
     /// 默认实现退化为文本读取，保证仅实现 `read` 的测试 reader 继续可用。
     fn read_capture(&mut self) -> Option<CapturePayload> {
@@ -41,7 +43,7 @@ pub trait ClipboardReader {
 #[path = "windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub use windows::WindowsClipboardReader;
+pub use windows::{WindowsClipboardReader, write_files_to_clipboard};
 /// 当前平台的默认读取器类型。
 #[cfg(windows)]
 pub type DefaultClipboardReader = WindowsClipboardReader;
@@ -50,7 +52,7 @@ pub type DefaultClipboardReader = WindowsClipboardReader;
 #[path = "fallback.rs"]
 mod fallback;
 #[cfg(not(windows))]
-pub use fallback::ArboardReader;
+pub use fallback::{ArboardReader, write_files_to_clipboard};
 /// 当前平台的默认读取器类型。
 #[cfg(not(windows))]
 pub type DefaultClipboardReader = ArboardReader;

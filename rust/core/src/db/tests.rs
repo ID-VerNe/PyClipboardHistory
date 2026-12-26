@@ -1459,3 +1459,73 @@ fn legacy_db_without_note_column_upgrades_fts_once_cleanly() {
     assert_eq!(by_note[0].id, id);
     assert!(!db.fts_health_check().unwrap());
 }
+
+#[test]
+fn files_filter_fts_pinyin_and_fuzzy_search() {
+    let (_dir, db) = temp_db();
+
+    let text_id = db
+        .add_entry("TEXT", "普通文本 welcome", "h-txt", Some("普通文本"), None)
+        .unwrap();
+    let img_id = db
+        .add_entry(
+            "IMAGE",
+            "C:\\images\\pic.png",
+            "h-img",
+            Some("[Image]"),
+            None,
+        )
+        .unwrap();
+    let files_content =
+        "C:\\Users\\Alice\\项目资料\\季度报告.pdf\nC:\\Users\\Alice\\项目资料\\architecture.md";
+    let files_id = db
+        .add_entry(
+            "FILES",
+            files_content,
+            &crate::clipboard::files_hash(files_content),
+            Some("季度报告.pdf 等 2 项"),
+            None,
+        )
+        .unwrap();
+
+    // HistoryFilter::Files 仅返回 FILES 行。
+    let files_only = db.get_history(HistoryFilter::Files, None, 10, 0).unwrap();
+    assert_eq!(files_only.len(), 1);
+    assert_eq!(files_only[0].id, files_id);
+    assert_eq!(files_only[0].data_type, "FILES");
+
+    // 按文件名、父目录、中文全拼与首字母搜索均能命中 FILES 条目。
+    for query in ["季度报告", "architecture", "项目资料", "jidubaogao", "jdbg"] {
+        let hits = db
+            .get_history(HistoryFilter::Files, Some(query), 10, 0)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "查询 {query:?} 应命中 FILES 条目");
+        assert_eq!(hits[0].id, files_id);
+    }
+
+    // 模糊搜索应尊重 HistoryFilter::Files 与 HistoryFilter::Text。
+    let fuzzy_files = db
+        .fuzzy_search("archtecture", HistoryFilter::Files, 10)
+        .unwrap();
+    assert_eq!(fuzzy_files.len(), 1);
+    assert_eq!(fuzzy_files[0].id, files_id);
+
+    let fuzzy_text_miss = db
+        .fuzzy_search("archtecture", HistoryFilter::Text, 10)
+        .unwrap();
+    assert!(
+        fuzzy_text_miss.is_empty(),
+        "TEXT 筛选不应混入 FILES 模糊结果"
+    );
+
+    let fuzzy_files_miss = db
+        .fuzzy_search("welocme", HistoryFilter::Files, 10)
+        .unwrap();
+    assert!(
+        fuzzy_files_miss.is_empty(),
+        "FILES 筛选不应混入 TEXT 模糊结果"
+    );
+
+    assert_ne!(text_id, files_id);
+    assert_ne!(img_id, files_id);
+}

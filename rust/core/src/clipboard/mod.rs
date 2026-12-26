@@ -4,26 +4,38 @@
 //! 文本与图片先统一为 [`CaptureEvent`]：图片优先，文本兜底；图片编码在独立
 //! 工作线程完成，绝不阻塞轮询线程。
 
+mod files;
 mod monitor;
 mod privacy;
 mod reader;
 
+pub use files::{
+    CF_HDROP_FORMAT, DROPEFFECT_COPY, ExistingPathsSplit, FORMAT_PREFERRED_DROP_EFFECT,
+    FilesCapture, encode_dropfiles_utf16, file_display_name, files_hash, files_preview,
+    normalize_file_paths, parse_dropfiles_bytes, parse_file_paths, partition_existing_paths,
+    partition_paths_with, serialize_file_paths,
+};
 pub use monitor::{ClipboardMonitor, DEFAULT_INTERVAL, MonitorError, TextCapture};
 pub use privacy::{
     FORMAT_CAN_INCLUDE_IN_HISTORY, FORMAT_CAN_UPLOAD_TO_CLOUD, FORMAT_CLIPBOARD_VIEWER_IGNORE,
     FORMAT_EXCLUDE_FROM_MONITOR, PrivacyMarkers, parse_dword,
 };
-pub use reader::{CapturePayload, ClipboardReader, DefaultClipboardReader, default_reader};
+pub use reader::{
+    CapturePayload, ClipboardReader, DefaultClipboardReader, default_reader,
+    write_files_to_clipboard,
+};
 
 pub use crate::image::ImageCapture;
 
-/// 一次成功的剪贴板捕获（文本或图片）。
+/// 一次成功的剪贴板捕获（文本、图片或文件列表）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureEvent {
     /// 文本捕获。
     Text(TextCapture),
     /// 图片捕获。
     Image(ImageCapture),
+    /// 文件/文件夹路径列表捕获。
+    Files(FilesCapture),
 }
 
 /// 计算文本的 MD5（小写十六进制），与 Electron 版 `crypto.createHash('md5')` 一致。

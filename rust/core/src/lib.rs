@@ -13,8 +13,12 @@ pub mod image;
 pub mod search;
 
 pub use clipboard::{
-    CaptureEvent, CapturePayload, ClipboardMonitor, ClipboardReader, DEFAULT_INTERVAL,
-    ImageCapture, MonitorError, TextCapture, default_reader, text_hash, text_preview,
+    CF_HDROP_FORMAT, CaptureEvent, CapturePayload, ClipboardMonitor, ClipboardReader,
+    DEFAULT_INTERVAL, DROPEFFECT_COPY, ExistingPathsSplit, FilesCapture, ImageCapture,
+    MonitorError, TextCapture, default_reader, encode_dropfiles_utf16, file_display_name,
+    files_hash, files_preview, normalize_file_paths, parse_dropfiles_bytes, parse_file_paths,
+    partition_existing_paths, partition_paths_with, serialize_file_paths, text_hash, text_preview,
+    write_files_to_clipboard,
 };
 pub use db::{
     BackfillReport, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES, Db, DbError,

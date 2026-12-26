@@ -249,22 +249,27 @@ pub fn panel_layout(
     }
 }
 
-/// 文本悬停预览的格式化结果与统计信息。
+/// 文本/文件悬停预览的格式化结果与统计信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextPreviewContent {
     /// 保留 `\n`、制表符展开为空格、并受字符与行数上限约束的正文。
     pub body: String,
-    /// 原始文本的总行数。
+    /// 原始文本的总行数（文件条目为路径总数）。
     pub total_lines: usize,
     /// 原始文本的总字符数（Unicode 标量值个数）。
     pub total_chars: usize,
     /// 是否因超出字符或行数上限而被截断。
     pub truncated: bool,
+    /// 可选自定义底部说明文字（例如 `FILES` 条目显示 `"共 3 项"`）。
+    pub caption_override: Option<String>,
 }
 
 impl TextPreviewContent {
-    /// 生成浮层底部说明文字（总行数、字符数与截断提示）。
+    /// 生成浮层底部说明文字（总行数、字符数与截断提示，或文件项数说明）。
     pub fn caption(&self) -> String {
+        if let Some(custom) = &self.caption_override {
+            return custom.clone();
+        }
         if self.truncated {
             format!(
                 "{} 行 · {} 字符 · 预览已截断",
@@ -386,7 +391,20 @@ pub fn format_text_preview(raw: &str, max_chars: usize, max_lines: usize) -> Tex
         total_lines,
         total_chars,
         truncated,
+        caption_override: None,
     }
+}
+
+/// 格式化 `FILES` 条目的悬停预览：逐行展示完整路径列表，底部标注总项数与截断状态。
+pub fn format_files_preview(raw: &str, max_chars: usize, max_lines: usize) -> TextPreviewContent {
+    let mut formatted = format_text_preview(raw, max_chars, max_lines);
+    let count = formatted.total_lines;
+    formatted.caption_override = Some(if formatted.truncated {
+        format!("共 {count} 项 · 预览已截断")
+    } else {
+        format!("共 {count} 项")
+    });
+    formatted
 }
 
 /// 文本/错误提示浮层的几何布局（逻辑像素、屏幕坐标）。
@@ -779,5 +797,18 @@ mod tests {
         assert!(oversized.panel.right() <= screen.right() - SCREEN_MARGIN + 0.01);
         assert!(oversized.panel.top() >= SCREEN_MARGIN);
         assert!(oversized.panel.bottom() <= screen.bottom() - SCREEN_MARGIN + 0.01);
+    }
+
+    #[test]
+    fn format_files_preview_shows_item_count_caption_and_truncation() {
+        let raw = "C:\\Users\\Alice\\a.txt\nC:\\Users\\Alice\\b.txt\nC:\\Users\\Alice\\c.txt";
+        let full = format_files_preview(raw, TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES);
+        assert_eq!(full.body, raw);
+        assert!(!full.truncated);
+        assert_eq!(full.caption(), "共 3 项");
+
+        let capped = format_files_preview(raw, TEXT_PREVIEW_MAX_CHARS, 2);
+        assert!(capped.truncated);
+        assert_eq!(capped.caption(), "共 3 项 · 预览已截断");
     }
 }

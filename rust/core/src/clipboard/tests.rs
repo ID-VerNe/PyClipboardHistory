@@ -505,3 +505,171 @@ fn pause_gates_images_and_default_skip_current_skips_repeating_reader() {
     }
     monitor.stop();
 }
+
+#[test]
+fn captures_files_deduplicates_in_memory_and_bumps_existing_row() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let path = dir.path().join("clipboard.db");
+    let db = Arc::new(Mutex::new(Db::open(&path).expect("打开数据库失败")));
+
+    struct ScriptedPayloadReader {
+        items: Arc<Mutex<VecDeque<Option<CapturePayload>>>>,
+    }
+    impl ClipboardReader for ScriptedPayloadReader {
+        fn read(&mut self) -> Option<String> {
+            None
+        }
+        fn read_capture(&mut self) -> Option<CapturePayload> {
+            self.items.lock().unwrap().pop_front().flatten()
+        }
+    }
+
+    let first_files = vec![
+        r"C:\Users\Alice\文档\季度报告.pdf".to_owned(),
+        r"C:\Users\Alice\文档\附件\".to_owned(),
+    ];
+    let items = Arc::new(Mutex::new(VecDeque::from([
+        Some(CapturePayload::Files(first_files.clone())),
+        // 连续相同列表（含尾斜杠规范化后一致）：应在内存中直接跳过。
+        Some(CapturePayload::Files(vec![
+            r"C:\Users\Alice\文档\季度报告.pdf".to_owned(),
+            r"C:\Users\Alice\文档\附件".to_owned(),
+        ])),
+    ])));
+
+    let (tx, rx) = channel();
+    let mut monitor = ClipboardMonitor::new(Arc::clone(&db), Duration::from_millis(5));
+    monitor
+        .start_with_events_reader(
+            ScriptedPayloadReader {
+                items: Arc::clone(&items),
+            },
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .expect("启动监听失败");
+
+    let first = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("应捕获第一条 FILES 记录");
+    let first_id = match first {
+        CaptureEvent::Files(capture) => {
+            assert_eq!(capture.preview, "季度报告.pdf 等 2 项");
+            assert_eq!(
+                capture.paths,
+                vec![
+                    r"C:\Users\Alice\文档\季度报告.pdf",
+                    r"C:\Users\Alice\文档\附件",
+                ]
+            );
+            capture.id
+        }
+        other => panic!("期望 Files 事件，实际: {other:?}"),
+    };
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "连续相同文件列表应在内存中去重"
+    );
+
+    // 将原记录时间戳改到过去，再先复制一段文本后重新复制相同文件列表，验证 DB 去重并提升时间戳。
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE clipboard_history SET timestamp = '2000-01-01 00:00:00' WHERE id = ?",
+            [first_id],
+        )
+        .unwrap();
+    }
+    {
+        let mut queue = items.lock().unwrap();
+        queue.push_back(Some(CapturePayload::Text("interlude".to_owned())));
+        queue.push_back(Some(CapturePayload::Files(first_files)));
+    }
+
+    let text_event = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("应捕获插曲文本");
+    assert!(matches!(text_event, CaptureEvent::Text(_)));
+
+    let bumped = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("再次复制相同文件列表应命中 DB 去重");
+    match bumped {
+        CaptureEvent::Files(capture) => {
+            assert_eq!(capture.id, first_id, "重复文件列表应复用原 id");
+            assert_ne!(
+                capture.timestamp, "2000-01-01 00:00:00",
+                "重复文件列表应提升 timestamp"
+            );
+        }
+        other => panic!("期望 Files 事件，实际: {other:?}"),
+    }
+
+    monitor.stop();
+    assert_eq!(
+        db.lock().unwrap().history_count().unwrap(),
+        2,
+        "应仅存 1 条 FILES + 1 条 TEXT"
+    );
+}
+
+#[test]
+fn pause_gates_files_and_resume_skips_paused_files() {
+    let (_dir, db) = temp_db();
+
+    struct RepeatingFilesReader {
+        current: Arc<Mutex<Option<CapturePayload>>>,
+    }
+    impl ClipboardReader for RepeatingFilesReader {
+        fn read(&mut self) -> Option<String> {
+            None
+        }
+        fn read_capture(&mut self) -> Option<CapturePayload> {
+            self.current.lock().unwrap().clone()
+        }
+    }
+
+    let current = Arc::new(Mutex::new(None));
+    let (tx, rx) = channel();
+    let mut monitor = ClipboardMonitor::new(Arc::clone(&db), Duration::from_millis(5));
+    monitor.set_paused(true);
+    monitor
+        .start_with_events_reader(
+            RepeatingFilesReader {
+                current: Arc::clone(&current),
+            },
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .expect("启动监听失败");
+
+    *current.lock().unwrap() = Some(CapturePayload::Files(vec![
+        r"C:\secret\keys.txt".to_owned(),
+    ]));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "暂停期间不得捕获文件"
+    );
+
+    monitor.set_paused(false);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "恢复时停留在剪贴板中的文件不得被捕获"
+    );
+    assert_eq!(db.lock().unwrap().history_count().unwrap(), 0);
+
+    *current.lock().unwrap() = Some(CapturePayload::Files(vec![
+        r"C:\public\readme.md".to_owned(),
+    ]));
+    let event = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("恢复后新复制的文件应正常捕获");
+    match event {
+        CaptureEvent::Files(capture) => assert_eq!(capture.preview, "readme.md"),
+        other => panic!("期望 Files 事件，实际: {other:?}"),
+    }
+    monitor.stop();
+}
