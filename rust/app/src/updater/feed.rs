@@ -237,12 +237,7 @@ pub fn evaluate_update_manifest(
             )
         }
     };
-    let html_url = non_empty(manifest.html_url).unwrap_or_else(|| {
-        format!(
-            "{}/tag/v{version}",
-            UpdateEndpoints::default().releases_page
-        )
-    });
+    let html_url = resolve_release_url(Some(&manifest.html_url), &version);
     Ok(Some(UpdateInfo {
         version,
         html_url,
@@ -270,8 +265,7 @@ pub(super) fn evaluate_release(release: GithubRelease, current: &str) -> Option<
     }
     let version = tag.trim_start_matches(['v', 'V']).to_owned();
     let asset = select_installer_asset(&release.assets);
-    let html_url = non_empty(release.html_url.unwrap_or_default())
-        .unwrap_or_else(|| format!("{}/tag/{tag}", UpdateEndpoints::default().releases_page));
+    let html_url = resolve_release_url(release.html_url.as_deref(), &version);
     Some(UpdateInfo {
         version,
         html_url,
@@ -283,9 +277,41 @@ pub(super) fn evaluate_release(release: GithubRelease, current: &str) -> Option<
     })
 }
 
-fn non_empty(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+/// 严格校验发布页 URL：仅允许本仓库的 `https://github.com/<GITHUB_REPO>/releases/...`，
+/// 且禁止 ASCII 控制字符、空白字符、反斜杠、`@` userinfo 与 `..` 路径穿越段。
+pub fn is_allowed_release_url(url: &str) -> bool {
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace() || matches!(c, '\\' | '@'))
+    {
+        return false;
+    }
+    let releases_page = UpdateEndpoints::default().releases_page;
+    if url == releases_page {
+        return true;
+    }
+    let prefix = format!("{releases_page}/");
+    let Some(rest) = url.strip_prefix(&prefix) else {
+        return false;
+    };
+    !rest.is_empty() && !rest.split(['/', '?', '#']).any(|segment| segment == "..")
+}
+
+/// 选用通过校验的发布页 URL，否则回退到基于版本号构造的规范 GitHub Release 地址。
+fn resolve_release_url(candidate: Option<&str>, version: &str) -> String {
+    if let Some(trimmed) = candidate.map(str::trim)
+        && is_allowed_release_url(trimmed)
+    {
+        return trimmed.to_owned();
+    }
+    let releases_page = UpdateEndpoints::default().releases_page;
+    let canonical = format!("{releases_page}/tag/v{version}");
+    if is_allowed_release_url(&canonical) {
+        canonical
+    } else {
+        releases_page
+    }
 }
 
 /// 选择 Inno Setup 安装包（文件名同时包含 `setup` 且以 `.exe` 结尾）。
@@ -581,5 +607,123 @@ mod tests {
             "PyClipboardHistory-setup.exe"
         );
         assert_eq!(sanitize_asset_name("a/b\\c.exe"), "abc.exe");
+    }
+
+    #[test]
+    fn allowed_release_url_accepts_only_repo_github_https_releases() {
+        assert!(is_allowed_release_url(&format!(
+            "https://github.com/{GITHUB_REPO}/releases/tag/v{TEST_VERSION}"
+        )));
+        assert!(is_allowed_release_url(&format!(
+            "https://github.com/{GITHUB_REPO}/releases/latest"
+        )));
+        assert!(is_allowed_release_url(&format!(
+            "https://github.com/{GITHUB_REPO}/releases"
+        )));
+
+        let invalid = [
+            "",
+            "file:///C:/Windows/System32/SECURITY_AUDIT_MARKER.txt",
+            "javascript:alert(1)",
+            "audit-scheme://payload",
+            "ms-msdt:/id",
+            r"\\host\share\payload.exe",
+            r"C:\Windows\System32\calc.exe",
+            "http://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1",
+            "https://evil.example/ID-VerNe/PyClipboardHistory/releases/tag/v1",
+            "https://github.com/other/repo/releases/tag/v1",
+            "https://github.com@evil.example/ID-VerNe/PyClipboardHistory/releases/tag/v1",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1@evil",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/../../evil",
+            r"https://github.com/ID-VerNe/PyClipboardHistory/releases/tag\v1",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1 ",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1\n",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1\r\n",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1\0",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1\x1f",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1\x7f",
+        ];
+        for url in invalid {
+            assert!(
+                !is_allowed_release_url(url),
+                "expected invalid release URL to be rejected: {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_clamps_malicious_html_url_to_canonical_release_url() {
+        let canonical = format!("https://github.com/{GITHUB_REPO}/releases/tag/v{TEST_VERSION}");
+        let malicious_urls = [
+            "file:///C:/Windows/System32/SECURITY_AUDIT_MARKER.txt",
+            "javascript:alert(1)",
+            "audit-scheme://launch",
+            r"\\host\share\evil.exe",
+            r"C:\Windows\System32\calc.exe",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1\nHeader: x",
+            "https://user@github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1",
+        ];
+        for bad_url in malicious_urls {
+            let manifest = serde_json::json!({
+                "schema": 1,
+                "version": TEST_VERSION,
+                "tag": format!("v{TEST_VERSION}"),
+                "html_url": bad_url,
+                "notes": "Security verification test",
+                "signed": { "sums": TEST_SUMS, "sig": TEST_SIG }
+            })
+            .to_string();
+            let info = evaluate_update_manifest(&manifest, "2026.1225.110000", &test_key())
+                .expect("合法签名清单应通过并回退规范 URL")
+                .expect("应发现新版本");
+            assert_eq!(
+                info.html_url, canonical,
+                "malicious html_url {bad_url:?} must be clamped to canonical release URL"
+            );
+        }
+    }
+
+    #[test]
+    fn api_release_clamps_malicious_html_url_to_canonical_release_url() {
+        let canonical = format!("https://github.com/{GITHUB_REPO}/releases/tag/v{TEST_VERSION}");
+        let malicious_urls = [
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "custom-proto://open",
+            r"\\fileserver\share\run.bat",
+            r"C:\Windows\notepad.exe",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1\x07",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v1@evil",
+        ];
+        for bad_url in malicious_urls {
+            let json = serde_json::json!({
+                "tag_name": format!("v{TEST_VERSION}"),
+                "html_url": bad_url,
+                "body": "notes",
+                "assets": []
+            })
+            .to_string();
+            let info = evaluate_latest_release(&json, "2026.1225.110000")
+                .expect("API JSON 应可解析")
+                .expect("应发现新版本");
+            assert_eq!(
+                info.html_url, canonical,
+                "malicious API html_url {bad_url:?} must be clamped to canonical release URL"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_update_base_endpoints_remain_supported() {
+        let endpoints = UpdateEndpoints::from_base("http://127.0.0.1:18080/");
+        assert_eq!(
+            endpoints.manifest_url,
+            format!("http://127.0.0.1:18080/{GITHUB_REPO}/releases/latest/download/update.json")
+        );
+        assert_eq!(
+            endpoints.api_url,
+            format!("http://127.0.0.1:18080/repos/{GITHUB_REPO}/releases/latest")
+        );
     }
 }

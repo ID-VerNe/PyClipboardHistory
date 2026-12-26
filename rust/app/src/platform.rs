@@ -580,6 +580,61 @@ pub fn capture_foreground_window(_ignore_hwnd: isize) -> Option<isize> {
 #[cfg(not(windows))]
 pub fn spawn_auto_paste(_target_hwnd: isize) {}
 
+/// 校验准备交给系统打开的链接：仅允许合法的 `https://` URL，
+/// 拒绝非 HTTPS 协议、本地路径、UNC 路径、`@` userinfo、反斜杠、空白与控制字符。
+pub fn validate_open_url(url: &str) -> Result<&str, String> {
+    if url.is_empty() {
+        return Err("拒绝打开空链接".to_owned());
+    }
+    if url
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("拒绝打开包含控制字符、空白或反斜杠的链接".to_owned());
+    }
+    const HTTPS_PREFIX: &[u8] = b"https://";
+    if url.len() <= HTTPS_PREFIX.len()
+        || !url.as_bytes()[..HTTPS_PREFIX.len()].eq_ignore_ascii_case(HTTPS_PREFIX)
+    {
+        return Err("仅允许打开 https:// 链接".to_owned());
+    }
+    let after_scheme = &url[HTTPS_PREFIX.len()..];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("链接缺少主机名".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("拒绝打开包含用户信息（@）的链接".to_owned());
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, suffix)) = rest.split_once(']') else {
+            return Err("链接中的 IPv6 主机格式无效".to_owned());
+        };
+        if ipv6.is_empty() {
+            return Err("链接缺少主机名".to_owned());
+        }
+        if let Some(port) = suffix.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("链接端口格式无效".to_owned());
+            }
+        } else if !suffix.is_empty() {
+            return Err("链接主机格式无效".to_owned());
+        }
+        ipv6
+    } else if let Some((host_part, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("链接端口格式无效".to_owned());
+        }
+        host_part
+    } else {
+        authority
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return Err("链接主机名无效".to_owned());
+    }
+    Ok(url)
+}
+
 /// 在系统默认浏览器中打开 URL（用于更新横幅“查看发布页”）。
 #[cfg(windows)]
 pub fn open_url(url: &str) -> Result<(), String> {
@@ -587,6 +642,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{PCWSTR, w};
 
+    let url = validate_open_url(url)?;
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let result = ShellExecuteW(
@@ -613,13 +669,14 @@ pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn open_url(_url: &str) -> Result<(), String> {
+pub fn open_url(url: &str) -> Result<(), String> {
+    validate_open_url(url)?;
     Err("打开链接仅支持 Windows".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::filter_foreground_hwnd;
+    use super::{filter_foreground_hwnd, validate_open_url};
 
     #[test]
     fn filter_foreground_ignores_null_and_own_hwnd() {
@@ -627,5 +684,54 @@ mod tests {
         assert_eq!(filter_foreground_hwnd(100, 100), None);
         assert_eq!(filter_foreground_hwnd(200, 100), Some(200));
         assert_eq!(filter_foreground_hwnd(200, 0), Some(200));
+    }
+
+    #[test]
+    fn validate_open_url_accepts_valid_https_urls() {
+        let valid = [
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases/tag/v2026.1225.120000",
+            "HTTPS://github.com/ID-VerNe/PyClipboardHistory/releases/latest",
+            "Https://github.com:443/ID-VerNe/PyClipboardHistory/releases?page=1#top",
+            "https://[::1]:8443/release",
+        ];
+        for url in valid {
+            assert_eq!(validate_open_url(url).expect("合法 HTTPS URL 应通过"), url);
+        }
+    }
+
+    #[test]
+    fn validate_open_url_rejects_unsafe_schemes_paths_and_chars() {
+        let invalid = [
+            "",
+            "http://github.com/ID-VerNe/PyClipboardHistory/releases",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "ms-msdt:/id",
+            "audit-scheme://payload",
+            r"\\host\share\payload.exe",
+            r"C:\Windows\System32\calc.exe",
+            "c:/windows/notepad.exe",
+            "https://",
+            "https:///path",
+            "https://?query=1",
+            "https://:443/path",
+            "https://github.com:abc/path",
+            "https://user@github.com/ID-VerNe/PyClipboardHistory/releases",
+            "https://user:pass@github.com/ID-VerNe/PyClipboardHistory/releases",
+            r"https://github.com\ID-VerNe\PyClipboardHistory",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases ",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases\t",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases\n",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases\r",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases\0",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases\x1f",
+            "https://github.com/ID-VerNe/PyClipboardHistory/releases\x7f",
+        ];
+        for url in invalid {
+            assert!(
+                validate_open_url(url).is_err(),
+                "expected unsafe URL to be rejected: {url:?}"
+            );
+        }
     }
 }

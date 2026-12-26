@@ -1,0 +1,18 @@
+# Hash-pinned release signing dependencies for .github/workflows/release.yml
+# Target runtime: CPython 3.12 on Windows x64 (win_amd64)
+# Install with:
+#   python -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-release.txt
+#
+# Wheels verified against PyPI for win_amd64 / cp312:
+#   - cryptography-51.0.1-cp311-abi3-win_amd64.whl
+#   - cffi-2.1.1-cp312-cp312-win_amd64.whl
+#   - pycparser-3.12-py3-none-any.whl
+
+cffi==2.1.1 \
+    --hash=sha256:f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a
+
+cryptography==51.0.1 \
+    --hash=sha256:4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854
+
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
