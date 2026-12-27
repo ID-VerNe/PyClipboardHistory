@@ -6,8 +6,12 @@
 /// 一次剪贴板读取的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapturePayload {
-    /// 文本内容。
-    Text(String),
+    /// 文本内容及可选富文本负载（Windows `HTML Format` / `Rich Text Format`）。
+    Text {
+        text: String,
+        html_content: Option<String>,
+        rtf_content: Option<String>,
+    },
     /// 图片像素（RGBA8）与尺寸。
     Image {
         width: u32,
@@ -16,6 +20,17 @@ pub enum CapturePayload {
     },
     /// 文件/文件夹路径列表（来自 Windows `CF_HDROP`）。
     Files(Vec<String>),
+}
+
+impl CapturePayload {
+    /// 构造不带富文本格式的纯文本捕获负载。
+    pub fn plain_text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            html_content: None,
+            rtf_content: None,
+        }
+    }
 }
 
 /// 一次剪贴板读取的完整结果（负载 + 可选来源进程可执行文件名）。
@@ -36,7 +51,7 @@ pub trait ClipboardReader {
     ///
     /// 默认实现退化为文本读取，保证仅实现 `read` 的测试 reader 继续可用。
     fn read_capture(&mut self) -> Option<CapturePayload> {
-        self.read().map(CapturePayload::Text)
+        self.read().map(CapturePayload::plain_text)
     }
 
     /// 设置是否跳过 Windows 标准隐私剪贴板格式；非 Windows 或测试 reader 默认忽略。
@@ -68,7 +83,7 @@ pub trait ClipboardReader {
 #[path = "windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub use windows::{WindowsClipboardReader, write_files_to_clipboard};
+pub use windows::{WindowsClipboardReader, write_files_to_clipboard, write_rich_text_to_clipboard};
 /// 当前平台的默认读取器类型。
 #[cfg(windows)]
 pub type DefaultClipboardReader = WindowsClipboardReader;
@@ -77,7 +92,7 @@ pub type DefaultClipboardReader = WindowsClipboardReader;
 #[path = "fallback.rs"]
 mod fallback;
 #[cfg(not(windows))]
-pub use fallback::{ArboardReader, write_files_to_clipboard};
+pub use fallback::{ArboardReader, write_files_to_clipboard, write_rich_text_to_clipboard};
 /// 当前平台的默认读取器类型。
 #[cfg(not(windows))]
 pub type DefaultClipboardReader = ArboardReader;

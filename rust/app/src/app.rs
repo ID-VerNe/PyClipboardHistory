@@ -138,6 +138,8 @@ enum KeyboardAction {
     SelectLast,
     PasteSelected,
     CopySelectedOnly,
+    PasteSelectedPlainText,
+    CopySelectedPlainTextOnly,
     DeleteSelected,
     EditSelected,
     EditSelectedNote,
@@ -766,7 +768,7 @@ impl PyClipApp {
                         self.set_info_notice("已保存修改");
                     }
                     if copy_after_save {
-                        self.copy_entry_to_clipboard(ctx, id, false);
+                        self.copy_entry_to_clipboard(ctx, id, false, false);
                     }
                 }
                 Err(message) => {
@@ -1898,6 +1900,22 @@ impl PyClipApp {
                         self.handle_row_action(ctx, RowAction::Paste(id));
                     }
                 }
+                KeyboardAction::PasteSelectedPlainText => {
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
+                        && let Some(id) = self.list.selected_id()
+                    {
+                        self.handle_row_action(ctx, RowAction::PastePlainTextAuto(id));
+                    }
+                }
+                KeyboardAction::CopySelectedPlainTextOnly => {
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
+                        && let Some(id) = self.list.selected_id()
+                    {
+                        self.handle_row_action(ctx, RowAction::CopyPlainText(id));
+                    }
+                }
                 KeyboardAction::DeleteSelected => {
                     if !self.flush_pending_search(ime_busy)
                         && !self.search_results_stale()
@@ -1987,8 +2005,10 @@ impl PyClipApp {
         #[cfg(test)]
         self.dispatched_row_actions.push(action);
         match action {
-            RowAction::Paste(id) => self.copy_entry_to_clipboard(ctx, id, false),
-            RowAction::PasteAuto(id) => self.copy_entry_to_clipboard(ctx, id, true),
+            RowAction::Paste(id) => self.copy_entry_to_clipboard(ctx, id, false, false),
+            RowAction::PasteAuto(id) => self.copy_entry_to_clipboard(ctx, id, true, false),
+            RowAction::CopyPlainText(id) => self.copy_entry_to_clipboard(ctx, id, false, true),
+            RowAction::PastePlainTextAuto(id) => self.copy_entry_to_clipboard(ctx, id, true, true),
             RowAction::ToggleFavorite(id) => {
                 let Some(current) = self
                     .list
@@ -2023,7 +2043,14 @@ impl PyClipApp {
     }
 
     /// 将指定条目写回系统剪贴板并隐藏窗口；`auto_paste` 为 true 时在支持环境下恢复焦点并发送 `Ctrl+V`。
-    fn copy_entry_to_clipboard(&mut self, ctx: &egui::Context, id: i64, auto_paste: bool) {
+    /// `plain_text_only` 为 true 时对富文本条目仅写入 `CF_UNICODETEXT` 纯文本，且不修改库中富文本列。
+    fn copy_entry_to_clipboard(
+        &mut self,
+        ctx: &egui::Context,
+        id: i64,
+        auto_paste: bool,
+        plain_text_only: bool,
+    ) {
         let Some(entry) = self
             .list
             .entries
@@ -2053,7 +2080,21 @@ impl PyClipApp {
             },
             None => entry.preview.clone().unwrap_or_default(),
         };
-        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+        let (html, rtf) = if !plain_text_only && entry.has_rich_text {
+            match self.session.as_ref() {
+                Some(session) => match session.get_rich_formats(entry.id) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("[paste] 读取富文本格式失败，回退为纯文本: {err}");
+                        (None, None)
+                    }
+                },
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        match platform::write_rich_text_to_clipboard(&text, html.as_deref(), rtf.as_deref()) {
             Ok(()) => self.finish_clipboard_write(ctx, entry.id, auto_paste),
             Err(err) => self.set_notice(format!("写入剪贴板失败：{err}")),
         }
@@ -3703,6 +3744,23 @@ fn render_row(
                         )
                         .selectable(false),
                     );
+                    if let Some(rich_badge) = rich_text_badge_label(entry.has_html, entry.has_rtf) {
+                        egui::Frame::NONE
+                            .fill(palette.badge_bg)
+                            .corner_radius(4.0)
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(rich_badge)
+                                            .size(9.5)
+                                            .strong()
+                                            .color(palette.accent),
+                                    )
+                                    .selectable(false),
+                                );
+                            });
+                    }
                 }
                 if line_count > 1 {
                     ui.add(
@@ -3746,6 +3804,15 @@ fn render_row(
                         .on_hover_text("编辑内容或备注 (F2 / Shift+F2)");
                     if edit.clicked() {
                         actions.push(RowAction::Edit(entry.id));
+                    }
+                    if entry.has_rich_text {
+                        let plain_btn = action_button(ui, "纯文本", palette, palette.muted)
+                            .on_hover_text(
+                                "仅复制纯文本 (Ctrl+Alt+C) · Ctrl+Shift+Enter 纯文本粘贴",
+                            );
+                        if plain_btn.clicked() {
+                            actions.push(RowAction::CopyPlainText(entry.id));
+                        }
                     }
                     ui.add(
                         egui::Label::new(
@@ -4285,6 +4352,17 @@ fn type_label(data_type: &str) -> &str {
         "IMAGE" => "图片",
         "FILES" => "文件",
         other => other,
+    }
+}
+
+/// 富文本条目在卡片顶部显示的紧凑格式徽标：`HTML` 优先于 `RTF`。
+fn rich_text_badge_label(has_html: bool, has_rtf: bool) -> Option<&'static str> {
+    if has_html {
+        Some("HTML")
+    } else if has_rtf {
+        Some("RTF")
+    } else {
+        None
     }
 }
 
@@ -5503,6 +5581,18 @@ fn consume_list_keyboard_action(
         if input.consume_key(egui::Modifiers::NONE, egui::Key::F2) {
             return Some(KeyboardAction::EditSelected);
         }
+        if input.consume_key(
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+            egui::Key::Enter,
+        ) {
+            return Some(KeyboardAction::PasteSelectedPlainText);
+        }
+        if input.consume_key(
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT),
+            egui::Key::C,
+        ) {
+            return Some(KeyboardAction::CopySelectedPlainTextOnly);
+        }
         if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter) {
             return Some(KeyboardAction::CopySelectedOnly);
         }
@@ -5806,6 +5896,9 @@ mod tests {
             char_count: Some(char_count),
             image_path: None,
             first_file_path: None,
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         }
     }
 
@@ -5824,6 +5917,9 @@ mod tests {
             char_count: Some(char_count),
             image_path: None,
             first_file_path: None,
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         }
     }
 
@@ -5841,6 +5937,9 @@ mod tests {
             char_count: Some(text.chars().count()),
             image_path: None,
             first_file_path: None,
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         }
     }
 
@@ -5857,6 +5956,9 @@ mod tests {
             char_count: None,
             image_path: Some("C:/images/img_1.png".to_owned()),
             first_file_path: None,
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         }
     }
 
@@ -5946,6 +6048,9 @@ mod tests {
             char_count: Some(17),
             image_path: None,
             first_file_path: Some("C:/a.txt".to_owned()),
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         };
         assert!(
             hover_row(&files, |r| r.center()).is_some(),
@@ -7999,6 +8104,9 @@ mod tests {
             char_count: Some(30),
             image_path: None,
             first_file_path: Some(r"C:\Users\Alice\Docs\report.pdf".to_owned()),
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         };
         let summary = super::files_row_summary(&single);
         assert_eq!(summary.primary_name, "report.pdf");
@@ -8017,6 +8125,9 @@ mod tests {
             char_count: Some(26),
             image_path: None,
             first_file_path: Some(r"C:\report.pdf".to_owned()),
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         };
         let summary = super::files_row_summary(&multi);
         assert_eq!(summary.primary_name, "report.pdf");
@@ -8477,6 +8588,9 @@ mod tests {
             char_count: None,
             image_path: Some("img_10.png".to_owned()),
             first_file_path: None,
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         };
         let files_entry = HistoryEntrySummary {
             id: 11,
@@ -8490,6 +8604,9 @@ mod tests {
             char_count: Some(40),
             image_path: None,
             first_file_path: Some(r"C:\Users\Alice\Docs\report.pdf".to_owned()),
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         };
         app.list.entries = vec![image_entry, files_entry];
 
@@ -8804,5 +8921,102 @@ mod tests {
         assert_eq!(super::type_label("IMAGE"), "图片");
         assert_eq!(super::type_label("FILES"), "文件");
         assert_eq!(super::type_label("CUSTOM"), "CUSTOM");
+    }
+
+    #[test]
+    fn rich_text_badge_label_prefers_html_then_rtf() {
+        assert_eq!(super::rich_text_badge_label(false, false), None);
+        assert_eq!(super::rich_text_badge_label(true, false), Some("HTML"));
+        assert_eq!(super::rich_text_badge_label(true, true), Some("HTML"));
+        assert_eq!(super::rich_text_badge_label(false, true), Some("RTF"));
+    }
+
+    #[test]
+    fn plain_text_shortcuts_dispatch_correctly() {
+        let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        let ctrl_alt = egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT);
+
+        assert_eq!(
+            run_key_frame(egui::Key::Enter, ctrl_shift, false, 6, false, false).0,
+            Some(KeyboardAction::PasteSelectedPlainText),
+            "Ctrl+Shift+Enter 应映射为纯文本自动粘贴"
+        );
+        assert_eq!(
+            run_key_frame(egui::Key::C, ctrl_alt, false, 6, false, false).0,
+            Some(KeyboardAction::CopySelectedPlainTextOnly),
+            "Ctrl+Alt+C 应映射为纯文本仅复制"
+        );
+        // IME 组合期间不截获。
+        assert_eq!(
+            run_key_frame(egui::Key::Enter, ctrl_shift, true, 6, false, false).0,
+            None
+        );
+        assert_eq!(
+            run_key_frame(egui::Key::C, ctrl_alt, true, 6, false, false).0,
+            None
+        );
+
+        let mut app = test_app(None);
+        let mut rich = short_text_entry(33);
+        rich.has_rich_text = true;
+        rich.has_html = true;
+        app.list.entries = vec![rich];
+        app.list.select_index(0);
+
+        let ctx = egui::Context::default();
+        for (key, modifiers) in [(egui::Key::Enter, ctrl_shift), (egui::Key::C, ctrl_alt)] {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.handle_input(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            app.dispatched_row_actions,
+            vec![
+                RowAction::PastePlainTextAuto(33),
+                RowAction::CopyPlainText(33),
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_text_row_exposes_plain_text_button_and_preserves_single_click_paste() {
+        let mut entry = short_text_entry(77);
+        entry.has_rich_text = true;
+        entry.has_html = true;
+
+        // 点击卡片正文区域仍触发普通单击复制（RowAction::Paste）。
+        let (_, body_actions) = click_row(&entry, |rect| {
+            pos2(rect.left() + 24.0, rect.bottom() - 16.0)
+        });
+        assert_eq!(body_actions, vec![RowAction::Paste(77)]);
+
+        // 扫描顶部操作区，确认存在能触发 RowAction::CopyPlainText(77) 的「纯文本」按钮。
+        let (card_rect, _) = click_row(&entry, |rect| pos2(rect.left() - 20.0, rect.top() - 20.0));
+        let mut saw_plain_text_button = false;
+        let top_y = card_rect.top() + 18.0;
+        let mut x = card_rect.left() + 4.0;
+        while x < card_rect.right() - 4.0 {
+            let (_, actions) = click_row(&entry, |_| pos2(x, top_y));
+            if actions == vec![RowAction::CopyPlainText(77)] {
+                saw_plain_text_button = true;
+                break;
+            }
+            x += 8.0;
+        }
+        assert!(
+            saw_plain_text_button,
+            "富文本卡片顶部操作栏应包含触发 RowAction::CopyPlainText 的「纯文本」按钮"
+        );
     }
 }

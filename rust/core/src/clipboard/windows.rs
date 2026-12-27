@@ -25,6 +25,10 @@ use super::super::files::{
     CF_HDROP_FORMAT, DROPEFFECT_COPY, encode_dropfiles_utf16, parse_dropfiles_bytes,
 };
 use super::super::privacy::{PrivacyMarkers, extract_executable_name, parse_dword};
+use super::super::rich_text::{
+    CF_UNICODETEXT_FORMAT, MAX_RICH_FORMAT_BYTES, encode_utf8_nul, encode_utf16_nul,
+    parse_rich_format_bytes,
+};
 use super::{CapturePayload, CapturedItem, ClipboardReader};
 
 /// 判断是否需要读取剪贴板：序号变化（或首次读取）才读取。
@@ -110,6 +114,25 @@ fn read_clipboard_dword(format_id: u32) -> Option<u32> {
     value
 }
 
+/// 缓存 Windows 富文本剪贴板格式 ID（`HTML Format` 与 `Rich Text Format`），避免重复注册。
+#[derive(Debug, Clone, Copy)]
+struct RichTextFormatIds {
+    html: u32,
+    rtf: u32,
+}
+
+impl RichTextFormatIds {
+    fn get() -> &'static Self {
+        static IDS: OnceLock<RichTextFormatIds> = OnceLock::new();
+        IDS.get_or_init(|| unsafe {
+            Self {
+                html: RegisterClipboardFormatW(w!("HTML Format")),
+                rtf: RegisterClipboardFormatW(w!("Rich Text Format")),
+            }
+        })
+    }
+}
+
 /// 缓存 `"Preferred DropEffect"` 剪贴板格式 ID。
 fn preferred_drop_effect_format() -> u32 {
     static FORMAT_ID: OnceLock<u32> = OnceLock::new();
@@ -186,6 +209,70 @@ pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// 将纯文本与可选的 `HTML Format` / `Rich Text Format` 原子写入 Windows 剪贴板。
+///
+/// 若 `html` 与 `rtf` 均为空或缺失，直接回退 `arboard::Clipboard::set_text`；
+/// 否则在单次 `OpenClipboardGuard` 会话内清空剪贴板并依次写入 `CF_UNICODETEXT` 与可用富文本格式。
+pub fn write_rich_text_to_clipboard(
+    plain: &str,
+    html: Option<&str>,
+    rtf: Option<&str>,
+) -> Result<(), String> {
+    let html = html.filter(|s| !s.is_empty());
+    let rtf = rtf.filter(|s| !s.is_empty());
+    if html.is_none() && rtf.is_none() {
+        return Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(plain.to_owned()))
+            .map_err(|err| err.to_string());
+    }
+
+    let rich_ids = RichTextFormatIds::get();
+    let utf16_bytes = encode_utf16_nul(plain);
+    let html_bytes = html.map(encode_utf8_nul);
+    let rtf_bytes = rtf.map(encode_utf8_nul);
+
+    let _guard = OpenClipboardGuard::open()
+        .ok_or_else(|| "无法打开剪贴板（可能正被其他程序占用）".to_owned())?;
+    // SAFETY: 已持有 `OpenClipboardGuard`。
+    unsafe { EmptyClipboard() }.map_err(|err| format!("清空剪贴板失败: {err}"))?;
+    set_clipboard_bytes(CF_UNICODETEXT_FORMAT, &utf16_bytes)?;
+    if rich_ids.html != 0
+        && let Some(bytes) = html_bytes.as_deref()
+    {
+        set_clipboard_bytes(rich_ids.html, bytes)?;
+    }
+    if rich_ids.rtf != 0
+        && let Some(bytes) = rtf_bytes.as_deref()
+    {
+        set_clipboard_bytes(rich_ids.rtf, bytes)?;
+    }
+    Ok(())
+}
+
+/// 在已打开的剪贴板中读取指定富文本格式的原始字节（受 2 MiB 上限约束）。
+fn read_clipboard_rich_format(format_id: u32) -> Option<String> {
+    if !is_format_available(format_id) {
+        return None;
+    }
+    // SAFETY: 仅在持有 `OpenClipboardGuard` 期间调用；返回句柄归系统所有，不得释放。
+    let handle = unsafe { GetClipboardData(format_id) }.ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    // 允许少量尾部 NUL 对齐填充（GlobalAlloc 对齐粒度），超过上限则直接跳过不锁定复制。
+    if size == 0 || size > MAX_RICH_FORMAT_BYTES + 64 {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `GlobalLock` 返回非空指针且有效长度至少为 `size`。
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+    let parsed = parse_rich_format_bytes(bytes);
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    parsed
+}
+
 /// 在已打开的剪贴板中读取 `CF_HDROP` 文件路径列表；不存在或畸形时返回 `None`。
 fn read_clipboard_files() -> Option<Vec<String>> {
     if !is_format_available(CF_HDROP_FORMAT) {
@@ -209,19 +296,51 @@ fn read_clipboard_files() -> Option<Vec<String>> {
     parsed
 }
 
-/// 打开剪贴板，读取标准隐私格式标记与 `CF_HDROP` 文件列表（由调用方决定是否按标记跳过）。
-fn inspect_privacy_and_files(
-    ids: &PrivacyFormatIds,
-) -> Option<(PrivacyMarkers, Option<Vec<String>>)> {
+/// 单次打开剪贴板检查得到的结果：隐私标记、`CF_HDROP` 文件列表及可选 HTML/RTF 富文本负载。
+struct ClipboardInspection {
+    markers: PrivacyMarkers,
+    files: Option<Vec<String>>,
+    html_content: Option<String>,
+    rtf_content: Option<String>,
+}
+
+/// 打开剪贴板，读取标准隐私格式标记、`CF_HDROP` 文件列表，以及在包含文本时的 HTML/RTF 负载。
+fn inspect_clipboard(
+    privacy_ids: &PrivacyFormatIds,
+    rich_ids: &RichTextFormatIds,
+    filter_privacy_formats: bool,
+) -> Option<ClipboardInspection> {
     let _guard = OpenClipboardGuard::open()?;
     let markers = PrivacyMarkers {
-        exclude_from_monitor: is_format_available(ids.exclude_from_monitor),
-        clipboard_viewer_ignore: is_format_available(ids.clipboard_viewer_ignore),
-        can_include_in_history: read_clipboard_dword(ids.can_include_in_history),
-        can_upload_to_cloud: read_clipboard_dword(ids.can_upload_to_cloud),
+        exclude_from_monitor: is_format_available(privacy_ids.exclude_from_monitor),
+        clipboard_viewer_ignore: is_format_available(privacy_ids.clipboard_viewer_ignore),
+        can_include_in_history: read_clipboard_dword(privacy_ids.can_include_in_history),
+        can_upload_to_cloud: read_clipboard_dword(privacy_ids.can_upload_to_cloud),
     };
+    if filter_privacy_formats && markers.should_skip() {
+        return Some(ClipboardInspection {
+            markers,
+            files: None,
+            html_content: None,
+            rtf_content: None,
+        });
+    }
     let files = read_clipboard_files();
-    Some((markers, files))
+    let (html_content, rtf_content) =
+        if files.is_none() && is_format_available(CF_UNICODETEXT_FORMAT) {
+            (
+                read_clipboard_rich_format(rich_ids.html),
+                read_clipboard_rich_format(rich_ids.rtf),
+            )
+        } else {
+            (None, None)
+        };
+    Some(ClipboardInspection {
+        markers,
+        files,
+        html_content,
+        rtf_content,
+    })
 }
 
 /// RAII 进程句柄守卫，保证离开作用域时总是调用 `CloseHandle`。
@@ -285,17 +404,19 @@ pub struct WindowsClipboardReader {
     last_sequence: Option<u32>,
     last_error_sequence: Option<u32>,
     privacy_formats: &'static PrivacyFormatIds,
+    rich_formats: &'static RichTextFormatIds,
     filter_privacy_formats: bool,
 }
 
 impl WindowsClipboardReader {
-    /// 创建读取器；`arboard::Clipboard` 延迟到首次读取时初始化，隐私格式 ID 立即缓存。
+    /// 创建读取器；`arboard::Clipboard` 延迟到首次读取时初始化，隐私与富文本格式 ID 立即缓存。
     pub fn new() -> Self {
         Self {
             clipboard: None,
             last_sequence: None,
             last_error_sequence: None,
             privacy_formats: PrivacyFormatIds::get(),
+            rich_formats: RichTextFormatIds::get(),
             filter_privacy_formats: true,
         }
     }
@@ -335,13 +456,14 @@ impl ClipboardReader for WindowsClipboardReader {
     }
 
     fn read_with_source(&mut self) -> Option<(String, Option<String>)> {
-        let (sequence, _, source_process) = self.next_capturable()?;
+        let (sequence, _, _, _, source_process) = self.next_capturable()?;
         let text = self.try_read_text(sequence)?;
         Some((text, source_process))
     }
 
     fn read_capture_with_source(&mut self) -> Option<CapturedItem> {
-        let (sequence, files, source_process) = self.next_capturable()?;
+        let (sequence, files, html_content, rtf_content, source_process) =
+            self.next_capturable()?;
         if let Some(paths) = files {
             return Some(CapturedItem {
                 payload: CapturePayload::Files(paths),
@@ -362,7 +484,13 @@ impl ClipboardReader for WindowsClipboardReader {
                 height: image.height as u32,
                 rgba: image.bytes.into_owned(),
             }),
-            Ok(_) => self.try_read_text(sequence).map(CapturePayload::Text),
+            Ok(_) => self
+                .try_read_text(sequence)
+                .map(|text| CapturePayload::Text {
+                    text,
+                    html_content,
+                    rtf_content,
+                }),
             Err(err) => {
                 // 纯文本剪贴板读取图片必然失败，属正常情况，不刷日志。
                 if !matches!(err, arboard::Error::ContentNotAvailable)
@@ -371,7 +499,12 @@ impl ClipboardReader for WindowsClipboardReader {
                     self.last_error_sequence = Some(sequence);
                     eprintln!("pyclip: 读取剪贴板图片失败（序号 {sequence}）: {err}");
                 }
-                self.try_read_text(sequence).map(CapturePayload::Text)
+                self.try_read_text(sequence)
+                    .map(|text| CapturePayload::Text {
+                        text,
+                        html_content,
+                        rtf_content,
+                    })
             }
         }?;
 
@@ -390,25 +523,44 @@ impl ClipboardReader for WindowsClipboardReader {
 }
 
 impl WindowsClipboardReader {
-    /// 序号变化时打开剪贴板，返回序号、`CF_HDROP` 文件列表与来源进程名。
+    /// 序号变化时打开剪贴板，返回序号、`CF_HDROP` 文件列表、HTML/RTF 负载与来源进程名。
     ///
     /// - 只在序号变化时读取；即使本次因隐私标记或读取失败跳过，同一序号也不会重复处理。
     /// - 开启隐私格式过滤时，带标准隐私标记的内容直接跳过。
     /// - 来源进程解析失败（例如提权进程）时返回 `None`（fail-open），不阻塞轮询。
-    fn next_capturable(&mut self) -> Option<(u32, Option<Vec<String>>, Option<String>)> {
+    #[allow(clippy::type_complexity)]
+    fn next_capturable(
+        &mut self,
+    ) -> Option<(
+        u32,
+        Option<Vec<String>>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
         // SAFETY: 该函数无参数、不涉及指针，仅查询当前窗口站的剪贴板序号。
         let current = unsafe { GetClipboardSequenceNumber() };
         if !should_read(self.last_sequence, current) {
             return None;
         }
         let source_process = resolve_source_process_name();
-        let (markers, files) = inspect_privacy_and_files(self.privacy_formats)?;
+        let inspection = inspect_clipboard(
+            self.privacy_formats,
+            self.rich_formats,
+            self.filter_privacy_formats,
+        )?;
         // 先记账再判定：即使本次因隐私格式跳过或后续读取失败，同一序号也不会被反复重试。
         self.last_sequence = Some(current);
-        if self.filter_privacy_formats && markers.should_skip() {
+        if self.filter_privacy_formats && inspection.markers.should_skip() {
             return None;
         }
-        Some((current, files, source_process))
+        Some((
+            current,
+            inspection.files,
+            inspection.html_content,
+            inspection.rtf_content,
+            source_process,
+        ))
     }
 
     /// 读取文本；空文本返回 `None`。

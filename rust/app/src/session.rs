@@ -237,6 +237,13 @@ impl DbSession {
             .map_err(|err| err.to_string())
     }
 
+    /// 同步按需读取单条记录的 `(html_content, rtf_content)`（仅在粘贴/复制富文本条目时调用）。
+    pub fn get_rich_formats(&self, id: i64) -> Result<(Option<String>, Option<String>), String> {
+        lock_db(&self.db)
+            .get_rich_formats(id)
+            .map_err(|err| err.to_string())
+    }
+
     /// 同步读取单个应用设置项（单行查询，供启动时恢复快捷键等轻量配置）。
     pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, String> {
         lock_db(&self.db)

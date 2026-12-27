@@ -8,6 +8,7 @@ mod files;
 mod monitor;
 mod privacy;
 mod reader;
+mod rich_text;
 
 pub use files::{
     CF_HDROP_FORMAT, DROPEFFECT_COPY, ExistingPathsSplit, FORMAT_PREFERRED_DROP_EFFECT,
@@ -23,7 +24,11 @@ pub use privacy::{
 };
 pub use reader::{
     CapturePayload, CapturedItem, ClipboardReader, DefaultClipboardReader, default_reader,
-    write_files_to_clipboard,
+    write_files_to_clipboard, write_rich_text_to_clipboard,
+};
+pub use rich_text::{
+    CF_UNICODETEXT_FORMAT, FORMAT_HTML, FORMAT_RTF, MAX_RICH_FORMAT_BYTES, encode_utf8_nul,
+    encode_utf16_nul, parse_rich_format_bytes,
 };
 
 pub use crate::image::ImageCapture;
