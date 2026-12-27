@@ -14,9 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pyclip_core::{
-    CaptureEvent, ClearMode, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntry, HistoryFilter,
-    ImageStore, MIN_FUZZY_QUERY_CHARS, PrivacyConfig, PruneReport, RetentionPolicy, StorageStats,
-    run_one_shot_cleanup, score_fuzzy_candidates,
+    CaptureEvent, ClearMode, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntrySummary,
+    HistoryFilter, ImageStore, MIN_FUZZY_QUERY_CHARS, PrivacyConfig, PruneReport, RetentionPolicy,
+    StorageStats, run_one_shot_cleanup, score_fuzzy_candidates,
 };
 
 use crate::list::PAGE_SIZE;
@@ -70,6 +70,10 @@ pub enum DbRequest {
     BulkClear {
         mode: ClearMode,
     },
+    /// 按需读取单条记录的完整文本/文件路径内容（供 300 ms 悬停预览使用）。
+    FetchHoverContent {
+        id: i64,
+    },
 }
 
 /// 查询线程 / 监听线程发回 UI 的事件。
@@ -77,17 +81,17 @@ pub enum DbRequest {
 pub enum AppEvent {
     FirstPage {
         generation: u64,
-        result: Result<Vec<HistoryEntry>, String>,
+        result: Result<Vec<HistoryEntrySummary>, String>,
     },
     MorePage {
         generation: u64,
         offset: usize,
-        result: Result<Vec<HistoryEntry>, String>,
+        result: Result<Vec<HistoryEntrySummary>, String>,
     },
     /// 模糊兜底结果；`generation` 用于丢弃过期响应。
     FuzzyResults {
         generation: u64,
-        result: Result<Vec<HistoryEntry>, String>,
+        result: Result<Vec<HistoryEntrySummary>, String>,
     },
     FavoriteToggled {
         id: i64,
@@ -100,7 +104,7 @@ pub enum AppEvent {
     EntryUpdated {
         id: i64,
         copy_after_save: bool,
-        result: Result<HistoryEntry, String>,
+        result: Result<HistoryEntrySummary, String>,
     },
     RetentionStateLoaded {
         result: Result<(RetentionPolicy, StorageStats), String>,
@@ -111,6 +115,10 @@ pub enum AppEvent {
     BulkCleared {
         mode: ClearMode,
         result: Result<(usize, StorageStats), String>,
+    },
+    HoverContentLoaded {
+        id: i64,
+        result: Result<Option<String>, String>,
     },
     Captured(CaptureEvent),
 }
@@ -165,9 +173,10 @@ impl DbSession {
         let worker = thread::Builder::new()
             .name("pyclip-db-queries".to_owned())
             .spawn(move || {
-                // 启动自动保留策略清理放在后台工作线程首步执行：
-                // 既不阻塞 UI 线程，又能保证首屏 LoadFirst 读到已清理的数据。
+                // 启动自动保留策略清理与旧库行数/字符数回填放在后台工作线程首步执行：
+                // 既不阻塞 UI 线程，又能保证首屏 LoadFirst 读到已清理且带统计列的数据。
                 run_startup_prune(&worker_db, &worker_images);
+                run_startup_backfill_metrics(&worker_db);
 
                 while let Ok(request) = request_rx.recv() {
                     let event = handle_request(&worker_db, &worker_images, request);
@@ -214,6 +223,18 @@ impl DbSession {
     /// 图片目录（供 GUI 回贴时校验与读取原图）。
     pub fn image_store(&self) -> &ImageStore {
         &self.images
+    }
+
+    /// 共享数据库连接句柄（供后台回贴工作线程按需读取单条内容）。
+    pub fn db_handle(&self) -> Arc<Mutex<Db>> {
+        Arc::clone(&self.db)
+    }
+
+    /// 同步读取单条记录的完整 `content`（单行主键查询，供文本粘贴与编辑器按需加载）。
+    pub fn get_entry_content(&self, id: i64) -> Result<Option<String>, String> {
+        lock_db(&self.db)
+            .get_entry_content(id)
+            .map_err(|err| err.to_string())
     }
 
     /// 同步读取单个应用设置项（单行查询，供启动时恢复快捷键等轻量配置）。
@@ -371,7 +392,7 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                     } else {
                         let guard = lock_db(db);
                         guard
-                            .fetch_entries_by_ids(&ids)
+                            .fetch_entry_summaries_by_ids(&ids)
                             .map_err(|err| err.to_string())
                     }
                 }
@@ -388,7 +409,7 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
             AppEvent::FirstPage {
                 generation,
                 result: guard
-                    .get_history(filter, query.as_deref(), PAGE_SIZE, 0)
+                    .get_history_summaries(filter, query.as_deref(), PAGE_SIZE, 0)
                     .map_err(|err| err.to_string()),
             }
         }
@@ -403,7 +424,7 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                 generation,
                 offset,
                 result: guard
-                    .get_history(filter, query.as_deref(), PAGE_SIZE, offset as i64)
+                    .get_history_summaries(filter, query.as_deref(), PAGE_SIZE, offset as i64)
                     .map_err(|err| err.to_string()),
             }
         }
@@ -413,29 +434,38 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                 id,
                 result: guard
                     .toggle_favorite(id)
-                    .and_then(|()| guard.get_by_id(id))
+                    .and_then(|()| guard.get_entry_summary_by_id(id))
                     .map(|entry| entry.map(|entry| entry.is_favorite).unwrap_or(false))
                     .map_err(|err| err.to_string()),
             }
         }
         DbRequest::Delete { id } => {
-            let guard = lock_db(db);
-            AppEvent::Deleted {
-                id,
-                result: (|| {
-                    let entry = guard.get_by_id(id).map_err(|err| err.to_string())?;
-                    if let Some(entry) = entry {
-                        if entry.data_type == "IMAGE" {
-                            // 与 Electron 一致：先删原图与缩略图（失败容忍），再删 DB 行。
-                            images.remove_entry_files(
-                                Some(&entry.content),
-                                entry.thumbnail_path.as_deref(),
-                            );
+            let image_to_remove = {
+                let guard = lock_db(db);
+                match guard.get_entry_summary_by_id(id) {
+                    Ok(Some(entry)) if entry.data_type == "IMAGE" => {
+                        let pair = (entry.image_path, entry.thumbnail_path);
+                        match guard.delete_entry(id) {
+                            Ok(()) => Ok(Some(pair)),
+                            Err(err) => Err(err.to_string()),
                         }
                     }
-                    guard.delete_entry(id).map_err(|err| err.to_string())
-                })(),
-            }
+                    Ok(_) => guard
+                        .delete_entry(id)
+                        .map(|()| None)
+                        .map_err(|err| err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
+            };
+            let result = match image_to_remove {
+                Ok(Some((orig, thumb))) => {
+                    images.remove_entry_files(orig.as_deref(), thumb.as_deref());
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(err) => Err(err),
+            };
+            AppEvent::Deleted { id, result }
         }
         DbRequest::UpdateEntry {
             id,
@@ -449,6 +479,7 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                 copy_after_save,
                 result: guard
                     .update_entry(id, content.as_deref(), note.as_deref())
+                    .map(|entry| HistoryEntrySummary::from_entry(&entry))
                     .map_err(|err| err.to_string()),
             }
         }
@@ -465,22 +496,30 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
             }
         }
         DbRequest::SaveRetentionPolicy { policy } => {
-            let guard = lock_db(db);
-            AppEvent::RetentionPolicySaved {
-                result: (|| {
+            let step = {
+                let guard = lock_db(db);
+                (|| {
                     guard
                         .set_retention_policy(policy)
                         .map_err(|err| err.to_string())?;
-                    let report = guard
-                        .prune_history_with_policy(images, policy)
+                    let (report, pruned_images) = guard
+                        .prune_history_with_policy_db_only(images, policy)
                         .map_err(|err| err.to_string())?;
                     let saved = guard
                         .get_retention_policy()
                         .map_err(|err| err.to_string())?;
-                    let stats = guard.storage_stats(images).map_err(|err| err.to_string())?;
-                    Ok((saved, report, stats))
-                })(),
-            }
+                    Ok((saved, report, pruned_images))
+                })()
+            };
+            let result = step.and_then(|(saved, report, pruned_images)| {
+                for (orig, thumb) in &pruned_images {
+                    images.remove_entry_files(orig.as_deref(), thumb.as_deref());
+                }
+                let guard = lock_db(db);
+                let stats = guard.storage_stats(images).map_err(|err| err.to_string())?;
+                Ok((saved, report, stats))
+            });
+            AppEvent::RetentionPolicySaved { result }
         }
         DbRequest::BulkClear { mode } => {
             let guard = lock_db(db);
@@ -495,19 +534,50 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
                 })(),
             }
         }
+        DbRequest::FetchHoverContent { id } => {
+            let guard = lock_db(db);
+            AppEvent::HoverContentLoaded {
+                id,
+                result: guard.get_entry_content(id).map_err(|err| err.to_string()),
+            }
+        }
     }
 }
 
-/// 启动时在后台工作线程执行保留策略清理（失败仅记日志，不阻塞启动）。
+/// 启动时在后台工作线程执行保留策略清理：数据库删行后先释放 `Mutex<Db>`，再在锁外删图片文件。
 fn run_startup_prune(db: &Arc<Mutex<Db>>, images: &ImageStore) {
-    let guard = lock_db(db);
-    match guard.prune_history(images) {
-        Ok(report) if report.removed > 0 => println!(
-            "[retention] 启动清理完成：删除 {} 条非收藏记录（含 {} 条图片）",
-            report.removed, report.images_removed
-        ),
-        Ok(_) => {}
+    let outcome = {
+        let guard = lock_db(db);
+        guard.prune_history_db_only(images)
+    };
+    match outcome {
+        Ok((report, pruned_images)) => {
+            for (orig, thumb) in &pruned_images {
+                images.remove_entry_files(orig.as_deref(), thumb.as_deref());
+            }
+            if report.removed > 0 {
+                println!(
+                    "[retention] 启动清理完成：删除 {} 条非收藏记录（含 {} 条图片）",
+                    report.removed, report.images_removed
+                );
+            }
+        }
         Err(err) => eprintln!("[retention] 启动清理失败（已忽略）: {err}"),
+    }
+}
+
+/// 启动时在后台工作线程幂等回填旧库缺失的 `line_count` / `char_count`（失败仅记日志）。
+fn run_startup_backfill_metrics(db: &Arc<Mutex<Db>>) {
+    let outcome = {
+        let guard = lock_db(db);
+        guard.backfill_text_metrics()
+    };
+    match outcome {
+        Ok(updated) if updated > 0 => {
+            println!("[db] 已回填 {updated} 条历史记录的行数与字符数元数据");
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("[db] 行数/字符数回填失败（已忽略）: {err}"),
     }
 }
 
@@ -858,11 +928,60 @@ mod tests {
                 assert_eq!(got_id, id);
                 assert!(copy_after_save);
                 let entry = result.expect("更新应成功");
-                assert_eq!(entry.content, "fixed command");
+                assert_eq!(entry.preview.as_deref(), Some("fixed command"));
                 assert_eq!(entry.note.as_deref(), Some("deploy memo"));
+                assert_eq!(entry.line_count, Some(1));
+                assert_eq!(entry.char_count, Some("fixed command".chars().count()));
+                assert_eq!(
+                    db.lock().unwrap().get_entry_content(id).unwrap().as_deref(),
+                    Some("fixed command")
+                );
             }
             other => panic!("期望 EntryUpdated，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn fetch_hover_content_returns_full_content_on_worker() {
+        let (_dir, db, images) = temp_db();
+        let long_text = "line1\nline2\n".repeat(30);
+        let id = seed(&db, &long_text, "h-hover-long");
+
+        let event = handle_request(&db, &images, DbRequest::FetchHoverContent { id });
+        match event {
+            AppEvent::HoverContentLoaded { id: got_id, result } => {
+                assert_eq!(got_id, id);
+                assert_eq!(result.expect("读取正文应成功"), Some(long_text));
+            }
+            other => panic!("期望 HoverContentLoaded，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_backfill_metrics_populates_legacy_null_rows() {
+        let (_dir, db, _images) = temp_db();
+        let id = {
+            let guard = db.lock().unwrap();
+            let conn = rusqlite::Connection::open(guard.path()).unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_history (timestamp, data_type, content, content_hash, preview)
+                 VALUES ('2026-12-01 10:00:00', 'TEXT', 'alpha\nbeta', 'h-legacy-bf', 'alpha\nbeta')",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        super::run_startup_backfill_metrics(&db);
+
+        let summary = db
+            .lock()
+            .unwrap()
+            .get_entry_summary_by_id(id)
+            .unwrap()
+            .expect("应存在历史记录");
+        assert_eq!(summary.line_count, Some(2));
+        assert_eq!(summary.char_count, Some(10));
     }
 
     #[test]

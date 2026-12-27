@@ -281,49 +281,26 @@ impl TextPreviewContent {
     }
 }
 
-/// 统计文本的逻辑行数：同时兼容 `\r\n`、`\n` 与单独的 `\r`，末尾单个换行不额外计一行。
-pub fn count_lines(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    let mut lines = 1usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                if next < bytes.len() {
-                    lines += 1;
-                }
-                i = next;
-            }
-            b'\n' => {
-                let next = i + 1;
-                if next < bytes.len() {
-                    lines += 1;
-                }
-                i = next;
-            }
-            _ => i += 1,
-        }
-    }
-    lines
-}
+pub use pyclip_core::count_lines;
 
-/// 判断文本/文件卡片在悬停时是否需要展开文本预览浮层。
-///
-/// 当完整条目无换行、无制表符、未超过行内字符上限，且单行渲染宽度能完整放入
-/// 卡片可用宽度内时返回 `false`，避免为短单行条目弹出冗余浮层。
-pub fn should_show_text_preview(raw: &str, single_line_width: f32, available_width: f32) -> bool {
-    if raw.is_empty() {
+/// 判断轻量摘要卡片在悬停时是否需要展开文本预览浮层（无需读取完整 `content`）。
+pub fn should_show_text_preview_for_summary(
+    preview: &str,
+    line_count: Option<usize>,
+    char_count: Option<usize>,
+    single_line_width: f32,
+    available_width: f32,
+) -> bool {
+    if preview.is_empty() && char_count.unwrap_or(0) == 0 {
         return false;
     }
-    for (idx, ch) in raw.chars().enumerate() {
+    if line_count.is_some_and(|n| n > 1) {
+        return true;
+    }
+    if char_count.is_some_and(|n| n > INLINE_PREVIEW_MAX_CHARS) {
+        return true;
+    }
+    for (idx, ch) in preview.chars().enumerate() {
         if ch == '\n' || ch == '\r' || ch == '\t' {
             return true;
         }
@@ -747,25 +724,78 @@ mod tests {
     #[test]
     fn should_show_text_preview_suppresses_short_fitting_single_line() {
         // 空文本不展示。
-        assert!(!should_show_text_preview("", 0.0, 360.0));
+        assert!(!should_show_text_preview_for_summary(
+            "",
+            Some(0),
+            Some(0),
+            0.0,
+            360.0
+        ));
+        assert!(!should_show_text_preview_for_summary(
+            "", None, None, 0.0, 360.0
+        ));
         // 短单行且完整显示在卡片内：不展示冗余浮层。
-        assert!(!should_show_text_preview("hello world", 72.0, 360.0));
-        assert!(!should_show_text_preview("exact fit", 360.0, 360.0));
+        assert!(!should_show_text_preview_for_summary(
+            "hello world",
+            Some(1),
+            Some(11),
+            72.0,
+            360.0
+        ));
+        assert!(!should_show_text_preview_for_summary(
+            "exact fit",
+            Some(1),
+            Some(9),
+            360.0,
+            360.0
+        ));
 
         // 单行超宽被截断：展示。
-        assert!(should_show_text_preview(
+        assert!(should_show_text_preview_for_summary(
             "a long url or command",
+            Some(1),
+            Some(21),
             420.0,
             360.0
         ));
-        // 含换行符：即使很短也展示。
-        assert!(should_show_text_preview("a\nb", 20.0, 360.0));
-        assert!(should_show_text_preview("a\rb", 20.0, 360.0));
+        // 含换行符或持久化行数 > 1：即使很短也展示。
+        assert!(should_show_text_preview_for_summary(
+            "a\nb", None, None, 20.0, 360.0
+        ));
+        assert!(should_show_text_preview_for_summary(
+            "a\rb", None, None, 20.0, 360.0
+        ));
+        assert!(should_show_text_preview_for_summary(
+            "short preview",
+            Some(2),
+            Some(20),
+            20.0,
+            360.0
+        ));
         // 含制表符：展示（恢复缩进）。
-        assert!(should_show_text_preview("a\tb", 20.0, 360.0));
-        // 超过行内 240 字符上限：展示。
+        assert!(should_show_text_preview_for_summary(
+            "a\tb",
+            Some(1),
+            Some(3),
+            20.0,
+            360.0
+        ));
+        // 超过行内 240 字符上限（通过 char_count 或 preview 本身）：展示。
+        assert!(should_show_text_preview_for_summary(
+            "short preview",
+            Some(1),
+            Some(INLINE_PREVIEW_MAX_CHARS + 1),
+            100.0,
+            360.0
+        ));
         let over_inline = "a".repeat(INLINE_PREVIEW_MAX_CHARS + 1);
-        assert!(should_show_text_preview(&over_inline, 100.0, 360.0));
+        assert!(should_show_text_preview_for_summary(
+            &over_inline,
+            None,
+            None,
+            100.0,
+            360.0
+        ));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use super::ImageStore;
 use super::rgba_hash;
-use crate::db::{Db, DbError, HistoryEntry};
+use crate::db::{Db, DbError, HistoryEntry, ImagePathPair};
 
 /// 图片条目的 preview 文案，与 Electron 版一致。
 pub const IMAGE_PREVIEW: &str = "[Image]";
@@ -170,32 +170,47 @@ pub(crate) fn encode_to_paths(
     Ok(())
 }
 
-/// 入库并处理去重：重复内容提升时间戳并删除刚写的文件；新内容插入记录。
+/// 入库并处理去重：重复内容提升时间戳并删除刚写的文件；新内容插入记录并清理淘汰图片文件。
 pub fn finalize_image(db: &Db, prepared: PreparedImage) -> Result<ImageCapture, ImageError> {
+    let (capture, pruned_images) = finalize_image_deferred_unlink(db, prepared)?;
+    if !pruned_images.is_empty() {
+        let store = ImageStore::from_db_path(db.path());
+        for (img, thumb) in &pruned_images {
+            store.remove_entry_files(img.as_deref(), thumb.as_deref());
+        }
+    }
+    Ok(capture)
+}
+
+/// 入库并处理去重，但把淘汰图片文件的删除推迟给调用方（供持有 `Mutex<Db>` 的后台线程在释锁后删除）。
+pub fn finalize_image_deferred_unlink(
+    db: &Db,
+    prepared: PreparedImage,
+) -> Result<(ImageCapture, Vec<ImagePathPair>), ImageError> {
     if let Some(id) = db.get_by_hash(&prepared.hash)? {
         db.bump_timestamp(id)?;
         let entry = db.get_by_id(id)?.ok_or(ImageError::MissingEntry(id))?;
-        // 内容已存在：删除本次刚写的重复文件，保留原记录指向的文件。
-        remove_quietly(&prepared.png_path);
-        remove_quietly(&prepared.thumb_path);
-        return Ok(ImageCapture::from_entry(
-            entry,
-            prepared.width,
-            prepared.height,
-            true,
+        // 内容已存在：把本次刚写的重复文件交给调用方在释锁后删除，保留原记录指向的文件。
+        let dup_pair = (
+            Some(prepared.png_path.to_string_lossy().into_owned()),
+            Some(prepared.thumb_path.to_string_lossy().into_owned()),
+        );
+        return Ok((
+            ImageCapture::from_entry(entry, prepared.width, prepared.height, true),
+            vec![dup_pair],
         ));
     }
 
     let content = prepared.png_path.to_string_lossy().into_owned();
     let thumbnail = prepared.thumb_path.to_string_lossy().into_owned();
-    let id = match db.add_entry(
+    let (id, pruned_images) = match db.add_entry_returning_pruned_images(
         "IMAGE",
         &content,
         &prepared.hash,
         Some(IMAGE_PREVIEW),
         Some(&thumbnail),
     ) {
-        Ok(id) => id,
+        Ok(res) => res,
         Err(err) => {
             // 入库失败：回滚已写文件，避免留下孤儿。
             remove_quietly(&prepared.png_path);
@@ -205,11 +220,9 @@ pub fn finalize_image(db: &Db, prepared: PreparedImage) -> Result<ImageCapture, 
     };
 
     match db.get_by_id(id) {
-        Ok(Some(entry)) => Ok(ImageCapture::from_entry(
-            entry,
-            prepared.width,
-            prepared.height,
-            false,
+        Ok(Some(entry)) => Ok((
+            ImageCapture::from_entry(entry, prepared.width, prepared.height, false),
+            pruned_images,
         )),
         Ok(None) => {
             remove_quietly(&prepared.png_path);

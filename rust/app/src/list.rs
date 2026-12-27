@@ -4,7 +4,9 @@
 
 use std::collections::HashSet;
 
-use pyclip_core::{CaptureEvent, HistoryEntry, HistoryFilter, MIN_FUZZY_QUERY_CHARS};
+use pyclip_core::{
+    CaptureEvent, HistoryEntrySummary, HistoryFilter, MIN_FUZZY_QUERY_CHARS, count_lines,
+};
 
 /// 每页条数（与 Electron 版一致）。
 pub const PAGE_SIZE: i64 = 50;
@@ -82,7 +84,7 @@ pub struct ListState {
     pub filter: Filter,
     /// 已生效（防抖后）的搜索词，空串表示普通列表。
     pub query: String,
-    pub entries: Vec<HistoryEntry>,
+    pub entries: Vec<HistoryEntrySummary>,
     /// 当前键盘选中的行索引；列表为空时为 `None`。
     pub selected: Option<usize>,
     pub has_more: bool,
@@ -106,7 +108,7 @@ impl ListState {
     }
 
     /// 当前选中的条目。
-    pub fn selected_entry(&self) -> Option<&HistoryEntry> {
+    pub fn selected_entry(&self) -> Option<&HistoryEntrySummary> {
         self.selected_index()
             .and_then(|index| self.entries.get(index))
     }
@@ -219,7 +221,7 @@ impl ListState {
     }
 
     /// 应用首屏响应；generation 不匹配时忽略。
-    pub fn apply_first(&mut self, generation: u64, entries: Vec<HistoryEntry>) -> bool {
+    pub fn apply_first(&mut self, generation: u64, entries: Vec<HistoryEntrySummary>) -> bool {
         if generation != self.generation {
             return false;
         }
@@ -233,7 +235,12 @@ impl ListState {
     }
 
     /// 应用下一页响应（按 id 去重）；generation 不匹配时忽略。
-    pub fn apply_more(&mut self, generation: u64, _offset: usize, page: Vec<HistoryEntry>) -> bool {
+    pub fn apply_more(
+        &mut self,
+        generation: u64,
+        _offset: usize,
+        page: Vec<HistoryEntrySummary>,
+    ) -> bool {
         if generation != self.generation {
             return false;
         }
@@ -263,7 +270,7 @@ impl ListState {
     /// 合并模糊兜底结果：按 id 去重追加，并重算 `has_more`。
     ///
     /// generation 不匹配（过期响应）或没有新条目时返回 `false`。
-    pub fn merge_fuzzy(&mut self, generation: u64, fuzzy: Vec<HistoryEntry>) -> bool {
+    pub fn merge_fuzzy(&mut self, generation: u64, fuzzy: Vec<HistoryEntrySummary>) -> bool {
         if generation != self.generation {
             return false;
         }
@@ -300,7 +307,7 @@ impl ListState {
     }
 
     /// 就地更新一条记录（保持原位置与选中状态）；列表中不存在时返回 `false`。
-    pub fn update_entry(&mut self, updated: HistoryEntry) -> bool {
+    pub fn update_entry(&mut self, updated: HistoryEntrySummary) -> bool {
         if let Some(slot) = self.entries.iter_mut().find(|entry| entry.id == updated.id) {
             *slot = updated;
             true
@@ -329,7 +336,7 @@ impl ListState {
     }
 
     /// 本地移除一条记录并返回其原索引与条目，供延迟删除撤销使用。
-    pub fn remove_entry_with_index(&mut self, id: i64) -> Option<(usize, HistoryEntry)> {
+    pub fn remove_entry_with_index(&mut self, id: i64) -> Option<(usize, HistoryEntrySummary)> {
         let index = self.entries.iter().position(|entry| entry.id == id)?;
         let entry = self.entries.remove(index);
         self.adjust_selection_after_removal(Some(index));
@@ -337,7 +344,7 @@ impl ListState {
     }
 
     /// 在指定索引（夹紧到当前列表长度）恢复条目，按 id 去重、截断到上限并重新选中恢复行。
-    pub fn restore_entry(&mut self, index: usize, entry: HistoryEntry) {
+    pub fn restore_entry(&mut self, index: usize, entry: HistoryEntrySummary) {
         let id = entry.id;
         self.entries.retain(|existing| existing.id != id);
         let pos = index.min(self.entries.len());
@@ -347,7 +354,7 @@ impl ListState {
     }
 
     /// 把条目移到顶部（同 id 先移除），并截断到上限。
-    pub fn upsert_entry(&mut self, entry: HistoryEntry) {
+    pub fn upsert_entry(&mut self, entry: HistoryEntrySummary) {
         let id = entry.id;
         self.entries.retain(|existing| existing.id != id);
         self.entries.insert(0, entry);
@@ -390,25 +397,49 @@ impl ListState {
         ) {
             return false;
         }
-        let (id, timestamp) = match event {
-            CaptureEvent::Text(capture) => (capture.id, capture.timestamp.as_str()),
-            CaptureEvent::Image(capture) => (capture.id, capture.timestamp.as_str()),
-            CaptureEvent::Files(capture) => (capture.id, capture.timestamp.as_str()),
+        let (id, timestamp, line_count, char_count, image_path, first_file_path) = match event {
+            CaptureEvent::Text(capture) => (
+                capture.id,
+                capture.timestamp.as_str(),
+                Some(count_lines(&capture.content)),
+                Some(capture.content_len),
+                None,
+                None,
+            ),
+            CaptureEvent::Image(capture) => (
+                capture.id,
+                capture.timestamp.as_str(),
+                None,
+                None,
+                Some(capture.content.clone()),
+                None,
+            ),
+            CaptureEvent::Files(capture) => (
+                capture.id,
+                capture.timestamp.as_str(),
+                Some(capture.paths.len()),
+                Some(capture.content.chars().count()),
+                None,
+                capture.paths.first().cloned(),
+            ),
         };
         let existing_note = self
             .entries
             .iter()
             .find(|existing| existing.id == id)
             .and_then(|existing| existing.note.clone());
-        self.upsert_entry(HistoryEntry {
+        self.upsert_entry(HistoryEntrySummary {
             id,
             timestamp: timestamp.to_owned(),
             data_type: data_type.to_owned(),
-            content: content.to_owned(),
             preview: Some(preview.to_owned()),
             thumbnail_path: thumbnail,
             is_favorite,
             note: existing_note,
+            line_count,
+            char_count,
+            image_path,
+            first_file_path,
         });
         true
     }
@@ -477,16 +508,21 @@ mod tests {
     use super::*;
     use pyclip_core::{FilesCapture, ImageCapture, TextCapture};
 
-    fn entry(id: i64) -> HistoryEntry {
-        HistoryEntry {
+    fn entry(id: i64) -> HistoryEntrySummary {
+        let preview = format!("preview-{id}");
+        let char_count = preview.chars().count();
+        HistoryEntrySummary {
             id,
             timestamp: format!("2026-12-07 10:{id:02}:00"),
             data_type: "TEXT".to_owned(),
-            content: format!("content-{id}"),
-            preview: Some(format!("preview-{id}")),
+            preview: Some(preview),
             thumbnail_path: None,
             is_favorite: false,
             note: None,
+            line_count: Some(1),
+            char_count: Some(char_count),
+            image_path: None,
+            first_file_path: None,
         }
     }
 
@@ -529,7 +565,7 @@ mod tests {
         })
     }
 
-    fn page(count: usize) -> Vec<HistoryEntry> {
+    fn page(count: usize) -> Vec<HistoryEntrySummary> {
         (1..=count as i64).map(entry).collect()
     }
 
@@ -714,7 +750,9 @@ mod tests {
         assert!(state.on_capture(&text_capture(2, "updated", false)));
         let ids: Vec<i64> = state.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, vec![2, 1]);
-        assert_eq!(state.entries[0].content, "updated");
+        assert_eq!(state.entries[0].preview.as_deref(), Some("updated"));
+        assert_eq!(state.entries[0].line_count, Some(1));
+        assert_eq!(state.entries[0].char_count, Some(7));
         assert_eq!(state.entries.len(), 2);
     }
 
@@ -739,7 +777,7 @@ mod tests {
         let entry = &state.entries[0];
         assert_eq!(entry.data_type, "IMAGE");
         assert_eq!(entry.preview.as_deref(), Some("[Image]"));
-        assert_eq!(entry.content, "/tmp/images/img_1.png");
+        assert_eq!(entry.image_path.as_deref(), Some("/tmp/images/img_1.png"));
         assert_eq!(
             entry.thumbnail_path.as_deref(),
             Some("/tmp/images/img_1.png.thumb.webp")
@@ -882,9 +920,9 @@ mod tests {
 
         // 合并到一页后允许继续加载。
         let (generation, _, _) = state.begin_first();
-        let page: Vec<HistoryEntry> = (1..=5).map(entry).collect();
+        let page: Vec<HistoryEntrySummary> = (1..=5).map(entry).collect();
         state.apply_first(generation, page);
-        let extra: Vec<HistoryEntry> = (6..=PAGE_SIZE).map(entry).collect();
+        let extra: Vec<HistoryEntrySummary> = (6..=PAGE_SIZE).map(entry).collect();
         assert!(state.merge_fuzzy(generation, extra));
         assert!(state.has_more);
         assert_eq!(state.entries.len(), PAGE_SIZE as usize);
@@ -1086,12 +1124,11 @@ mod tests {
         state.select_index(1);
 
         let mut edited = entry(2);
-        edited.content = "edited content".to_owned();
         edited.preview = Some("edited content".to_owned());
         edited.note = Some("important label".to_owned());
         assert!(state.update_entry(edited));
         assert_eq!(state.selected_index(), Some(1));
-        assert_eq!(state.entries[1].content, "edited content");
+        assert_eq!(state.entries[1].preview.as_deref(), Some("edited content"));
         assert_eq!(state.entries[1].note.as_deref(), Some("important label"));
         assert!(!state.update_entry(entry(999)));
 

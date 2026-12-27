@@ -14,6 +14,7 @@ mod list;
 mod placement;
 mod platform;
 mod preview;
+mod restore;
 mod session;
 mod system;
 mod texture_cache;

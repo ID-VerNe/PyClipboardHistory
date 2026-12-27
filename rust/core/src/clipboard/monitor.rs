@@ -14,7 +14,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::db::Db;
-use crate::image::{ImageError, ImageStore, finalize_image, prepare_image};
+use crate::image::{ImageError, ImageStore, finalize_image_deferred_unlink, prepare_image};
 
 use super::files::{FilesCapture, files_hash, files_preview, normalize_file_paths};
 use super::privacy::PrivacyConfig;
@@ -249,13 +249,20 @@ impl ClipboardMonitor {
                 .name("pyclip-image-worker".to_string())
                 .spawn(move || {
                     while let Ok(job) = job_rx.recv() {
-                        // 编码/写盘在锁外完成，只有入库阶段短暂持有数据库锁。
+                        // 编码/写盘在锁外完成，只有入库阶段短暂持有数据库锁；
+                        // 淘汰/重复图片文件也在释放数据库锁后再删除。
                         let outcome = prepare_image(&images, job.width, job.height, &job.rgba)
                             .and_then(|prepared| {
-                                let guard = worker_db
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                finalize_image(&guard, prepared)
+                                let (capture, pruned_images) = {
+                                    let guard = worker_db
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    finalize_image_deferred_unlink(&guard, prepared)?
+                                };
+                                for (img, thumb) in &pruned_images {
+                                    images.remove_entry_files(img.as_deref(), thumb.as_deref());
+                                }
+                                Ok(capture)
                             });
                         if let Err(err) = &outcome {
                             eprintln!("pyclip: 图片处理失败: {err}");
@@ -443,25 +450,46 @@ where
     }
 }
 
-/// 写入文本记录并读取回写记录；锁在回调之前释放。
+/// 写入文本记录并读取回写记录；锁在删除淘汰图片文件与回调之前释放。
 fn persist_text(db: &Arc<Mutex<Db>>, text: &str, hash: &str, preview: &str) -> Option<TextCapture> {
     let outcome = {
         let guard = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let db_path = guard.path().to_path_buf();
         guard
-            .add_entry("TEXT", text, hash, Some(preview), None)
-            .and_then(|id| guard.get_by_id(id).map(|entry| (id, entry)))
+            .add_entry_returning_pruned_images("TEXT", text, hash, Some(preview), None)
+            .and_then(|(id, pruned_images)| {
+                guard
+                    .get_by_id(id)
+                    .map(|entry| (id, entry, db_path, pruned_images))
+            })
     };
 
     match outcome {
-        Ok((id, Some(entry))) => Some(TextCapture {
-            id,
-            timestamp: entry.timestamp,
-            preview: preview.to_string(),
-            content_len: text.chars().count(),
-            content: text.to_string(),
-            is_favorite: entry.is_favorite,
-        }),
-        Ok((_id, None)) => None,
+        Ok((id, Some(entry), db_path, pruned_images)) => {
+            if !pruned_images.is_empty() {
+                let store = ImageStore::from_db_path(&db_path);
+                for (img, thumb) in &pruned_images {
+                    store.remove_entry_files(img.as_deref(), thumb.as_deref());
+                }
+            }
+            Some(TextCapture {
+                id,
+                timestamp: entry.timestamp,
+                preview: preview.to_string(),
+                content_len: text.chars().count(),
+                content: text.to_string(),
+                is_favorite: entry.is_favorite,
+            })
+        }
+        Ok((_id, None, db_path, pruned_images)) => {
+            if !pruned_images.is_empty() {
+                let store = ImageStore::from_db_path(&db_path);
+                for (img, thumb) in &pruned_images {
+                    store.remove_entry_files(img.as_deref(), thumb.as_deref());
+                }
+            }
+            None
+        }
         Err(err) => {
             eprintln!("pyclip: 写入剪贴板历史失败: {err}");
             None
@@ -495,7 +523,7 @@ fn handle_files<F>(
     }
 }
 
-/// 写入文件列表记录并读取回写记录；锁在回调之前释放。
+/// 写入文件列表记录并读取回写记录；锁在删除淘汰图片文件与回调之前释放。
 fn persist_files(
     db: &Arc<Mutex<Db>>,
     content: &str,
@@ -505,21 +533,42 @@ fn persist_files(
 ) -> Option<FilesCapture> {
     let outcome = {
         let guard = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let db_path = guard.path().to_path_buf();
         guard
-            .add_entry("FILES", content, hash, Some(preview), None)
-            .and_then(|id| guard.get_by_id(id).map(|entry| (id, entry)))
+            .add_entry_returning_pruned_images("FILES", content, hash, Some(preview), None)
+            .and_then(|(id, pruned_images)| {
+                guard
+                    .get_by_id(id)
+                    .map(|entry| (id, entry, db_path, pruned_images))
+            })
     };
 
     match outcome {
-        Ok((id, Some(entry))) => Some(FilesCapture {
-            id,
-            timestamp: entry.timestamp,
-            preview: preview.to_string(),
-            content: content.to_string(),
-            paths,
-            is_favorite: entry.is_favorite,
-        }),
-        Ok((_id, None)) => None,
+        Ok((id, Some(entry), db_path, pruned_images)) => {
+            if !pruned_images.is_empty() {
+                let store = ImageStore::from_db_path(&db_path);
+                for (img, thumb) in &pruned_images {
+                    store.remove_entry_files(img.as_deref(), thumb.as_deref());
+                }
+            }
+            Some(FilesCapture {
+                id,
+                timestamp: entry.timestamp,
+                preview: preview.to_string(),
+                content: content.to_string(),
+                paths,
+                is_favorite: entry.is_favorite,
+            })
+        }
+        Ok((_id, None, db_path, pruned_images)) => {
+            if !pruned_images.is_empty() {
+                let store = ImageStore::from_db_path(&db_path);
+                for (img, thumb) in &pruned_images {
+                    store.remove_entry_files(img.as_deref(), thumb.as_deref());
+                }
+            }
+            None
+        }
         Err(err) => {
             eprintln!("pyclip: 写入文件剪贴板历史失败: {err}");
             None

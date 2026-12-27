@@ -1932,3 +1932,302 @@ fn app_settings_round_trip_and_delete() {
     // 删除不存在的键不报错。
     db.set_app_setting("ui.hotkey", None).unwrap();
 }
+
+#[test]
+fn count_lines_handles_all_newline_conventions() {
+    use crate::clipboard::count_lines;
+
+    assert_eq!(count_lines(""), 0);
+    assert_eq!(count_lines("single"), 1);
+    assert_eq!(count_lines("single\n"), 1);
+    assert_eq!(count_lines("single\r\n"), 1);
+    assert_eq!(count_lines("single\r"), 1);
+    assert_eq!(count_lines("a\nb"), 2);
+    assert_eq!(count_lines("a\nb\n"), 2);
+    assert_eq!(count_lines("a\n\nb"), 3);
+    assert_eq!(count_lines("a\r\nb\r\nc"), 3);
+    assert_eq!(count_lines("a\rb\rc"), 3);
+    assert_eq!(count_lines("\n"), 1);
+}
+
+#[test]
+fn summary_projection_persists_metrics_and_fetches_content_on_demand() {
+    let (_dir, db) = temp_db();
+    let text = "first line\r\nsecond line\nthird line\n";
+    let text_id = db
+        .add_entry("TEXT", text, "h-text-sum", Some("first line"), None)
+        .unwrap();
+    let files_content = "C:\\Docs\\report.pdf\nC:\\Docs\\slides.pptx";
+    let files_id = db
+        .add_entry(
+            "FILES",
+            files_content,
+            "h-files-sum",
+            Some("report.pdf 等 2 项"),
+            None,
+        )
+        .unwrap();
+    let img_id = db
+        .add_entry(
+            "IMAGE",
+            "images/img_1.png",
+            "h-img-sum",
+            Some("[Image]"),
+            Some("images/thumbnails/thumb_1.webp"),
+        )
+        .unwrap();
+
+    let summaries = db
+        .get_history_summaries(HistoryFilter::All, None, 10, 0)
+        .unwrap();
+    assert_eq!(summaries.len(), 3);
+
+    let text_sum = summaries.iter().find(|s| s.id == text_id).unwrap();
+    assert_eq!(text_sum.line_count, Some(3));
+    assert_eq!(text_sum.char_count, Some(text.chars().count()));
+    assert_eq!(text_sum.image_path, None);
+    assert_eq!(text_sum.first_file_path, None);
+    assert_eq!(
+        db.get_entry_content(text_id).unwrap().as_deref(),
+        Some(text)
+    );
+
+    let files_sum = summaries.iter().find(|s| s.id == files_id).unwrap();
+    assert_eq!(files_sum.line_count, Some(2));
+    assert_eq!(files_sum.char_count, Some(files_content.chars().count()));
+    assert_eq!(files_sum.image_path, None);
+    assert_eq!(
+        files_sum.first_file_path.as_deref(),
+        Some("C:\\Docs\\report.pdf")
+    );
+    assert_eq!(
+        db.get_entry_content(files_id).unwrap().as_deref(),
+        Some(files_content)
+    );
+
+    let img_sum = summaries.iter().find(|s| s.id == img_id).unwrap();
+    assert_eq!(img_sum.line_count, None);
+    assert_eq!(img_sum.char_count, None);
+    assert_eq!(img_sum.image_path.as_deref(), Some("images/img_1.png"));
+    assert_eq!(img_sum.first_file_path, None);
+
+    // update_entry 同步更新 line_count / char_count。
+    db.update_entry(text_id, Some("one\ntwo"), Some("edited"))
+        .unwrap();
+    let updated = db.get_entry_summary_by_id(text_id).unwrap().unwrap();
+    assert_eq!(updated.line_count, Some(2));
+    assert_eq!(updated.char_count, Some(7));
+    assert_eq!(updated.note.as_deref(), Some("edited"));
+
+    // fetch_entry_summaries_by_ids 按 ID 批量返回摘要。
+    let batch = db
+        .fetch_entry_summaries_by_ids(&[text_id, img_id, 999_999])
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+}
+
+#[test]
+fn legacy_db_upgrades_and_backfills_text_metrics_without_rebuilding_fts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy.db");
+
+    // 构造不含 line_count / char_count 列的旧库。
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clipboard_history (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+               data_type TEXT NOT NULL,
+               content TEXT NOT NULL,
+               preview TEXT,
+               is_favorite INTEGER DEFAULT 0 NOT NULL,
+               thumbnail_path TEXT,
+               content_hash TEXT
+             );
+             INSERT INTO clipboard_history (data_type, content, preview, content_hash)
+             VALUES ('TEXT', 'line1\r\nline2\nline3', 'line1', 'h-legacy-1');
+             INSERT INTO clipboard_history (data_type, content, preview, content_hash)
+             VALUES ('IMAGE', 'images/old.png', '[Image]', 'h-legacy-img');",
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&db_path).unwrap();
+    assert!(db.column_exists("clipboard_history", "line_count").unwrap());
+    assert!(db.column_exists("clipboard_history", "char_count").unwrap());
+
+    // 回填前旧文本行为 NULL。
+    let before = db
+        .get_history_summaries(HistoryFilter::Text, None, 10, 0)
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].line_count, None);
+    assert_eq!(before[0].char_count, None);
+
+    // 首次回填更新 1 条 TEXT 行；第二次幂等更新 0 条。
+    assert_eq!(db.backfill_text_metrics().unwrap(), 1);
+    assert_eq!(db.backfill_text_metrics().unwrap(), 0);
+
+    let after = db
+        .get_history_summaries(HistoryFilter::Text, None, 10, 0)
+        .unwrap();
+    assert_eq!(after[0].line_count, Some(3));
+    assert_eq!(
+        after[0].char_count,
+        Some("line1\r\nline2\nline3".chars().count())
+    );
+    // FTS 仍然健康且可搜索。
+    assert!(!db.fts_health_check().unwrap());
+    assert_eq!(
+        db.get_history_summaries(HistoryFilter::Text, Some("line2"), 10, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn prune_queries_use_idx_favorite_ts_id_without_temp_btree() {
+    let (_dir, db) = temp_db();
+    for i in 0..20 {
+        db.add_entry(
+            "TEXT",
+            &format!("entry {i}"),
+            &format!("h-plan-{i}"),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        let mut stmt = db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    // max_age_days = 0 (count prune, protect_favorites = true)
+    let count_plan = explain(Db::count_prune_sql(true), &[&500i64]);
+    assert!(
+        count_plan
+            .iter()
+            .any(|line| line.contains("SEARCH clipboard_history USING INDEX idx_favorite_ts_id")),
+        "count prune 应使用 idx_favorite_ts_id，实际计划: {count_plan:?}"
+    );
+    assert!(
+        !count_plan
+            .iter()
+            .any(|line| line.contains("USE TEMP B-TREE")),
+        "count prune 不应使用 TEMP B-TREE，实际计划: {count_plan:?}"
+    );
+
+    // max_age_days = 30 (age prune, protect_favorites = true)
+    let age_plan = explain(Db::age_prune_sql(true), &[&"-30 days"]);
+    assert!(
+        age_plan
+            .iter()
+            .any(|line| line.contains("SEARCH clipboard_history USING INDEX idx_favorite_ts_id")),
+        "age prune 应使用 idx_favorite_ts_id，实际计划: {age_plan:?}"
+    );
+    assert!(
+        !age_plan.iter().any(|line| line.contains("USE TEMP B-TREE")),
+        "age prune 不应使用 TEMP B-TREE，实际计划: {age_plan:?}"
+    );
+}
+
+#[test]
+fn prune_evicts_fuzzy_cache_incrementally_without_invalidation() {
+    let (_dir, db) = temp_db();
+
+    // 先插入 500 条非收藏文本，并预热模糊缓存。
+    let mut ids = Vec::new();
+    for i in 0..DEFAULT_MAX_HISTORY_ENTRIES {
+        let ts = format!(
+            "2026-01-01 {:02}:{:02}:{:02}",
+            i / 3600,
+            (i / 60) % 60,
+            i % 60
+        );
+        let id = insert_raw(
+            &db,
+            &ts,
+            "TEXT",
+            &format!("welcome item {i}"),
+            None,
+            None,
+            &format!("h-inc-{i}"),
+            0,
+        );
+        ids.push(id);
+    }
+
+    let snapshot_before = db.fuzzy_candidates_snapshot().unwrap();
+    assert_eq!(snapshot_before.len(), DEFAULT_MAX_HISTORY_ENTRIES);
+    assert!(db.fuzzy_cache.borrow().is_some());
+
+    // 继续插入 5 条新记录触发稳态 500 条裁剪：fuzzy_cache 必须保持已加载状态（0 次失效）。
+    let mut new_ids = Vec::new();
+    for i in 0..5 {
+        let id = db
+            .add_entry(
+                "TEXT",
+                &format!("welcome newest {i}"),
+                &format!("h-inc-new-{i}"),
+                None,
+                None,
+            )
+            .unwrap();
+        new_ids.push(id);
+        assert!(
+            db.fuzzy_cache.borrow().is_some(),
+            "稳态插入触发裁剪后 fuzzy_cache 不应被清空"
+        );
+    }
+
+    let snapshot_after = db.fuzzy_candidates_snapshot().unwrap();
+    assert_eq!(snapshot_after.len(), DEFAULT_MAX_HISTORY_ENTRIES);
+    let cached_ids: std::collections::HashSet<i64> = snapshot_after.iter().map(|c| c.id).collect();
+    // 最旧的 5 条应被增量移除。
+    for evicted_id in &ids[..5] {
+        assert!(!cached_ids.contains(evicted_id));
+    }
+    // 新增的 5 条应保留在缓存中。
+    for new_id in &new_ids {
+        assert!(cached_ids.contains(new_id));
+    }
+}
+
+#[test]
+fn prune_db_only_defers_image_file_unlinking() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+    let img = crate::image::process_image(&db, &store, 4, 4, &[77u8; 4 * 4 * 4]).unwrap();
+    db.conn
+        .execute(
+            "UPDATE clipboard_history SET timestamp = '2020-01-01 00:00:00' WHERE id = ?",
+            [img.id],
+        )
+        .unwrap();
+
+    let (report, pruned_images) = db.prune_history_db_only(&store).unwrap();
+    assert_eq!(report.removed, 1);
+    assert_eq!(report.images_removed, 1);
+    assert_eq!(pruned_images.len(), 1);
+    // DB 行已删，但文件尚未在锁内删除。
+    assert!(db.get_by_id(img.id).unwrap().is_none());
+    assert!(Path::new(&img.content).exists());
+    assert!(Path::new(img.thumbnail_path.as_deref().unwrap()).exists());
+
+    // 调用方在锁外删除文件。
+    for (orig, thumb) in &pruned_images {
+        store.remove_entry_files(orig.as_deref(), thumb.as_deref());
+    }
+    assert!(!Path::new(&img.content).exists());
+    assert!(!Path::new(img.thumbnail_path.as_deref().unwrap()).exists());
+}

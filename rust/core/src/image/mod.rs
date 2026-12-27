@@ -19,7 +19,7 @@ mod tests;
 pub use cleanup::{CleanupReport, OPTIMIZED_MARKER, run_one_shot_cleanup};
 pub use pipeline::{
     IMAGE_PREVIEW, ImageCapture, ImageError, PreparedImage, THUMBNAIL_MAX, WEBP_QUALITY,
-    finalize_image, prepare_image, process_image, thumbnail_size,
+    finalize_image, finalize_image_deferred_unlink, prepare_image, process_image, thumbnail_size,
 };
 pub use store::{ImageStore, PreviewImage};
 
