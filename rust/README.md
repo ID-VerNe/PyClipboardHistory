@@ -153,10 +153,10 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
 - 工作流在 `rust/` 下执行 `cargo fmt --all -- --check`、clippy（`-D warnings`）、
   `cargo test --workspace --locked`，以静态 CRT 构建 `pyclip-app`，再通过
   `installer/PyClipboardHistory.iss`（Inno Setup）生成安装器，产出：
-  - `PyClipboardHistory-<version>-setup.exe`（Inno Setup 安装包，需管理员权限，per-user 安装到
-    `%LOCALAPPDATA%\Programs\PyClipboardHistory`，默认注册登录时启动的计划任务
-    `PyClipboardHistory`（最高权限、允许电池启动，安装向导中可取消，卸载时删除），
-    并清理旧版 per-user 安装残留，更新器下载对象）
+  - `PyClipboardHistory-<version>-setup.exe`（Inno Setup 安装包，普通用户权限 `PrivilegesRequired=lowest`，per-user 安装到
+    `%LOCALAPPDATA%\Programs\PyClipboardHistory` 与 `{userprograms}` 开始菜单，默认通过
+    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 注册当前用户开机自启（安装向导中可取消，卸载时清理），
+    更新器下载对象）
   - `PyClipboardHistory-<version>-portable-x64.zip`（免安装便携包：exe + icon.png + README + LICENSE）
   - `SHA256SUMS`、`SHA256SUMS.sig`、`update.json`
   随后由 `scripts/generate_update_manifest.py` 使用仓库 Secret `UPDATE_SIGNING_KEY`
@@ -170,11 +170,10 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
     `SHA256SUMS` + `SHA256SUMS.sig`；验签或校验失败视为安全错误，绝不降级为无签名下载。
   - `download.rs`：流式下载到 `.part` 并按 64 KiB 分块报告进度，完成后校验大小与
     SHA-256，通过后才重命名为最终文件。
-  - `install.rs`：Inno Setup 安装器静默安装。校验暂存安装器存在后通过
-    `ShellExecuteW("runas")` 以
-    `/VERYSILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART` 启动
-    （未提权时会触发 UAC），随后调用方退出当前进程，由安装器替换文件并自动重启新版本
-    （与 `abdm-rs` 一致）。
+  - `install.rs`：Inno Setup 安装器静默安装。启动前再次重新计算暂存安装器的 SHA-256
+    并与签名清单中的期望摘要比对，拒绝任何篡改或替换；校验通过后以标准用户权限（`Command::new`，
+    不使用 `runas` 提权）和 `/VERYSILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART`
+    启动安装器，随后调用方退出当前进程，由安装器替换文件并自动重启新版本。
   - `state.rs`：`update-state.json` 持久化（原子写入），记录上次检查/下载时间、
     72 小时忽略期与 30 分钟失败重试；启动时清理 `.part` 与不高于当前版本的旧下载。
   - `mod.rs`：后台调度线程。启动约 8 秒后检查一次，之后每 6 小时检查；新版本在
@@ -266,16 +265,20 @@ Cargo 包版本。静态 CRT 版本可用 `dumpbin /dependents` 确认不引用 
   当前仓库只维护 Rust 版本。
 - 如果机器上仍安装着旧 Electron 版，两版独立进程、独立单实例锁，不要同时
   运行捕获；切换前请先退出另一个。
-- 安装版开机自启：Inno Setup 安装器默认勾选 `autostart` 任务，由管理员权限调用
-  `installer/autostart.ps1` 注册 Windows 计划任务 `PyClipboardHistory`（当前用户登录触发、
-  最高权限、允许电池启动、忽略重复实例，工作目录为安装目录）；会顺带移除指向本程序 exe 的
-  旧手动任务 `13-剪贴板`。取消勾选则不注册；卸载时自动删除该计划任务。便携版不写自启，
+- 安装版开机自启：Inno Setup 安装器以普通用户权限（`PrivilegesRequired=lowest`）默认勾选
+  `autostart` 任务，写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+  （无需管理员权限，取消勾选则不注册，卸载时自动清理）；若从早期管理员安装版升级且仍残留旧版
+  `PyClipboardHistory` 计划任务，应用启动与设置页会检测并尽力迁移或提示清理。便携版不写自启，
   可在设置页按需开启用户级注册表自启。
 - Rust 版目前不实现：AI 分类、独立设置窗口、代码签名；应用内自动更新通过
   签名清单与 Inno Setup 安装器静默安装实现（见上文“自动更新与自动发布”）。
 
 ## 已知差异与限制
 
+- **UIPI（用户界面特权隔离）与提权窗口**：本程序以标准用户（Medium integrity）权限运行，
+  不请求管理员提权。受 Windows UIPI 限制，无法向以管理员（High integrity）权限运行的窗口注入
+  `Ctrl+V` 自动粘贴按键，也可能无法识别/捕获提权窗口的剪贴板来源；此时可单击条目复制到剪贴板后
+  在目标窗口中手动粘贴。
 - **拼音多音字**：`pinyin` crate 的读音可能与 `pinyin-pro` 不同（如「行」「重」
   在不同词语中的读音），全拼/首字母搜索可能有个别差异。
 - **模糊搜索**：仅当 SQL 结果 < 5 条且查询 ≥ 4 字符时触发；每个候选只扫描

@@ -32,6 +32,7 @@ pub fn updates_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// Inno Setup 静默安装参数：关闭所有交互、替换正在运行的应用，并由安装器重启应用。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub const INSTALLER_ARGS: [&str; 5] = [
     "/VERYSILENT",
     "/SP-",
@@ -40,64 +41,59 @@ pub const INSTALLER_ARGS: [&str; 5] = [
     "/NORESTART",
 ];
 
-/// 拉起已下载的 Inno Setup 安装器（静默安装并自动重启更新后的应用）。
-///
-/// 安装器需要管理员权限注册开机自启计划任务；`runas` 会在当前进程未提权时
-/// 触发 UAC 提权，当前进程已提权（例如由计划任务启动）时则直接静默启动。
-/// 成功只代表安装器进程已启动；调用方随后应立即正常退出应用，让安装器替换文件。
-#[cfg(windows)]
-pub fn launch_installer(installer: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    use windows::core::{PCWSTR, w};
-
+/// 校验暂存安装器的存在性与 SHA-256 摘要（必须与签名清单一致）。
+fn verify_staged_installer(installer: &Path, expected_sha256: &str) -> Result<(), String> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("更新清单中的 SHA-256 非法，拒绝启动安装器".to_owned());
+    }
     if !installer.is_file() {
         return Err(format!("暂存的安装器不存在: {}", installer.display()));
     }
-    let file: Vec<u16> = installer
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let params: Vec<u16> = INSTALLER_ARGS
-        .join(" ")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(file.as_ptr()),
-            PCWSTR(params.as_ptr()),
-            PCWSTR::null(),
-            SW_HIDE,
-        )
-    };
-    let code = result.0 as isize;
-    if code <= 32 {
-        let hint = if code == 5 {
-            "（可能缺少管理员权限或取消了 UAC 授权）"
-        } else {
-            ""
-        };
+    let actual = super::download::sha256_file(installer)?;
+    if !actual.eq_ignore_ascii_case(&expected) {
         return Err(format!(
-            "启动更新安装器失败（ShellExecuteW 返回 {code}）{hint}"
+            "暂存的安装器 SHA-256 校验失败（可能已被篡改）：期望 {expected}，实际 {actual}"
         ));
     }
-    println!("[update] 已启动更新安装器（runas）");
+    Ok(())
+}
+
+/// 以标准用户权限拉起已下载的 Inno Setup 安装器（静默安装并自动重启更新后的应用）。
+///
+/// 启动前会重新计算暂存安装器的 SHA-256 并与签名清单中的期望摘要比对，防止文件被篡改或替换；
+/// 仅以普通用户权限启动（不使用 `runas` 提权）。
+/// 成功只代表安装器进程已启动；调用方随后应立即正常退出应用，让安装器替换文件。
+pub fn launch_installer(installer: &Path, expected_sha256: &str) -> Result<(), String> {
+    verify_staged_installer(installer, expected_sha256)?;
+    spawn_installer(installer)
+}
+
+#[cfg(windows)]
+fn spawn_installer(installer: &Path) -> Result<(), String> {
+    std::process::Command::new(installer)
+        .args(INSTALLER_ARGS)
+        .spawn()
+        .map_err(|err| format!("启动更新安装器失败: {err}"))?;
+    println!("[update] 已以标准用户权限启动更新安装器");
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn launch_installer(_installer: &Path) -> Result<(), String> {
+fn spawn_installer(_installer: &Path) -> Result<(), String> {
     Err("自动更新安装仅支持 Windows".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        format!("{:x}", hasher.finalize())
+    }
 
     #[test]
     fn data_dir_layout_is_stable() {
@@ -124,7 +120,33 @@ mod tests {
     fn launch_installer_rejects_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         let staged = dir.path().join("missing-setup.exe");
-        let err = launch_installer(&staged).expect_err("缺少安装器必须失败");
+        let err = launch_installer(&staged, &"0".repeat(64)).expect_err("缺少安装器必须失败");
         assert!(err.contains("不存在"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn launch_installer_rejects_modified_installer_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("PyClipboardHistory-setup.exe");
+        let original = b"signed installer payload";
+        std::fs::write(&staged, original).unwrap();
+        let expected_sha256 = sha256_hex(original);
+
+        // Simulate tampering / swapping the staged installer before launch.
+        std::fs::write(&staged, b"tampered installer payload").unwrap();
+
+        let err = launch_installer(&staged, &expected_sha256)
+            .expect_err("被篡改的安装器必须因 SHA-256 不匹配被拒绝");
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn launch_installer_rejects_invalid_expected_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("PyClipboardHistory-setup.exe");
+        std::fs::write(&staged, b"installer payload").unwrap();
+
+        let err = launch_installer(&staged, "invalid-digest").expect_err("非法 SHA-256 必须失败");
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
     }
 }
