@@ -57,9 +57,78 @@ pub const fn tray_tooltip(paused: bool) -> &'static str {
 /// 根据暂停状态返回托盘暂停菜单项文案。
 pub const fn pause_menu_label(paused: bool) -> &'static str {
     if paused {
-        "Resume capture"
+        "恢复捕获"
     } else {
-        "Pause capture"
+        "暂停捕获"
+    }
+}
+
+/// 将快捷键配置字符串格式化为统一的 Title Case 展示文案（如 `ctrl+alt+v` -> `Ctrl+Alt+V`）。
+pub fn format_hotkey_display(spec: &str) -> String {
+    let parts: Vec<String> = spec
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(format_hotkey_token)
+        .collect();
+    if parts.is_empty() {
+        spec.trim().to_owned()
+    } else {
+        parts.join("+")
+    }
+}
+
+fn format_hotkey_token(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    match lower.as_str() {
+        "ctrl" | "control" => "Ctrl".to_owned(),
+        "alt" | "option" => "Alt".to_owned(),
+        "shift" => "Shift".to_owned(),
+        "super" | "win" | "meta" | "cmd" | "command" => "Super".to_owned(),
+        "space" => "Space".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "escape" | "esc" => "Esc".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" | "del" => "Delete".to_owned(),
+        "insert" | "ins" => "Insert".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "arrowup" | "up" => "Up".to_owned(),
+        "arrowdown" | "down" => "Down".to_owned(),
+        "arrowleft" | "left" => "Left".to_owned(),
+        "arrowright" | "right" => "Right".to_owned(),
+        _ => {
+            if let Some(rest) = lower.strip_prefix("key") {
+                if rest.len() == 1 && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    return rest.to_ascii_uppercase();
+                }
+            }
+            if let Some(rest) = lower.strip_prefix("digit") {
+                if rest.len() == 1 && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return rest.to_owned();
+                }
+            }
+            if lower.len() == 1 && lower.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return lower.to_ascii_uppercase();
+            }
+            if let Some(rest) = lower.strip_prefix('f') {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return format!("F{rest}");
+                }
+            }
+            let mut chars = lower.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = first.to_uppercase().to_string();
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => String::new(),
+            }
+        }
     }
 }
 
@@ -546,6 +615,7 @@ pub struct SystemIntegration {
     hotkey_label: String,
     hotkey_registered: bool,
     hotkey_env_override: bool,
+    hotkey_error: Option<String>,
 }
 
 impl SystemIntegration {
@@ -574,7 +644,7 @@ impl SystemIntegration {
         let tray = match imp::install_tray(Arc::clone(&controller)) {
             Ok(handle) => {
                 println!(
-                    "[tray] 托盘图标与菜单已创建（Show / Pause capture / Settings / Clear History / Check for Updates / Quit）"
+                    "[tray] 托盘图标与菜单已创建（显示主窗口 / 暂停捕获 / 设置… / 清空历史 / 检查更新 / 退出）"
                 );
                 Some(handle)
             }
@@ -585,6 +655,8 @@ impl SystemIntegration {
         };
 
         let mut hotkey_registered = false;
+        let mut hotkey_error = None;
+        let display_hotkey = format_hotkey_display(&resolved.spec);
         let hotkey = match imp::install_hotkey(Arc::clone(&controller), &resolved.hotkey) {
             Ok((handle, Ok(()))) => {
                 controller.set_hotkey_id(resolved.hotkey.id());
@@ -598,11 +670,15 @@ impl SystemIntegration {
                     "[hotkey] 注册 {} 失败: {err}（可能被其他程序占用）；可在设置面板中修改快捷键或通过 {HOTKEY_ENV} 临时覆盖",
                     resolved.spec
                 );
+                hotkey_error = Some(format!(
+                    "快捷键 {display_hotkey} 注册失败（可能已被其他程序占用）：{err}"
+                ));
                 Some(handle)
             }
             Err(err) => {
                 controller.set_hotkey_id(0);
                 eprintln!("[hotkey] 初始化全局快捷键管理器失败: {err}");
+                hotkey_error = Some(format!("全局快捷键不可用：{err}"));
                 None
             }
         };
@@ -615,6 +691,7 @@ impl SystemIntegration {
             hotkey_label: resolved.spec,
             hotkey_registered,
             hotkey_env_override: resolved.env_override,
+            hotkey_error,
         }
     }
 
@@ -678,11 +755,17 @@ impl SystemIntegration {
         self.hotkey_env_override
     }
 
+    /// 启动或重绑失败时保留的快捷键错误信息。
+    pub fn hotkey_error(&self) -> Option<&str> {
+        self.hotkey_error.as_deref()
+    }
+
     /// 运行时重新绑定全局快捷键；若新快捷键被占用，自动回滚到先前的有效快捷键。
     ///
     /// 成功返回生效的快捷键文本；失败返回可直接展示给用户的中文错误。
     pub fn rebind_hotkey(&mut self, spec: &str) -> Result<String, String> {
         let trimmed = spec.trim().to_owned();
+        let display_new = format_hotkey_display(&trimmed);
         let new_hotkey = validate_user_hotkey(&trimmed)?;
 
         let Some(handle) = self.hotkey.as_mut() else {
@@ -695,6 +778,7 @@ impl SystemIntegration {
                 self.hotkey_registered = true;
                 // 用户显式设置后，环境变量覆盖提示不再适用。
                 self.hotkey_env_override = false;
+                self.hotkey_error = None;
                 self.hotkey_label = trimmed.clone();
                 println!("[hotkey] 已重新绑定全局快捷键 {trimmed}");
                 Ok(trimmed)
@@ -706,14 +790,17 @@ impl SystemIntegration {
                             .map(|hotkey| hotkey.id())
                             .unwrap_or(0),
                     );
+                    let display_prev = format_hotkey_display(&self.hotkey_label);
                     Err(format!(
-                        "无法注册 {trimmed}（可能已被其他程序占用：{}），已保留原快捷键 {}",
-                        err.message, self.hotkey_label
+                        "无法注册 {display_new}（可能已被其他程序占用：{}），已保留原快捷键 {display_prev}",
+                        err.message
                     ))
                 } else {
                     self.controller.set_hotkey_id(0);
                     self.hotkey_registered = false;
-                    Err(format!("无法注册 {trimmed}：{}", err.message))
+                    let msg = format!("无法注册 {display_new}：{}", err.message);
+                    self.hotkey_error = Some(msg.clone());
+                    Err(msg)
                 }
             }
         }
@@ -862,10 +949,28 @@ mod tests {
             plan_action(SystemEvent::Quit, true),
             SystemAction::RequestClose
         );
-        assert_eq!(pause_menu_label(false), "Pause capture");
-        assert_eq!(pause_menu_label(true), "Resume capture");
+        assert_eq!(pause_menu_label(false), "暂停捕获");
+        assert_eq!(pause_menu_label(true), "恢复捕获");
         assert_eq!(tray_tooltip(false), TRAY_TOOLTIP_ACTIVE);
         assert_eq!(tray_tooltip(true), TRAY_TOOLTIP_PAUSED);
+    }
+
+    #[test]
+    fn formats_hotkey_display_in_title_case() {
+        assert_eq!(format_hotkey_display(DEFAULT_HOTKEY), "Ctrl+Alt+V");
+        assert_eq!(
+            format_hotkey_display("  ctrl + alt + shift + f9 "),
+            "Ctrl+Alt+Shift+F9"
+        );
+        assert_eq!(format_hotkey_display("SUPER+KeyV"), "Super+V");
+        assert_eq!(
+            format_hotkey_display("control+option+space"),
+            "Ctrl+Alt+Space"
+        );
+        assert_eq!(
+            format_hotkey_display("Ctrl+Shift+PageUp"),
+            "Ctrl+Shift+PageUp"
+        );
     }
 
     #[test]

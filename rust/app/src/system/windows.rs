@@ -199,9 +199,9 @@ impl TrayHandle {
     }
 }
 
-/// 创建托盘图标与 Show / Pause capture / Settings / Clear History / Check for Updates / Quit 菜单，并安装事件处理器。
+/// 创建托盘图标与中文托盘菜单，并安装事件处理器。
 pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, String> {
-    let show = MenuItem::with_id(MENU_SHOW, "Show", true, None);
+    let show = MenuItem::with_id(MENU_SHOW, "显示主窗口", true, None);
     let pause_item = CheckMenuItem::with_id(
         MENU_TOGGLE_PAUSE,
         pause_menu_label(false),
@@ -209,11 +209,11 @@ pub fn install_tray(controller: Arc<WindowController>) -> Result<TrayHandle, Str
         false,
         None,
     );
-    let settings = MenuItem::with_id(MENU_SETTINGS, "Settings...", true, None);
-    let clear_history = MenuItem::with_id(MENU_CLEAR_HISTORY, "Clear History", true, None);
-    let check_updates = MenuItem::with_id(MENU_CHECK_UPDATES, "Check for Updates", true, None);
+    let settings = MenuItem::with_id(MENU_SETTINGS, "设置…", true, None);
+    let clear_history = MenuItem::with_id(MENU_CLEAR_HISTORY, "清空历史", true, None);
+    let check_updates = MenuItem::with_id(MENU_CHECK_UPDATES, "检查更新", true, None);
     let separator = PredefinedMenuItem::separator();
-    let quit = MenuItem::with_id(MENU_QUIT, "Quit", true, None);
+    let quit = MenuItem::with_id(MENU_QUIT, "退出", true, None);
     let menu = Menu::with_items(&[
         &show,
         &pause_item,

@@ -3,7 +3,6 @@
 //! egui 自带字体不含 CJK，这里按优先级读取 Windows 自带中文字体，
 //! 注册为 Proportional / Monospace 家族的 fallback。字体文件不进入仓库。
 
-use std::path::Path;
 use std::sync::Arc;
 
 /// 字体加载结果，供界面展示。
@@ -78,14 +77,6 @@ fn looks_like_font(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"true")
         || bytes.starts_with(b"typ1")
         || bytes.starts_with(&[0x00, 0x01, 0x00, 0x00])
-}
-
-/// 从路径中取文件名，用于界面展示。
-pub fn display_name(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_owned())
 }
 
 #[cfg(test)]

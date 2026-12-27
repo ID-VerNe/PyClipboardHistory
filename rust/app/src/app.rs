@@ -158,9 +158,22 @@ struct ClipEditorState {
     data_type: String,
     content: String,
     note: String,
+    initial_content: String,
+    initial_note: String,
+    confirm_discard: bool,
+    thumbnail_path: Option<String>,
+    files_summary: Option<FilesRowSummary>,
     validation_error: Option<String>,
     saving: bool,
     pending_focus: Option<EditorFocusTarget>,
+}
+
+impl ClipEditorState {
+    fn is_dirty(&self) -> bool {
+        let content_dirty = self.data_type == "TEXT" && self.content != self.initial_content;
+        let note_dirty = self.note != self.initial_note;
+        content_dirty || note_dirty
+    }
 }
 
 /// 应用内编辑浮层上的按钮操作（绘制结束后统一处理）。
@@ -169,6 +182,8 @@ enum EditorOverlayAction {
     Save,
     SaveAndCopy,
     Cancel,
+    ConfirmDiscard,
+    ContinueEditing,
 }
 
 /// 一条短暂提示（普通提示 4 秒消失，删除撤销提示 5 秒消失）。
@@ -301,6 +316,14 @@ impl RetentionForm {
             self.protect_favorites,
         )
     }
+
+    fn is_dirty(&self, policy: RetentionPolicy) -> bool {
+        let baseline = Self::from_policy(policy);
+        self.max_entries != baseline.max_entries
+            || self.max_age_days != baseline.max_age_days
+            || self.max_image_storage_mb != baseline.max_image_storage_mb
+            || self.protect_favorites != baseline.protect_favorites
+    }
 }
 
 /// GUI 应用状态。
@@ -327,13 +350,14 @@ pub struct PyClipApp {
     ime_commit_frame: bool,
     auto_hide: bool,
     theme: egui::Theme,
-    font_name: Option<String>,
     font_warning: Option<String>,
     /// 等待窗口真正获得焦点后再聚焦搜索框。
     pending_focus: bool,
     was_focused: bool,
     was_visible: bool,
-    /// 至少获得过一次焦点后才允许失焦隐藏，也用于区分“首次显示”与“重新显示”。
+    /// 窗口确实经历过隐藏后，才在下一次重新显示并聚焦时重置列表状态。
+    pending_shown_reset: bool,
+    /// 至少获得过一次焦点后才允许区分首次显示与重新显示。
     ever_focused: bool,
     /// 在此之前不允许失焦自动隐藏（程序化显示后的抑制期）。
     suppress_auto_hide_until: Option<Instant>,
@@ -360,6 +384,8 @@ pub struct PyClipApp {
     clear_tier: ClearTier,
     /// “按天数清空”档位选中的天数。
     clear_age_days: i64,
+    /// “全部（含收藏）”档位是否已进入二次确认步骤。
+    clear_confirm_all_armed: bool,
     /// 后台正在执行批量清空，防止重复提交。
     clearing_history: bool,
     /// 应用内条目编辑浮层状态（打开时阻止列表快捷键与失焦隐藏）。
@@ -368,6 +394,8 @@ pub struct PyClipApp {
     settings_open: bool,
     /// 托盘“Settings...”触发显示窗口时，跨过首帧焦点切换保留设置页展开。
     pending_settings_open: bool,
+    /// 设置页中的批量清空卡片是否展开。
+    settings_clear_expanded: bool,
     /// 后台正在保存保留策略并执行清理。
     saving_retention: bool,
     /// 最近一次从数据库加载/保存的保留策略。
@@ -392,6 +420,8 @@ pub struct PyClipApp {
     privacy_error: Option<String>,
     /// 隐私设置中待添加的排除规则输入框内容。
     privacy_new_pattern: String,
+    /// 隐私设置“恢复默认”是否处于二次确认态。
+    privacy_reset_confirm: bool,
     pending_delete: Option<PendingDelete>,
     /// 托盘、全局快捷键与单实例集成。
     system: Option<system::SystemIntegration>,
@@ -431,6 +461,9 @@ impl PyClipApp {
         }
         println!("[theme] 系统主题: {}", theme::theme_name(theme));
 
+        let system = system::SystemIntegration::install(&cc.egui_ctx, None);
+        let initial_hotkey_error = system.hotkey_error().map(str::to_owned);
+
         let mut app = Self {
             db_path,
             session: None,
@@ -448,11 +481,11 @@ impl PyClipApp {
             ime_commit_frame: false,
             auto_hide: !no_auto_hide,
             theme,
-            font_name: font.loaded.as_deref().map(fonts::display_name),
             font_warning: font.warning,
             pending_focus: true,
             was_focused: false,
             was_visible: false,
+            pending_shown_reset: false,
             ever_focused: false,
             suppress_auto_hide_until: None,
             startup_hide_pending: true,
@@ -468,24 +501,27 @@ impl PyClipApp {
             pending_clear_confirm: false,
             clear_tier: ClearTier::NonFavorites,
             clear_age_days: 30,
+            clear_confirm_all_armed: false,
             clearing_history: false,
             editor: None,
             settings_open: false,
             pending_settings_open: false,
+            settings_clear_expanded: false,
             saving_retention: false,
             retention_policy: RetentionPolicy::default(),
             retention_form: RetentionForm::from_policy(RetentionPolicy::default()),
             storage_stats: None,
             recording_hotkey: false,
-            hotkey_error: None,
+            hotkey_error: initial_hotkey_error,
             hotkey_status: None,
             autostart_state: system::AutostartState::default(),
             autostart_error: None,
             privacy_config: PrivacyConfig::default(),
             privacy_error: None,
             privacy_new_pattern: String::new(),
+            privacy_reset_confirm: false,
             pending_delete: None,
-            system: Some(system::SystemIntegration::install(&cc.egui_ctx, None)),
+            system: Some(system),
             updater: {
                 let updater = Updater::new();
                 updater.start_scheduler(cc.egui_ctx.clone());
@@ -918,7 +954,10 @@ impl PyClipApp {
         self.notice = None;
         self.editor = None;
         self.clear_confirm_open = std::mem::take(&mut self.pending_clear_confirm);
+        self.clear_confirm_all_armed = false;
         self.settings_open = std::mem::take(&mut self.pending_settings_open);
+        self.settings_clear_expanded = false;
+        self.privacy_reset_confirm = false;
         self.recording_hotkey = false;
         if self.settings_open {
             self.retention_form = RetentionForm::from_policy(self.retention_policy);
@@ -972,18 +1011,44 @@ impl PyClipApp {
         } else {
             EditorFocusTarget::Note
         };
+        let is_image = entry.data_type == "IMAGE";
+        let is_files = entry.data_type == "FILES";
+        let thumbnail_path = is_image.then(|| entry.thumbnail_path.clone()).flatten();
+        let files_summary = is_files.then(|| files_row_summary(&entry));
+        let note = entry.note.unwrap_or_default();
         self.clear_confirm_open = false;
         self.pending_clear_confirm = false;
+        self.clear_confirm_all_armed = false;
         self.hover_preview = HoverState::default();
         self.editor = Some(ClipEditorState {
             entry_id: entry.id,
             data_type: entry.data_type,
+            initial_content: content.clone(),
+            initial_note: note.clone(),
             content,
-            note: entry.note.unwrap_or_default(),
+            note,
+            confirm_discard: false,
+            thumbnail_path,
+            files_summary,
             validation_error: None,
             saving: false,
             pending_focus: Some(focus),
         });
+    }
+
+    /// 请求关闭编辑浮层：未修改直接关闭，有未保存修改时展示内联放弃确认。
+    fn request_editor_close(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        if editor.is_dirty() {
+            editor.confirm_discard = true;
+        } else {
+            self.editor = None;
+        }
     }
 
     /// 校验并提交编辑器更改到后台数据库线程。
@@ -1030,25 +1095,53 @@ impl PyClipApp {
         }
     }
 
-    /// 打开内联设置页并刷新统计信息。
+    /// 打开内联设置页并刷新统计信息；若设置页已打开则保留未保存草稿。
     fn open_settings(&mut self) {
+        let was_open = self.settings_open;
         self.clear_confirm_open = false;
         self.pending_clear_confirm = false;
+        self.clear_confirm_all_armed = false;
         self.settings_open = true;
-        self.retention_form = RetentionForm::from_policy(self.retention_policy);
+        if !was_open {
+            self.retention_form = RetentionForm::from_policy(self.retention_policy);
+            self.settings_clear_expanded = false;
+            self.privacy_reset_confirm = false;
+        }
         self.recording_hotkey = false;
         self.refresh_autostart_state();
         self.request_retention_state();
     }
 
-    /// 关闭内联设置页并返回历史列表。
+    /// 关闭内联设置页并返回历史列表；若快捷键仍未注册则保留错误提示。
     fn close_settings(&mut self) {
         self.settings_open = false;
         self.pending_settings_open = false;
+        self.settings_clear_expanded = false;
+        self.clear_confirm_all_armed = false;
+        self.privacy_reset_confirm = false;
         self.retention_form.validation_error = None;
         self.recording_hotkey = false;
-        self.hotkey_error = None;
+        let hotkey_registered = self
+            .system
+            .as_ref()
+            .is_some_and(|system| system.hotkey_registered());
+        if hotkey_registered {
+            self.hotkey_error = None;
+        }
         self.pending_focus = true;
+    }
+
+    /// 取消快捷键录制时恢复持久快捷键错误（若当前仍未注册）。
+    fn cancel_hotkey_recording(&mut self) {
+        self.recording_hotkey = false;
+        let persistent_err = self.system.as_ref().and_then(|system| {
+            (!system.hotkey_registered())
+                .then(|| system.hotkey_error().map(str::to_owned))
+                .flatten()
+        });
+        if persistent_err.is_some() {
+            self.hotkey_error = persistent_err;
+        }
     }
 
     /// 从数据库恢复已保存的全局快捷键；环境变量覆盖期间不覆盖当前生效值。
@@ -1109,15 +1202,17 @@ impl PyClipApp {
                     Some(session) => session.set_app_setting(HOTKEY_SETTING_KEY, Some(&bound)),
                     None => Err("数据库尚未打开".to_owned()),
                 };
+                let display_bound = system::format_hotkey_display(&bound);
                 match persisted {
                     Ok(()) => {
                         if !quiet {
-                            self.hotkey_status = Some(format!("快捷键已更新为 {bound} 并已保存"));
+                            self.hotkey_status =
+                                Some(format!("快捷键已更新为 {display_bound} 并已保存"));
                         }
                     }
                     Err(err) => {
                         self.hotkey_error =
-                            Some(format!("快捷键 {bound} 已生效，但保存失败：{err}"));
+                            Some(format!("快捷键 {display_bound} 已生效，但保存失败：{err}"));
                     }
                 }
             }
@@ -1165,7 +1260,7 @@ impl PyClipApp {
                 self.set_info_notice(if enabled {
                     "已开启开机自启（登录时静默驻留托盘）"
                 } else {
-                    "已关闭开机自启（Run 项与计划任务均已清理）"
+                    "已关闭开机自启"
                 });
             }
             Err(err) => {
@@ -1241,7 +1336,7 @@ impl PyClipApp {
     /// 手动触发一次更新检查（托盘“检查更新”或横幅“重试”）。
     fn spawn_manual_update_check(&mut self, ctx: &egui::Context) {
         if !self.updater.is_enabled() {
-            self.set_info_notice("自动更新已禁用（PYCLIP_DISABLE_UPDATE）");
+            self.set_info_notice("当前会话已禁用自动检查更新");
             return;
         }
         if self.updater.state().is_busy() {
@@ -1261,6 +1356,8 @@ impl PyClipApp {
         self.commit_pending_delete(false);
         self.clear_confirm_open = false;
         self.pending_clear_confirm = false;
+        self.clear_confirm_all_armed = false;
+        self.settings_clear_expanded = false;
         let Some(session) = self.session.as_ref() else {
             self.set_notice("数据库尚未打开，无法清空历史");
             return;
@@ -1359,6 +1456,7 @@ impl PyClipApp {
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.bump_restore_generation();
         self.commit_pending_delete(false);
+        self.pending_shown_reset = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
@@ -1489,6 +1587,7 @@ impl PyClipApp {
         }
         if hid {
             self.commit_pending_delete(false);
+            self.pending_shown_reset = true;
         }
         if open_settings {
             self.open_settings();
@@ -1498,6 +1597,7 @@ impl PyClipApp {
             self.pending_settings_open = false;
             self.clear_confirm_open = true;
             self.pending_clear_confirm = true;
+            self.clear_confirm_all_armed = false;
         } else if shown {
             self.pending_clear_confirm = false;
             self.pending_settings_open = false;
@@ -1507,8 +1607,10 @@ impl PyClipApp {
         }
 
         // 窗口本来可见且聚焦时不会产生焦点切换，需要在这里主动重置；
+        // 但若编辑器或设置页正处于打开状态，必须保留未保存草稿而不执行销毁性重置。
         // 隐藏 → 显示的焦点切换由 `follow_focus_and_theme` 处理，避免重复刷新。
-        if activation && was_visible && was_focused {
+        if activation && was_visible && was_focused && self.editor.is_none() && !self.settings_open
+        {
             self.on_window_shown();
         }
         if shown {
@@ -1649,7 +1751,8 @@ impl PyClipApp {
     fn follow_focus_and_theme(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|input| input.focused);
         if focused && !self.was_focused {
-            if self.ever_focused {
+            if self.ever_focused && self.pending_shown_reset {
+                self.pending_shown_reset = false;
                 self.on_window_shown();
             }
             self.ever_focused = true;
@@ -1662,6 +1765,11 @@ impl PyClipApp {
             }
         }
         self.was_focused = focused;
+    }
+
+    /// 当前是否允许失焦自动隐藏（编辑浮层或设置页打开时保持窗口可见以保护草稿）。
+    fn can_auto_hide(&self) -> bool {
+        self.editor.is_none() && !self.settings_open
     }
 
     /// 当前列表是否尚未反映最新搜索输入（防抖待触发、首屏查询中或搜索框与已生效查询不一致）。
@@ -1688,7 +1796,7 @@ impl PyClipApp {
         if self.settings_open && self.recording_hotkey {
             if let Some(capture) = capture_recorded_hotkey(ctx) {
                 match capture {
-                    HotkeyCapture::Cancelled => self.recording_hotkey = false,
+                    HotkeyCapture::Cancelled => self.cancel_hotkey_recording(),
                     HotkeyCapture::Captured(spec) => self.apply_hotkey_change(&spec),
                     HotkeyCapture::Invalid(err) => {
                         self.hotkey_error = Some(err);
@@ -1707,7 +1815,7 @@ impl PyClipApp {
                 if ctx
                     .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
-                    self.editor = None;
+                    self.request_editor_close();
                 } else if ctx
                     .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
                 {
@@ -1726,6 +1834,7 @@ impl PyClipApp {
         if escape_pressed && self.clear_confirm_open {
             self.clear_confirm_open = false;
             self.pending_clear_confirm = false;
+            self.clear_confirm_all_armed = false;
             return;
         } else if escape_pressed && self.settings_open {
             self.close_settings();
@@ -2119,17 +2228,46 @@ impl PyClipApp {
             Some(system) => (system.hotkey_label(), system.hotkey_registered()),
             None => (system::DEFAULT_HOTKEY, false),
         };
+        let hotkey_display = system::format_hotkey_display(hotkey);
         let hotkey_text = if registered {
-            format!("{hotkey} 开关窗口")
+            format!("{hotkey_display} 开关窗口")
         } else {
-            format!("{hotkey} 注册失败")
+            format!("{hotkey_display} 注册失败")
         };
         let version = self.updater.current_version();
-        let subtitle = match &self.font_name {
-            Some(font) => format!("v{version} · Rust 原生 GUI · {hotkey_text} · 字体 {font}"),
-            None => format!("v{version} · Rust 原生 GUI · {hotkey_text}"),
-        };
+        let subtitle = format!("v{version} · {hotkey_text}");
         ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
+    }
+
+    fn should_show_hotkey_warning_banner(&self) -> bool {
+        if self.settings_open {
+            return false;
+        }
+        match self.system.as_ref() {
+            Some(system) => !system.hotkey_registered(),
+            None => self.hotkey_error.is_some(),
+        }
+    }
+
+    fn render_hotkey_warning_banner(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        if !self.should_show_hotkey_warning_banner() {
+            return;
+        }
+        let message = self.hotkey_error.clone().unwrap_or_else(|| {
+            let hotkey = self
+                .system
+                .as_ref()
+                .map(|system| system.hotkey_label())
+                .unwrap_or(system::DEFAULT_HOTKEY);
+            format!(
+                "全局快捷键 {} 注册失败，请前往设置修改",
+                system::format_hotkey_display(hotkey)
+            )
+        });
+        ui.add_space(8.0);
+        if banner(ui, palette, &message, "前往设置") {
+            self.open_settings();
+        }
     }
 
     fn render_paused_banner(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -2537,6 +2675,7 @@ impl PyClipApp {
             palette,
             &mut self.clear_tier,
             &mut self.clear_age_days,
+            &mut self.clear_confirm_all_armed,
             self.clearing_history,
         ) {
             match action {
@@ -2547,6 +2686,8 @@ impl PyClipApp {
                 ClearConfirmAction::Cancel => {
                     self.clear_confirm_open = false;
                     self.pending_clear_confirm = false;
+                    self.clear_confirm_all_armed = false;
+                    self.clear_tier = ClearTier::NonFavorites;
                 }
             }
         }
@@ -2627,6 +2768,7 @@ impl PyClipApp {
                 // 2. 自动保留策略配置卡片。
                 let mut save_clicked = false;
                 let mut reset_clicked = false;
+                let retention_dirty = self.retention_form.is_dirty(self.retention_policy);
                 egui::Frame::NONE
                     .fill(palette.card)
                     .stroke(Stroke::new(1.0, palette.border))
@@ -2634,12 +2776,33 @@ impl PyClipApp {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("自动保留策略")
-                                .size(13.0)
-                                .strong()
-                                .color(palette.text),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("自动保留策略")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            if retention_dirty {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        egui::Frame::NONE
+                                            .fill(palette.warning_bg)
+                                            .stroke(Stroke::new(1.0, palette.warning_text))
+                                            .corner_radius(6.0)
+                                            .inner_margin(Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("有未保存修改")
+                                                        .size(10.5)
+                                                        .color(palette.warning_text),
+                                                );
+                                            });
+                                    },
+                                );
+                            }
+                        });
                         ui.label(
                             RichText::new(
                                 "任一数值填 0 表示关闭该项限制；保存后将在后台立即执行一次清理。",
@@ -2714,13 +2877,14 @@ impl PyClipApp {
                                 .add_enabled(
                                     !self.saving_retention,
                                     egui::Button::new(
-                                        RichText::new("恢复默认").size(12.0).color(palette.text),
+                                        RichText::new("填入默认值").size(12.0).color(palette.text),
                                     )
                                     .fill(palette.field)
                                     .stroke(Stroke::new(1.0, palette.border))
                                     .corner_radius(8.0)
                                     .min_size(Vec2::new(0.0, 28.0)),
                                 )
+                                .on_hover_text("仅填入默认草稿数值，点击「保存并立即清理」后生效")
                                 .clicked()
                             {
                                 reset_clicked = true;
@@ -2737,24 +2901,61 @@ impl PyClipApp {
 
                 ui.add_space(10.0);
 
-                // 3. 分级批量清空卡片。
-                if let Some(action) = render_tiered_clear_panel(
-                    ui,
-                    palette,
-                    &mut self.clear_tier,
-                    &mut self.clear_age_days,
-                    self.clearing_history,
-                ) {
-                    match action {
-                        ClearConfirmAction::Confirm => {
-                            let mode = self.clear_tier.to_clear_mode(self.clear_age_days);
-                            self.request_bulk_clear(mode);
+                // 3. 分级批量清空卡片（默认折叠，点击触发按钮后再展开）。
+                egui::Frame::NONE
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if !self.settings_clear_expanded {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("批量清空历史")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(palette.text),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(ui, "批量清空…", palette, palette.danger)
+                                            .clicked()
+                                        {
+                                            self.settings_clear_expanded = true;
+                                            self.clear_confirm_all_armed = false;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("按非收藏、时间范围或全部条目清理历史记录。")
+                                    .size(11.0)
+                                    .color(palette.muted),
+                            );
+                        } else if let Some(action) = render_tiered_clear_panel(
+                            ui,
+                            palette,
+                            &mut self.clear_tier,
+                            &mut self.clear_age_days,
+                            &mut self.clear_confirm_all_armed,
+                            self.clearing_history,
+                        ) {
+                            match action {
+                                ClearConfirmAction::Confirm => {
+                                    let mode = self.clear_tier.to_clear_mode(self.clear_age_days);
+                                    self.request_bulk_clear(mode);
+                                }
+                                ClearConfirmAction::Cancel => {
+                                    self.settings_clear_expanded = false;
+                                    self.clear_confirm_all_armed = false;
+                                    self.clear_tier = ClearTier::NonFavorites;
+                                }
+                            }
                         }
-                        ClearConfirmAction::Cancel => {
-                            self.clear_tier = ClearTier::NonFavorites;
-                        }
-                    }
-                }
+                    });
 
                 ui.add_space(10.0);
 
@@ -2763,11 +2964,12 @@ impl PyClipApp {
                     ui,
                     palette,
                     &HotkeyAutostartViewModel {
-                        active_hotkey: self
-                            .system
-                            .as_ref()
-                            .map(|system| system.hotkey_label().to_owned())
-                            .unwrap_or_else(|| system::DEFAULT_HOTKEY.to_owned()),
+                        active_hotkey: system::format_hotkey_display(
+                            self.system
+                                .as_ref()
+                                .map(|system| system.hotkey_label())
+                                .unwrap_or(system::DEFAULT_HOTKEY),
+                        ),
                         hotkey_registered: self
                             .system
                             .as_ref()
@@ -2793,6 +2995,7 @@ impl PyClipApp {
                     palette,
                     &self.privacy_config,
                     &mut self.privacy_new_pattern,
+                    &mut self.privacy_reset_confirm,
                     self.privacy_error.as_deref(),
                 );
             });
@@ -2803,7 +3006,7 @@ impl PyClipApp {
                 self.hotkey_error = None;
                 self.hotkey_status = None;
             }
-            Some(HotkeyPanelAction::CancelRecording) => self.recording_hotkey = false,
+            Some(HotkeyPanelAction::CancelRecording) => self.cancel_hotkey_recording(),
             Some(HotkeyPanelAction::ResetHotkey) => {
                 self.apply_hotkey_change(system::DEFAULT_HOTKEY);
             }
@@ -3050,11 +3253,17 @@ impl PyClipApp {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        let action = render_clip_editor_overlay(ctx, palette, editor);
+        let action = render_clip_editor_overlay(ctx, palette, editor, self.thumbnails.as_mut());
         match action {
             Some(EditorOverlayAction::Save) => self.submit_editor_save(false),
             Some(EditorOverlayAction::SaveAndCopy) => self.submit_editor_save(true),
-            Some(EditorOverlayAction::Cancel) => self.editor = None,
+            Some(EditorOverlayAction::Cancel) => self.request_editor_close(),
+            Some(EditorOverlayAction::ConfirmDiscard) => self.editor = None,
+            Some(EditorOverlayAction::ContinueEditing) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.confirm_discard = false;
+                }
+            }
             None => {}
         }
     }
@@ -3248,6 +3457,7 @@ impl eframe::App for PyClipApp {
         let visible = hwnd.is_some_and(platform::is_window_visible);
         if self.was_visible && !visible {
             self.commit_pending_delete(false);
+            self.pending_shown_reset = true;
         }
         self.was_visible = visible;
 
@@ -3288,7 +3498,7 @@ impl eframe::App for PyClipApp {
         let focused = ctx.input(|input| input.focused);
         let now = Instant::now();
         if visible
-            && self.editor.is_none()
+            && self.can_auto_hide()
             && should_auto_hide(
                 self.auto_hide,
                 focused,
@@ -3328,6 +3538,7 @@ impl eframe::App for PyClipApp {
                     .show(ui, |ui| {
                         self.render_header(ui, &palette);
                         self.render_paused_banner(ui, &palette);
+                        self.render_hotkey_warning_banner(ui, &palette);
                         self.render_font_warning(ui, &palette);
                         self.render_update_banner(ui, &palette, &ctx);
                         ui.add_space(10.0);
@@ -3737,6 +3948,7 @@ fn render_clip_editor_overlay(
     ctx: &egui::Context,
     palette: &Palette,
     editor: &mut ClipEditorState,
+    thumbnails: Option<&mut ThumbnailCache>,
 ) -> Option<EditorOverlayAction> {
     let screen = ctx.content_rect();
     let mut action = None;
@@ -3763,6 +3975,8 @@ fn render_clip_editor_overlay(
                 .show(ui, |ui| {
                     ui.set_width(panel_width);
                     let is_text = editor.data_type == "TEXT";
+                    let is_image = editor.data_type == "IMAGE";
+                    let is_files = editor.data_type == "FILES";
                     let title = if is_text {
                         "编辑剪贴板条目"
                     } else {
@@ -3804,10 +4018,99 @@ fn render_clip_editor_overlay(
                                 );
                                 if response.changed() {
                                     editor.validation_error = None;
+                                    editor.confirm_discard = false;
                                 }
                                 if editor.pending_focus == Some(EditorFocusTarget::Content) {
                                     response.request_focus();
                                     editor.pending_focus = None;
+                                }
+                            });
+                        ui.add_space(10.0);
+                    } else if is_image {
+                        egui::Frame::NONE
+                            .fill(palette.field)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(8.0)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    render_thumbnail(
+                                        ui,
+                                        palette,
+                                        editor.thumbnail_path.as_deref(),
+                                        thumbnails,
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("图片条目")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(palette.text),
+                                        );
+                                        ui.label(
+                                            RichText::new("只读预览 · 可在下方编辑搜索备注")
+                                                .size(11.0)
+                                                .color(palette.muted),
+                                        );
+                                    });
+                                });
+                            });
+                        ui.add_space(10.0);
+                    } else if is_files {
+                        egui::Frame::NONE
+                            .fill(palette.field)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(8.0)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let (primary, count, parent) = match &editor.files_summary {
+                                    Some(summary) => (
+                                        summary.primary_name.as_str(),
+                                        summary.count,
+                                        summary.path_preview.as_str(),
+                                    ),
+                                    None => ("文件", 1, ""),
+                                };
+                                ui.horizontal(|ui| {
+                                    egui::Frame::NONE
+                                        .fill(palette.badge_bg)
+                                        .corner_radius(4.0)
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("文件")
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(palette.accent),
+                                            );
+                                        });
+                                    ui.label(
+                                        RichText::new(truncate_chars(primary, 36))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette.text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("共 {count} 个文件"))
+                                                    .size(11.0)
+                                                    .color(palette.muted),
+                                            );
+                                        },
+                                    );
+                                });
+                                if !parent.is_empty() {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(truncate_chars(parent, 52))
+                                            .size(10.5)
+                                            .color(palette.muted),
+                                    );
                                 }
                             });
                         ui.add_space(10.0);
@@ -3834,6 +4137,9 @@ fn render_clip_editor_overlay(
                                     .inner_margin(Margin::same(8)),
                             ),
                     );
+                    if note_response.changed() {
+                        editor.confirm_discard = false;
+                    }
                     if editor.pending_focus == Some(EditorFocusTarget::Note) {
                         note_response.request_focus();
                         editor.pending_focus = None;
@@ -3851,6 +4157,62 @@ fn render_clip_editor_overlay(
                                 ui.label(
                                     RichText::new(error).size(11.5).color(palette.warning_text),
                                 );
+                            });
+                    }
+
+                    if editor.confirm_discard {
+                        ui.add_space(8.0);
+                        egui::Frame::NONE
+                            .fill(palette.warning_bg)
+                            .stroke(Stroke::new(1.0, palette.warning_text))
+                            .corner_radius(8.0)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("有未保存的修改，确定放弃并关闭吗？")
+                                        .size(11.5)
+                                        .color(palette.warning_text),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("放弃修改")
+                                                            .size(11.5)
+                                                            .color(palette.on_accent),
+                                                    )
+                                                    .fill(palette.danger)
+                                                    .corner_radius(6.0)
+                                                    .min_size(Vec2::new(0.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                action = Some(EditorOverlayAction::ConfirmDiscard);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("继续编辑")
+                                                            .size(11.5)
+                                                            .color(palette.text),
+                                                    )
+                                                    .fill(palette.card)
+                                                    .stroke(Stroke::new(1.0, palette.border))
+                                                    .corner_radius(6.0)
+                                                    .min_size(Vec2::new(0.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                action = Some(EditorOverlayAction::ContinueEditing);
+                                            }
+                                        },
+                                    );
+                                });
                             });
                     }
 
@@ -3918,7 +4280,12 @@ fn render_clip_editor_overlay(
 }
 
 fn type_label(data_type: &str) -> &str {
-    data_type
+    match data_type {
+        "TEXT" => "文本",
+        "IMAGE" => "图片",
+        "FILES" => "文件",
+        other => other,
+    }
 }
 
 /// 在前景图层绘制文本悬停预览浮层（不捕获指针事件），返回绘制后的面板矩形。
@@ -4180,7 +4547,15 @@ fn render_clear_confirm_bar(
 ) -> Option<ClearConfirmAction> {
     let mut tier = ClearTier::NonFavorites;
     let mut age_days = 30;
-    render_tiered_clear_panel(ui, palette, &mut tier, &mut age_days, clearing)
+    let mut confirm_all_armed = false;
+    render_tiered_clear_panel(
+        ui,
+        palette,
+        &mut tier,
+        &mut age_days,
+        &mut confirm_all_armed,
+        clearing,
+    )
 }
 
 /// 分级批量清空内联面板：支持按非收藏、按天数、全部（含收藏）三档并明确提示收藏去向。
@@ -4189,10 +4564,14 @@ fn render_tiered_clear_panel(
     palette: &Palette,
     tier: &mut ClearTier,
     age_days: &mut i64,
+    confirm_all_armed: &mut bool,
     clearing: bool,
 ) -> Option<ClearConfirmAction> {
     let mut action = None;
     let is_danger_all = *tier == ClearTier::AllIncludingFavorites;
+    if !is_danger_all {
+        *confirm_all_armed = false;
+    }
     let stroke_color = if is_danger_all {
         palette.danger
     } else {
@@ -4234,8 +4613,9 @@ fn render_tiered_clear_panel(
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(10.0)
                         .min_size(Vec2::new(0.0, 22.0));
-                        if ui.add_enabled(!clearing, btn).clicked() {
+                        if ui.add_enabled(!clearing, btn).clicked() && *tier != candidate {
                             *tier = candidate;
+                            *confirm_all_armed = false;
                         }
                     }
                 });
@@ -4277,14 +4657,29 @@ fn render_tiered_clear_panel(
                         .size(11.5)
                         .color(palette.warning_text),
                 );
+                if *tier == ClearTier::AllIncludingFavorites && *confirm_all_armed {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("请再次确认：此操作将永久删除全部记录（含收藏），无法撤销！")
+                            .size(11.5)
+                            .strong()
+                            .color(palette.danger),
+                    );
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let confirm_label =
+                            if *tier == ClearTier::AllIncludingFavorites && *confirm_all_armed {
+                                "再次确认：永久清空全部"
+                            } else {
+                                tier.confirm_button_label()
+                            };
                         if ui
                             .add_enabled(
                                 !clearing,
                                 egui::Button::new(
-                                    RichText::new(tier.confirm_button_label())
+                                    RichText::new(confirm_label)
                                         .size(11.5)
                                         .color(palette.on_accent),
                                 )
@@ -4294,7 +4689,12 @@ fn render_tiered_clear_panel(
                             )
                             .clicked()
                         {
-                            action = Some(ClearConfirmAction::Confirm);
+                            if *tier == ClearTier::AllIncludingFavorites && !*confirm_all_armed {
+                                *confirm_all_armed = true;
+                            } else {
+                                *confirm_all_armed = false;
+                                action = Some(ClearConfirmAction::Confirm);
+                            }
                         }
                         if ui
                             .add(
@@ -4308,6 +4708,7 @@ fn render_tiered_clear_panel(
                             )
                             .clicked()
                         {
+                            *confirm_all_armed = false;
                             action = Some(ClearConfirmAction::Cancel);
                         }
                     });
@@ -4332,6 +4733,7 @@ fn render_privacy_card(
     palette: &Palette,
     config: &PrivacyConfig,
     new_pattern: &mut String,
+    confirm_reset: &mut bool,
     error: Option<&str>,
 ) -> Option<PrivacyPanelAction> {
     let mut action = None;
@@ -4361,12 +4763,12 @@ fn render_privacy_card(
                 )
                 .changed()
             {
+                *confirm_reset = false;
                 action = Some(PrivacyPanelAction::SetFilter(filter_enabled));
             }
             ui.label(
                 RichText::new(
-                    "带 ExcludeClipboardContentFromMonitorProcessing / Clipboard Viewer Ignore \
-                     或 CanIncludeInClipboardHistory=0 的内容不会被记录。",
+                    "密码管理器或 Windows 标记为私密、敏感的剪贴板内容将被自动跳过，不会记录到历史中。",
                 )
                 .size(10.5)
                 .color(palette.muted),
@@ -4390,11 +4792,69 @@ fn render_privacy_card(
                         .color(palette.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if action_button(ui, "恢复默认", palette, palette.muted).clicked() {
-                        action = Some(PrivacyPanelAction::ResetDefaults);
+                    if !*confirm_reset
+                        && action_button(ui, "恢复默认", palette, palette.muted).clicked()
+                    {
+                        *confirm_reset = true;
                     }
                 });
             });
+            if *confirm_reset {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(palette.warning_bg)
+                    .stroke(Stroke::new(1.0, palette.warning_text))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("将用默认列表替换当前所有自定义排除规则，确定继续吗？")
+                                .size(11.0)
+                                .color(palette.warning_text),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("确认恢复默认")
+                                                    .size(11.0)
+                                                    .color(palette.on_accent),
+                                            )
+                                            .fill(palette.danger)
+                                            .corner_radius(6.0)
+                                            .min_size(Vec2::new(0.0, 22.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        *confirm_reset = false;
+                                        action = Some(PrivacyPanelAction::ResetDefaults);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("取消")
+                                                    .size(11.0)
+                                                    .color(palette.text),
+                                            )
+                                            .fill(palette.card)
+                                            .stroke(Stroke::new(1.0, palette.border))
+                                            .corner_radius(6.0)
+                                            .min_size(Vec2::new(0.0, 22.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        *confirm_reset = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
             ui.label(
                 RichText::new("支持大小写不敏感的可执行文件名与 * 通配符，例如 keepass.exe、vault*。")
                     .size(10.5)
@@ -4432,6 +4892,7 @@ fn render_privacy_card(
                                             if action_button(ui, "删除", palette, palette.muted)
                                                 .clicked()
                                             {
+                                                *confirm_reset = false;
                                                 action = Some(PrivacyPanelAction::RemovePattern(
                                                     index,
                                                 ));
@@ -4455,6 +4916,7 @@ fn render_privacy_card(
                 if action_button(ui, "添加", palette, palette.accent).clicked() || submitted {
                     let pattern = new_pattern.trim().to_owned();
                     if !pattern.is_empty() {
+                        *confirm_reset = false;
                         action = Some(PrivacyPanelAction::AddPattern(pattern));
                     }
                 }
@@ -4475,7 +4937,7 @@ fn render_privacy_card(
 
             ui.add_space(6.0);
             ui.label(
-                RichText::new("「暂停采集」为会话内状态，通过托盘 Pause capture 切换，不会写入配置。")
+                RichText::new("「暂停捕获」仅在本次运行期间生效，可通过系统托盘菜单中的「暂停捕获」切换，不会写入配置。")
                     .size(10.5)
                     .color(palette.muted),
             );
@@ -4575,8 +5037,7 @@ fn render_hotkey_autostart_card(
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
-                                "当前会话由环境变量 {} 覆盖为 {}；在此修改会写入数据库设置，但下次启动仍会被环境变量覆盖。",
-                                system::HOTKEY_ENV,
+                                "当前会话的快捷键已被启动参数临时覆盖为 {}；在此保存的新快捷键将在取消临时覆盖后生效。",
                                 model.active_hotkey
                             ))
                             .size(11.0)
@@ -4679,14 +5140,14 @@ fn render_hotkey_autostart_card(
             }
             ui.add_space(4.0);
             let mechanism = match (model.autostart_task, model.autostart_run) {
-                (true, true) => "已由安装器计划任务与用户注册表项同时启用",
-                (true, false) => "已由安装器计划任务启用",
-                (false, true) => "已由用户注册表 Run 项启用",
+                (true, true) => "已开启（系统登录项与当前用户启动项均已启用）",
+                (true, false) => "已开启（由安装程序配置）",
+                (false, true) => "已开启（仅对当前用户生效）",
                 (false, false) => "未启用",
             };
             ui.label(
                 RichText::new(format!(
-                    "当前状态：{mechanism}。开启时写入 HKCU\\...\\Run（无需管理员）；关闭时会同时清理 Run 项与计划任务。"
+                    "当前状态：{mechanism}。开启后仅对当前用户生效，无需管理员权限；关闭后会一并停用所有自动启动项。"
                 ))
                 .size(10.5)
                 .color(palette.muted),
@@ -5846,11 +6307,11 @@ mod tests {
             ime_commit_frame: false,
             auto_hide: true,
             theme: egui::Theme::Dark,
-            font_name: None,
             font_warning: None,
             pending_focus: false,
             was_focused: false,
             was_visible: true,
+            pending_shown_reset: false,
             ever_focused: true,
             suppress_auto_hide_until: None,
             startup_hide_pending: false,
@@ -5866,10 +6327,12 @@ mod tests {
             pending_clear_confirm: false,
             clear_tier: super::ClearTier::NonFavorites,
             clear_age_days: 30,
+            clear_confirm_all_armed: false,
             clearing_history: false,
             editor: None,
             settings_open: false,
             pending_settings_open: false,
+            settings_clear_expanded: false,
             saving_retention: false,
             retention_policy: pyclip_core::RetentionPolicy::default(),
             retention_form: super::RetentionForm::from_policy(
@@ -5884,6 +6347,7 @@ mod tests {
             privacy_config: pyclip_core::PrivacyConfig::default(),
             privacy_error: None,
             privacy_new_pattern: String::new(),
+            privacy_reset_confirm: false,
             pending_delete: None,
             system: None,
             updater: crate::updater::Updater::in_memory(),
@@ -7731,16 +8195,25 @@ mod tests {
         let palette = Palette::for_theme(egui::Theme::Dark);
         let config = pyclip_core::PrivacyConfig::default();
         let mut new_pattern = String::new();
+        let mut confirm_reset = false;
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0))),
             ..Default::default()
         };
         let output = ctx.run_ui(raw, |ui| {
             ui.set_width(388.0);
-            let action = super::render_privacy_card(ui, &palette, &config, &mut new_pattern, None);
+            let action = super::render_privacy_card(
+                ui,
+                &palette,
+                &config,
+                &mut new_pattern,
+                &mut confirm_reset,
+                None,
+            );
             assert!(action.is_none());
         });
         output.drop_without_applying_deltas();
+        assert!(!confirm_reset);
     }
 
     #[test]
@@ -7849,5 +8322,487 @@ mod tests {
             }
             _ => panic!("期望 HoverTextState::Ready"),
         }
+    }
+
+    #[test]
+    fn focus_round_trip_while_visible_preserves_editor_and_settings_drafts() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+        app.list.entries = vec![short_text_entry(1)];
+        app.was_focused = true;
+        app.ever_focused = true;
+        app.pending_shown_reset = false;
+
+        // 1. 编辑浮层打开时失焦再聚焦（窗口未隐藏），不得触发 on_window_shown 清空草稿。
+        app.open_editor(1, super::EditorFocusTarget::Content);
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.content = "unsaved edited text".to_owned();
+            editor.note = "draft note".to_owned();
+        }
+        assert!(!app.can_auto_hide(), "编辑浮层打开时不允许失焦自动隐藏");
+
+        let blur = egui::RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(blur, |ui| app.follow_focus_and_theme(ui.ctx()));
+        out.drop_without_applying_deltas();
+        assert!(!app.was_focused);
+        assert!(app.editor.is_some());
+
+        let refocus = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(refocus, |ui| app.follow_focus_and_theme(ui.ctx()));
+        out.drop_without_applying_deltas();
+        let editor = app.editor.as_ref().expect("失焦再聚焦不应关闭编辑浮层");
+        assert_eq!(editor.content, "unsaved edited text");
+        assert_eq!(editor.note, "draft note");
+
+        // 2. 设置页打开时失焦再聚焦（窗口未隐藏），不得自动隐藏或清空未保存草稿。
+        app.editor = None;
+        app.open_settings();
+        app.retention_form.max_entries = "777".to_owned();
+        app.privacy_new_pattern = "keepassxc.exe".to_owned();
+        assert!(!app.can_auto_hide(), "设置页打开时不允许失焦自动隐藏");
+
+        let blur = egui::RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(blur, |ui| app.follow_focus_and_theme(ui.ctx()));
+        out.drop_without_applying_deltas();
+
+        let refocus = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(refocus, |ui| app.follow_focus_and_theme(ui.ctx()));
+        out.drop_without_applying_deltas();
+        assert!(app.settings_open, "失焦再聚焦不应关闭设置页");
+        assert_eq!(app.retention_form.max_entries, "777");
+        assert_eq!(app.privacy_new_pattern, "keepassxc.exe");
+
+        // 3. 真正隐藏后重新显示（主列表），应正常重置搜索词与筛选器。
+        app.close_settings();
+        assert!(app.can_auto_hide(), "回到主列表后应恢复允许失焦自动隐藏");
+        app.query = "stale query".to_owned();
+        app.list.filter = crate::list::Filter::Favorites;
+        app.hide_window(&ctx);
+        assert!(app.pending_shown_reset);
+
+        let blur = egui::RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(blur, |ui| app.follow_focus_and_theme(ui.ctx()));
+        out.drop_without_applying_deltas();
+
+        let show_focus = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(show_focus, |ui| app.follow_focus_and_theme(ui.ctx()));
+        out.drop_without_applying_deltas();
+        assert!(!app.pending_shown_reset);
+        assert!(app.query.is_empty(), "隐藏后重新显示应清空搜索框");
+        assert_eq!(
+            app.list.filter,
+            crate::list::Filter::All,
+            "隐藏后重新显示应重置筛选器"
+        );
+    }
+
+    #[test]
+    fn dirty_editor_requires_discard_confirmation_on_escape_while_clean_closes_immediately() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+        app.list.entries = vec![short_text_entry(1)];
+
+        // 未修改时按 Esc 立即关闭。
+        app.open_editor(1, super::EditorFocusTarget::Content);
+        assert!(!app.editor.as_ref().unwrap().is_dirty());
+        let esc_raw = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let out = ctx.run_ui(esc_raw(), |ui| app.handle_input(ui.ctx()));
+        out.drop_without_applying_deltas();
+        assert!(app.editor.is_none(), "未修改的编辑器按 Esc 应直接关闭");
+
+        // 修改正文后按 Esc 应展示内联放弃确认而非直接关闭。
+        app.open_editor(1, super::EditorFocusTarget::Content);
+        app.editor.as_mut().unwrap().content = "modified content".to_owned();
+        assert!(app.editor.as_ref().unwrap().is_dirty());
+        let out = ctx.run_ui(esc_raw(), |ui| app.handle_input(ui.ctx()));
+        out.drop_without_applying_deltas();
+        let editor = app.editor.as_ref().expect("脏编辑器按 Esc 不应立即关闭");
+        assert!(editor.confirm_discard, "脏编辑器按 Esc 应进入放弃确认状态");
+
+        // 渲染编辑浮层时可看到确认条（无 panic）。
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            app.render_editor_overlay(ui.ctx(), &palette);
+        });
+        out.drop_without_applying_deltas();
+        assert!(app.editor.is_some());
+    }
+
+    #[test]
+    fn non_text_editor_populates_image_and_files_preview_headers() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let mut app = test_app(None);
+        let image_entry = HistoryEntrySummary {
+            id: 10,
+            timestamp: "2026-12-07 10:00:00".to_owned(),
+            data_type: "IMAGE".to_owned(),
+            preview: None,
+            thumbnail_path: Some("thumb_10.png".to_owned()),
+            is_favorite: false,
+            note: Some("diagram".to_owned()),
+            line_count: None,
+            char_count: None,
+            image_path: Some("img_10.png".to_owned()),
+            first_file_path: None,
+        };
+        let files_entry = HistoryEntrySummary {
+            id: 11,
+            timestamp: "2026-12-07 10:01:00".to_owned(),
+            data_type: "FILES".to_owned(),
+            preview: Some("report.pdf 等 3 项".to_owned()),
+            thumbnail_path: None,
+            is_favorite: false,
+            note: None,
+            line_count: Some(3),
+            char_count: Some(40),
+            image_path: None,
+            first_file_path: Some(r"C:\Users\Alice\Docs\report.pdf".to_owned()),
+        };
+        app.list.entries = vec![image_entry, files_entry];
+
+        // IMAGE 条目应携带缩略图路径并可无头渲染。
+        app.open_editor(10, super::EditorFocusTarget::Content);
+        {
+            let editor = app.editor.as_ref().unwrap();
+            assert_eq!(editor.thumbnail_path.as_deref(), Some("thumb_10.png"));
+            assert!(editor.files_summary.is_none());
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            app.render_editor_overlay(ui.ctx(), &palette);
+        });
+        out.drop_without_applying_deltas();
+
+        // FILES 条目应提取主文件名与文件数量并可无头渲染。
+        app.open_editor(11, super::EditorFocusTarget::Content);
+        {
+            let editor = app.editor.as_ref().unwrap();
+            let summary = editor.files_summary.as_ref().expect("FILES 应有摘要");
+            assert_eq!(summary.primary_name, "report.pdf");
+            assert_eq!(summary.count, 3);
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            app.render_editor_overlay(ui.ctx(), &palette);
+        });
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn bulk_clear_all_including_favorites_requires_two_step_confirmation() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 320.0));
+        let mut age_days = 30;
+
+        // 扫描确认按钮区域：第一次点击只进入 armed 状态，不应立即返回 Confirm。
+        let mut first_click_armed = false;
+        'outer: for row in 0..20 {
+            for col in 0..20 {
+                let pos = pos2(
+                    screen.left() + (col as f32 + 0.5) * screen.width() / 20.0,
+                    screen.top() + (row as f32 + 0.5) * screen.height() / 20.0,
+                );
+                let mut tier = super::ClearTier::AllIncludingFavorites;
+                let mut armed = false;
+                let mut action = None;
+                for pressed in [true, false] {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    let out = ctx.run_ui(raw, |ui| {
+                        ui.set_width(388.0);
+                        action = super::render_tiered_clear_panel(
+                            ui,
+                            &palette,
+                            &mut tier,
+                            &mut age_days,
+                            &mut armed,
+                            false,
+                        );
+                    });
+                    out.drop_without_applying_deltas();
+                }
+                assert_ne!(
+                    action,
+                    Some(super::ClearConfirmAction::Confirm),
+                    "全部（含收藏）首次点击不应直接确认清空"
+                );
+                if armed {
+                    first_click_armed = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(
+            first_click_armed,
+            "全部（含收藏）首次点击确认按钮应进入二次确认状态"
+        );
+
+        // 在 armed 状态下再次点击确认按钮应返回 Confirm 并重置 armed。
+        let mut second_click_confirmed = false;
+        'outer2: for row in 0..24 {
+            for col in 0..20 {
+                let pos = pos2(
+                    screen.left() + (col as f32 + 0.5) * screen.width() / 20.0,
+                    screen.top() + (row as f32 + 0.5) * screen.height() / 24.0,
+                );
+                let mut local_tier = super::ClearTier::AllIncludingFavorites;
+                let mut local_armed = true;
+                let mut action = None;
+                for pressed in [true, false] {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    let out = ctx.run_ui(raw, |ui| {
+                        ui.set_width(388.0);
+                        action = super::render_tiered_clear_panel(
+                            ui,
+                            &palette,
+                            &mut local_tier,
+                            &mut age_days,
+                            &mut local_armed,
+                            false,
+                        );
+                    });
+                    out.drop_without_applying_deltas();
+                }
+                if action == Some(super::ClearConfirmAction::Confirm) {
+                    assert!(!local_armed, "确认执行后应重置二次确认标记");
+                    second_click_confirmed = true;
+                    break 'outer2;
+                }
+            }
+        }
+        assert!(
+            second_click_confirmed,
+            "二次确认状态下再次点击应触发 Confirm"
+        );
+    }
+
+    #[test]
+    fn settings_bulk_clear_starts_collapsed_and_retention_form_tracks_dirty_state() {
+        let mut app = test_app(None);
+        app.open_settings();
+        assert!(
+            !app.settings_clear_expanded,
+            "打开设置页时批量清空卡片应默认折叠"
+        );
+        assert!(
+            !app.retention_form.is_dirty(app.retention_policy),
+            "初始保留策略表单不应标记为有未保存修改"
+        );
+
+        app.retention_form.max_entries = "123".to_owned();
+        assert!(
+            app.retention_form.is_dirty(app.retention_policy),
+            "修改表单后应标记为有未保存修改"
+        );
+
+        app.settings_clear_expanded = true;
+        app.clear_confirm_all_armed = true;
+        app.privacy_reset_confirm = true;
+        app.close_settings();
+        assert!(!app.settings_clear_expanded);
+        assert!(!app.clear_confirm_all_armed);
+        assert!(!app.privacy_reset_confirm);
+    }
+
+    #[test]
+    fn privacy_reset_defaults_requires_inline_two_step_confirmation() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(egui::Theme::Dark);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 520.0));
+        let config = pyclip_core::PrivacyConfig::default();
+        let mut new_pattern = String::new();
+
+        // 首次点击「恢复默认」只展开二次确认，不直接触发 ResetDefaults。
+        let mut armed = false;
+        'outer: for row in 0..24 {
+            for col in 0..16 {
+                let pos = pos2(
+                    screen.left() + (col as f32 + 0.5) * screen.width() / 16.0,
+                    screen.top() + (row as f32 + 0.5) * screen.height() / 24.0,
+                );
+                let mut confirm_reset = false;
+                let mut action = None;
+                for pressed in [true, false] {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    let out = ctx.run_ui(raw, |ui| {
+                        ui.set_width(388.0);
+                        action = super::render_privacy_card(
+                            ui,
+                            &palette,
+                            &config,
+                            &mut new_pattern,
+                            &mut confirm_reset,
+                            None,
+                        );
+                    });
+                    out.drop_without_applying_deltas();
+                }
+                assert_ne!(
+                    action,
+                    Some(super::PrivacyPanelAction::ResetDefaults),
+                    "首次点击恢复默认不应立即重置排除列表"
+                );
+                if confirm_reset {
+                    armed = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(armed, "首次点击恢复默认应进入内联二次确认状态");
+
+        // 二次确认态下点击「确认恢复默认」才触发 ResetDefaults。
+        let mut confirmed = false;
+        'outer2: for row in 0..24 {
+            for col in 0..16 {
+                let pos = pos2(
+                    screen.left() + (col as f32 + 0.5) * screen.width() / 16.0,
+                    screen.top() + (row as f32 + 0.5) * screen.height() / 24.0,
+                );
+                let mut confirm_reset = true;
+                let mut action = None;
+                for pressed in [true, false] {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    let out = ctx.run_ui(raw, |ui| {
+                        ui.set_width(388.0);
+                        action = super::render_privacy_card(
+                            ui,
+                            &palette,
+                            &config,
+                            &mut new_pattern,
+                            &mut confirm_reset,
+                            None,
+                        );
+                    });
+                    out.drop_without_applying_deltas();
+                }
+                if action == Some(super::PrivacyPanelAction::ResetDefaults) {
+                    assert!(!confirm_reset, "确认后应关闭二次确认条");
+                    confirmed = true;
+                    break 'outer2;
+                }
+            }
+        }
+        assert!(confirmed, "二次确认态点击确认按钮应发出 ResetDefaults");
+    }
+
+    #[test]
+    fn persistent_hotkey_error_survives_close_settings_and_shows_main_banner() {
+        let mut app = test_app(None);
+        app.hotkey_error = Some("快捷键 Ctrl+Alt+V 注册失败（可能已被其他程序占用）".to_owned());
+        assert!(
+            app.should_show_hotkey_warning_banner(),
+            "主窗口在快捷键未注册时应展示警告横幅"
+        );
+
+        app.open_settings();
+        assert!(
+            !app.should_show_hotkey_warning_banner(),
+            "设置页内无需重复展示主窗口快捷键横幅"
+        );
+
+        app.close_settings();
+        assert!(
+            app.hotkey_error.is_some(),
+            "快捷键仍未注册时关闭设置页不应清空 hotkey_error"
+        );
+        assert!(
+            app.should_show_hotkey_warning_banner(),
+            "关闭设置页后主窗口横幅应继续可见"
+        );
+    }
+
+    #[test]
+    fn type_label_maps_known_types_to_chinese_and_preserves_unknown() {
+        assert_eq!(super::type_label("TEXT"), "文本");
+        assert_eq!(super::type_label("IMAGE"), "图片");
+        assert_eq!(super::type_label("FILES"), "文件");
+        assert_eq!(super::type_label("CUSTOM"), "CUSTOM");
     }
 }
