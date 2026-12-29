@@ -8,6 +8,7 @@
 
 mod app;
 mod debounce;
+mod drag;
 mod fonts;
 mod format;
 mod list;

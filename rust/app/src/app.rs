@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Stroke, Vec2, pos2};
 use pyclip_core::{
     CaptureEvent, ClearMode, ClipGroup, HistoryEntrySummary, PrivacyConfig, RetentionPolicy,
-    StorageStats, file_display_name,
+    StorageStats, file_display_name, parse_file_paths, partition_existing_paths,
 };
 
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
+use crate::drag::{self, CARD_DRAG_THRESHOLD_PX, DragOutcome, DragPayload, should_start_card_drag};
 use crate::fonts;
 use crate::format::TimestampFormatter;
 use crate::list::{Filter, ListState, RowAction, should_trigger_fuzzy};
@@ -27,7 +28,10 @@ use crate::preview::{
     panel_layout, should_show_text_preview_for_summary, text_panel_layout,
     text_panel_max_content_width,
 };
-use crate::restore::{RestoreJob, RestoreOutcome, RestorePayload, RestoreResult, RestoreWorker};
+use crate::restore::{
+    FILES_EXISTENCE_TIMEOUT, RestoreJob, RestoreOutcome, RestorePayload, RestoreResult,
+    RestoreWorker, check_paths_with_timeout,
+};
 use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::system::{self, SystemAction};
 use crate::theme::{self, Palette, ThemeMode};
@@ -335,6 +339,10 @@ pub struct PyClipApp {
     ever_focused: bool,
     /// 在此之前不允许失焦自动隐藏（程序化显示后的抑制期）。
     suppress_auto_hide_until: Option<Instant>,
+    /// 原生 OLE `DoDragDrop` 进行期间抑制自动隐藏与悬停预览；结束后必重置为 `false`。
+    drag_active: bool,
+    /// 当前鼠标按下会话中已触发过拖拽的按压起点，避免同一次拖拽重复发起。
+    drag_attempted_origin: Option<egui::Pos2>,
     /// 启动后等待一次“补隐藏”：eframe 会在首帧渲染后强制显示窗口，
     /// 这里等它真正可见后再隐藏，确保开机自启时只驻留托盘。
     startup_hide_pending: bool,
@@ -465,6 +473,8 @@ impl PyClipApp {
             pending_shown_reset: false,
             ever_focused: false,
             suppress_auto_hide_until: None,
+            drag_active: false,
+            drag_attempted_origin: None,
             startup_hide_pending: true,
             window_configured: false,
             flags_reapplied: false,
@@ -1979,9 +1989,12 @@ impl PyClipApp {
         self.was_focused = focused;
     }
 
-    /// 当前是否允许失焦自动隐藏（编辑浮层、设置页或内联分组操作打开时保持窗口可见以保护草稿）。
+    /// 当前是否允许失焦自动隐藏（编辑浮层、设置页、内联分组操作打开或 OLE 拖拽进行中时保持窗口可见）。
     fn can_auto_hide(&self) -> bool {
-        self.editor.is_none() && !self.settings_open && self.group_inline_mode.is_none()
+        self.editor.is_none()
+            && !self.settings_open
+            && !self.drag_active
+            && self.group_inline_mode.is_none()
     }
 
     /// 当前列表是否尚未反映最新搜索输入（防抖待触发、首屏查询中或搜索框与已生效查询不一致）。
@@ -2285,7 +2298,123 @@ impl PyClipApp {
             RowAction::Delete(id) => {
                 self.schedule_delete(ctx, id);
             }
+            RowAction::StartDrag(id) => {
+                self.start_card_drag(ctx, id);
+            }
         }
+    }
+
+    /// 为指定历史卡片构造 OLE 拖拽负载并在 UI 线程启动原生 `DoDragDrop`。
+    ///
+    /// 期间通过 `self.drag_active = true` 抑制自动隐藏与悬停预览，退出前必复位，
+    /// 避免在 Esc 取消、无效目标释放或错误返回后将自动隐藏卡在关闭状态。
+    fn start_card_drag(&mut self, ctx: &egui::Context, id: i64) {
+        let Some(entry) = self
+            .list
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let (payload, partial_missing_notice) = match self.prepare_drag_payload(&entry) {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.set_notice(err);
+                return;
+            }
+        };
+
+        // 发起拖拽前立即收起悬停预览并抑制自动隐藏。
+        self.hover_preview.update(None, Instant::now());
+        self.text_preview_cache = None;
+        self.drag_active = true;
+        let outcome = drag::start_ole_drag(payload);
+        self.drag_active = false;
+
+        match outcome {
+            DragOutcome::Dropped => {
+                if let Some(info) = partial_missing_notice {
+                    self.set_info_notice(info);
+                }
+                if self.auto_hide {
+                    self.hide_window(ctx);
+                }
+            }
+            DragOutcome::Cancelled | DragOutcome::Unsupported => {}
+            DragOutcome::Failed(err) => {
+                self.set_notice(err);
+            }
+        }
+    }
+
+    /// 按条目类型准备纯字节拖拽负载；返回 `(payload, 可选部分缺失文件提示)`。
+    fn prepare_drag_payload(
+        &self,
+        entry: &HistoryEntrySummary,
+    ) -> Result<(DragPayload, Option<String>), String> {
+        if entry.data_type == "FILES" {
+            let content = match self.session.as_ref() {
+                Some(session) => match session.get_entry_content(entry.id)? {
+                    Some(content) => content,
+                    None => return Err("文件条目不存在，无法拖拽".to_owned()),
+                },
+                None => entry.first_file_path.clone().unwrap_or_default(),
+            };
+            let paths = parse_file_paths(&content);
+            if paths.is_empty() {
+                return Err("文件条目为空，无法拖拽".to_owned());
+            }
+            // 复用 200 ms 超时预算，防止离线 UNC / 网络路径阻塞 UI 线程。
+            let split =
+                check_paths_with_timeout(&paths, FILES_EXISTENCE_TIMEOUT, partition_existing_paths);
+            if split.existing.is_empty() {
+                return Err("原文件或文件夹已不存在，剪贴板未更改".to_owned());
+            }
+            let payload = drag::build_files_payload(&split.existing)?;
+            let notice = (!split.missing.is_empty()).then(|| {
+                format!(
+                    "已拖出 {} 项，跳过 {} 个不存在的路径",
+                    split.existing.len(),
+                    split.missing.len()
+                )
+            });
+            return Ok((payload, notice));
+        }
+
+        if entry.data_type == "IMAGE" {
+            let Some(session) = self.session.as_ref() else {
+                return Err("数据库尚未打开，无法拖拽图片".to_owned());
+            };
+            let Some(path_str) = entry.image_path.as_deref().filter(|path| !path.is_empty()) else {
+                return Err("读取原图失败：图片路径缺失".to_owned());
+            };
+            let path = std::path::Path::new(path_str);
+            let store = session.image_store();
+            if !store.is_within_images(path) {
+                return Err("读取原图失败：图片路径无效或文件已不存在".to_owned());
+            }
+            let png_bytes = store
+                .read_original(path)
+                .map_err(|err| format!("读取原图失败：{err}"))?;
+            let (width, height, rgba) = store
+                .decode_original_rgba(path)
+                .map_err(|err| format!("解码原图失败：{err}"))?;
+            let payload = drag::build_image_payload(path_str, png_bytes, width, height, &rgba)?;
+            return Ok((payload, None));
+        }
+
+        let text = match self.session.as_ref() {
+            Some(session) => match session.get_entry_content(entry.id) {
+                Ok(Some(content)) => content,
+                Ok(None) => entry.preview.clone().unwrap_or_default(),
+                Err(err) => return Err(format!("读取文本内容失败：{err}")),
+            },
+            None => entry.preview.clone().unwrap_or_default(),
+        };
+        Ok((drag::build_text_payload(&text), None))
     }
 
     /// 将指定条目写回系统剪贴板并隐藏窗口；`auto_paste` 为 true 时在支持环境下恢复焦点并发送 `Ctrl+V`。
@@ -3890,9 +4019,17 @@ impl PyClipApp {
         let spacing_y = ui.spacing().item_spacing.y;
         self.list_visible_rows = ((available / (ROW_HEIGHT + spacing_y)).floor() as usize).max(1);
 
+        if !ctx.input(|input| input.pointer.primary_down()) {
+            self.drag_attempted_origin = None;
+        }
+
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("history-list")
             .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                ..Default::default()
+            })
             .max_height(available);
         if self.scroll_to_top {
             scroll = scroll.vertical_scroll_offset(0.0);
@@ -3916,6 +4053,7 @@ impl PyClipApp {
             let entries = &self.list.entries;
             let groups = &self.groups;
             let mut thumbnails = self.thumbnails.as_mut();
+            let drag_attempted_origin = &mut self.drag_attempted_origin;
             scroll.show_rows(ui, ROW_HEIGHT, total, |ui, range| {
                 let end = range.end;
                 for index in range {
@@ -3930,6 +4068,7 @@ impl PyClipApp {
                             &formatter,
                             &mut actions,
                             thumbnails.as_deref_mut(),
+                            drag_attempted_origin,
                         ) {
                             hovered_card = Some((entry.id, rect));
                         }
@@ -3947,10 +4086,18 @@ impl PyClipApp {
         if want_more && self.list.has_more {
             self.load_more();
         }
+        let mut started_drag = false;
         for action in actions {
+            if matches!(action, RowAction::StartDrag(_)) {
+                started_drag = true;
+            }
             self.handle_row_action(ctx, action);
         }
-        let hover_target = if self.editor.is_some() {
+        let hover_target = if self.editor.is_some()
+            || self.drag_active
+            || started_drag
+            || self.drag_attempted_origin.is_some()
+        {
             None
         } else {
             hovered_card
@@ -4229,6 +4376,7 @@ impl eframe::App for PyClipApp {
                 self.auto_hide,
                 focused,
                 shown_this_frame,
+                self.drag_active,
                 now,
                 self.suppress_auto_hide_until,
             )
@@ -4310,9 +4458,10 @@ fn render_row(
     formatter: &TimestampFormatter,
     actions: &mut Vec<RowAction>,
     thumbnails: Option<&mut ThumbnailCache>,
+    drag_attempted_origin: &mut Option<egui::Pos2>,
 ) -> Option<Rect> {
     let desired = Vec2::new(ui.available_width(), ROW_HEIGHT);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
     if !ui.is_rect_visible(rect) {
         return None;
     }
@@ -4327,6 +4476,7 @@ fn render_row(
         entry.line_count.unwrap_or(0)
     };
     let mut needs_text_preview = false;
+    let mut pressed_on_action_button = false;
 
     let fill = if selected {
         palette.card_selected
@@ -4478,8 +4628,14 @@ fn render_row(
                         .selectable(false),
                     );
                 }
+                let press_origin = ui.ctx().input(|input| input.pointer.press_origin());
+                let mut button_hit = false;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if action_button(ui, "删除", palette, palette.danger_text).clicked() {
+                    let del = action_button(ui, "删除", palette, palette.danger_text);
+                    if press_origin.is_some_and(|pos| del.rect.contains(pos)) {
+                        button_hit = true;
+                    }
+                    if del.clicked() {
                         actions.push(RowAction::Delete(entry.id));
                     }
                     ui.add_space(DELETE_FAVORITE_GAP);
@@ -4495,11 +4651,17 @@ fn render_row(
                             "收藏"
                         },
                     );
+                    if press_origin.is_some_and(|pos| fav.rect.contains(pos)) {
+                        button_hit = true;
+                    }
                     if fav.clicked() {
                         actions.push(RowAction::ToggleFavorite(entry.id));
                     }
                     let edit = action_button(ui, "编辑", palette, palette.muted)
                         .on_hover_text("编辑内容或备注 (F2 / Shift+F2)");
+                    if press_origin.is_some_and(|pos| edit.rect.contains(pos)) {
+                        button_hit = true;
+                    }
                     if edit.clicked() {
                         actions.push(RowAction::Edit(entry.id));
                     }
@@ -4510,6 +4672,9 @@ fn render_row(
                     };
                     let group_btn = action_button(ui, "分组", palette, group_btn_color)
                         .on_hover_text("设置所属分组");
+                    if press_origin.is_some_and(|pos| group_btn.rect.contains(pos)) {
+                        button_hit = true;
+                    }
                     egui::Popup::menu(&group_btn)
                         .id(ui.make_persistent_id(("row-group-menu", entry.id)))
                         .show(|ui| {
@@ -4550,6 +4715,9 @@ fn render_row(
                             .on_hover_text(
                                 "仅复制纯文本 (Ctrl+Alt+C) · Ctrl+Shift+Enter 纯文本粘贴",
                             );
+                        if press_origin.is_some_and(|pos| plain_btn.rect.contains(pos)) {
+                            button_hit = true;
+                        }
                         if plain_btn.clicked() {
                             actions.push(RowAction::CopyPlainText(entry.id));
                         }
@@ -4563,6 +4731,9 @@ fn render_row(
                         .selectable(false),
                     );
                 });
+                if button_hit {
+                    pressed_on_action_button = true;
+                }
             });
 
             ui.add_space(4.0);
@@ -4672,10 +4843,32 @@ fn render_row(
         });
     });
 
-    if response.clicked() {
+    let mut drag_started = false;
+    if response.dragged_by(egui::PointerButton::Primary) && !pressed_on_action_button {
+        let (press_origin, current_pos, primary_down) = ui.ctx().input(|input| {
+            (
+                input.pointer.press_origin(),
+                input.pointer.interact_pos(),
+                input.pointer.primary_down(),
+            )
+        });
+        if should_start_card_drag(
+            press_origin,
+            current_pos,
+            primary_down,
+            CARD_DRAG_THRESHOLD_PX,
+        ) && *drag_attempted_origin != press_origin
+        {
+            *drag_attempted_origin = press_origin;
+            actions.push(RowAction::StartDrag(entry.id));
+            drag_started = true;
+        }
+    }
+
+    if response.clicked() && !drag_started {
         actions.push(RowAction::Paste(entry.id));
     }
-    if hovered {
+    if hovered && !response.dragged() && !drag_started {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if is_image || needs_text_preview {
             return Some(rect);
@@ -6528,6 +6721,7 @@ fn next_countdown_repaint(remaining: Duration) -> Duration {
 /// - `--no-auto-hide` 永不自动隐藏；
 /// - 窗口已聚焦时不隐藏；
 /// - 本帧刚执行了程序化显示时，焦点状态尚是旧值，必须排除；
+/// - 原生 OLE 拖拽进行中时不隐藏（由 `DRAGDROP_S_DROP` 单独决定是否隐藏）；
 /// - 程序化显示后的抑制期内同样不隐藏，等待 winit 的 Focus 生效。
 ///
 /// 是否“曾经聚焦过”不参与判定：窗口可能因系统拒绝前台激活而从未收到焦点，
@@ -6536,10 +6730,11 @@ fn should_auto_hide(
     auto_hide: bool,
     focused: bool,
     shown_this_frame: bool,
+    drag_active: bool,
     now: Instant,
     suppress_until: Option<Instant>,
 ) -> bool {
-    if !auto_hide || focused || shown_this_frame {
+    if !auto_hide || focused || shown_this_frame || drag_active {
         return false;
     }
     !matches!(suppress_until, Some(until) if now < until)
@@ -6615,6 +6810,7 @@ mod tests {
                             .show(ui, |ui| {
                                 let before = ui.cursor().min;
                                 let width = ui.available_width();
+                                let mut drag_origin = None;
                                 let _ = render_row(
                                     ui,
                                     &palette,
@@ -6625,6 +6821,7 @@ mod tests {
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
+                                    &mut drag_origin,
                                 );
                                 let mut rect = row_rect.borrow_mut();
                                 if *rect == Rect::NOTHING {
@@ -6692,6 +6889,7 @@ mod tests {
                             .show(ui, |ui| {
                                 let before = ui.cursor().min;
                                 let width = ui.available_width();
+                                let mut drag_origin = None;
                                 let result = render_row(
                                     ui,
                                     &palette,
@@ -6702,6 +6900,7 @@ mod tests {
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
+                                    &mut drag_origin,
                                 );
                                 *hovered.borrow_mut() = result;
                                 let mut rect = row_rect.borrow_mut();
@@ -6958,6 +7157,7 @@ mod tests {
                             .show(ui, |ui| {
                                 let before = ui.cursor().min;
                                 let width = ui.available_width();
+                                let mut drag_origin = None;
                                 let hovered = render_row(
                                     ui,
                                     &palette,
@@ -6968,6 +7168,7 @@ mod tests {
                                     &formatter,
                                     &mut actions.borrow_mut(),
                                     None,
+                                    &mut drag_origin,
                                 );
                                 let mut rect = row_rect.borrow_mut();
                                 if *rect == Rect::NOTHING {
@@ -7122,12 +7323,14 @@ mod tests {
             true,
             false,
             true,
+            false,
             now,
             Some(suppress_until)
         ));
         // 抑制期内焦点尚未稳定：保持可见。
         assert!(!should_auto_hide(
             true,
+            false,
             false,
             false,
             now + Duration::from_millis(150),
@@ -7137,6 +7340,7 @@ mod tests {
         assert!(!should_auto_hide(
             true,
             true,
+            false,
             false,
             now + Duration::from_millis(400),
             Some(suppress_until)
@@ -7151,11 +7355,12 @@ mod tests {
             true,
             false,
             false,
+            false,
             now + Duration::from_millis(400),
             Some(now + Duration::from_millis(300))
         ));
         // 没有任何抑制期时，失焦立即隐藏。
-        assert!(should_auto_hide(true, false, false, now, None));
+        assert!(should_auto_hide(true, false, false, false, now, None));
     }
 
     #[test]
@@ -7163,20 +7368,30 @@ mod tests {
         // 回归：开机自启等场景下窗口可能从未收到焦点事件（例如系统拒绝前台激活），
         // 旧实现要求“曾经聚焦过”才允许自动隐藏，导致点击其他位置无法关闭面板。
         let now = Instant::now();
-        assert!(should_auto_hide(true, false, false, now, None));
+        assert!(should_auto_hide(true, false, false, false, now, None));
     }
 
     #[test]
     fn never_auto_hides_without_auto_hide() {
         let now = Instant::now();
-        assert!(!should_auto_hide(false, false, false, now, None));
+        assert!(!should_auto_hide(false, false, false, false, now, None));
         assert!(!should_auto_hide(
+            false,
             false,
             false,
             false,
             now + Duration::from_secs(10),
             Some(now)
         ));
+    }
+
+    #[test]
+    fn should_auto_hide_suppresses_during_drag_and_resumes_after() {
+        let now = Instant::now();
+        // OLE 拖拽进行中：即使窗口失焦也不自动隐藏。
+        assert!(!should_auto_hide(true, false, false, true, now, None));
+        // 拖拽结束（含取消/Esc/错误复位）后：恢复正常失焦隐藏判定。
+        assert!(should_auto_hide(true, false, false, false, now, None));
     }
 
     #[test]
@@ -7281,6 +7496,8 @@ mod tests {
             pending_shown_reset: false,
             ever_focused: true,
             suppress_auto_hide_until: None,
+            drag_active: false,
+            drag_attempted_origin: None,
             startup_hide_pending: false,
             window_configured: true,
             flags_reapplied: false,
@@ -9892,6 +10109,157 @@ mod tests {
         assert!(
             saw_plain_text_button,
             "富文本卡片顶部操作栏应包含触发 RowAction::CopyPlainText 的「纯文本」按钮"
+        );
+    }
+
+    /// 用无头 egui 模拟卡片上的按下 → 移动 → 抬起，返回全过程收集到的行内动作。
+    fn drag_row(
+        entry: &HistoryEntrySummary,
+        start_point: impl Fn(Rect) -> Pos2,
+        delta: Vec2,
+    ) -> Vec<RowAction> {
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let formatter = TimestampFormatter::now();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+            style.spacing.button_padding = Vec2::new(10.0, 4.0);
+        });
+        let collected = RefCell::new(Vec::new());
+        let row_rect = RefCell::new(Rect::NOTHING);
+        let drag_origin = RefCell::new(None);
+
+        let render = |raw: egui::RawInput| {
+            let mut frame_actions = Vec::new();
+            let output = ctx.run_ui(raw, |ui| {
+                if !ui.ctx().input(|input| input.pointer.primary_down()) {
+                    *drag_origin.borrow_mut() = None;
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(palette.bg))
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                let before = ui.cursor().min;
+                                let width = ui.available_width();
+                                let _ = render_row(
+                                    ui,
+                                    &palette,
+                                    entry,
+                                    &[],
+                                    0,
+                                    false,
+                                    &formatter,
+                                    &mut frame_actions,
+                                    None,
+                                    &mut drag_origin.borrow_mut(),
+                                );
+                                let mut rect = row_rect.borrow_mut();
+                                if *rect == Rect::NOTHING {
+                                    *rect =
+                                        Rect::from_min_size(before, Vec2::new(width, ROW_HEIGHT));
+                                }
+                            });
+                    });
+            });
+            output.drop_without_applying_deltas();
+            collected.borrow_mut().extend(frame_actions);
+        };
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        render(input(vec![]));
+        render(input(vec![]));
+        let rect = *row_rect.borrow();
+        let start = start_point(rect);
+        let mid = start + delta;
+        let end = mid + delta;
+        render(input(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]));
+        render(input(vec![egui::Event::PointerMoved(mid)]));
+        // 再移动一帧，验证单次按压最多只派发一次 StartDrag。
+        render(input(vec![egui::Event::PointerMoved(end)]));
+        render(input(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]));
+        collected.into_inner()
+    }
+
+    #[test]
+    fn card_drag_threshold_disambiguates_paste_from_start_drag() {
+        let entry = short_text_entry(88);
+
+        // 小于阈值的轻微抖动（总共移动 2px）：保持单击复制（RowAction::Paste），不触发 StartDrag。
+        let jitter_actions = drag_row(
+            &entry,
+            |rect| pos2(rect.left() + 24.0, rect.bottom() - 16.0),
+            Vec2::new(1.0, 0.5),
+        );
+        assert_eq!(jitter_actions, vec![RowAction::Paste(88)]);
+
+        // 超过阈值的拖拽（移动 12px）：只派发一次 RowAction::StartDrag，且不误触发 Paste。
+        let drag_actions = drag_row(
+            &entry,
+            |rect| pos2(rect.left() + 24.0, rect.bottom() - 16.0),
+            Vec2::new(12.0, 0.0),
+        );
+        assert_eq!(drag_actions, vec![RowAction::StartDrag(88)]);
+    }
+
+    #[test]
+    fn dragging_from_row_action_button_does_not_start_card_drag() {
+        let entry = short_text_entry(99);
+        // 卡片右上角的「删除」按钮区域。
+        let actions = drag_row(
+            &entry,
+            |rect| pos2(rect.right() - 24.0, rect.top() + 18.0),
+            Vec2::new(16.0, 0.0),
+        );
+        assert!(
+            !actions.contains(&RowAction::StartDrag(99)),
+            "在行内操作按钮上按住拖动不应启动卡片拖拽，实际动作: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_from_group_action_button_does_not_start_card_drag() {
+        let entry = short_text_entry(100);
+        // 先在顶行扫描定位「分组」按钮坐标（点击后仅打开分组弹出菜单，不触发其他行内动作）。
+        let mut group_btn_offset = None;
+        for step in 1..40 {
+            let x_ratio = step as f32 / 40.0;
+            let (_, actions, popup_open) = click_row_detailed(&entry, &[], move |rect| {
+                pos2(rect.left() + rect.width() * x_ratio, rect.top() + 16.0)
+            });
+            if actions.is_empty() && popup_open {
+                group_btn_offset = Some(x_ratio);
+                break;
+            }
+        }
+        let x_ratio = group_btn_offset.expect("应在卡片顶部找到「分组」按钮");
+        let actions = drag_row(
+            &entry,
+            |rect| pos2(rect.left() + rect.width() * x_ratio, rect.top() + 16.0),
+            Vec2::new(16.0, 0.0),
+        );
+        assert!(
+            !actions.contains(&RowAction::StartDrag(100)),
+            "在「分组」按钮上按住拖动不应启动卡片拖拽，实际动作: {actions:?}"
         );
     }
 

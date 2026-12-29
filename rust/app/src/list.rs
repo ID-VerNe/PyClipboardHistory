@@ -91,6 +91,8 @@ pub enum RowAction {
     SetGroup(i64, Option<i64>),
     /// 删除记录。
     Delete(i64),
+    /// 拖拽历史卡片到外部应用（Win32 OLE DoDragDrop）。
+    StartDrag(i64),
 }
 
 /// 列表分页与查询状态。
