@@ -62,10 +62,14 @@ impl Filter {
 /// 行内操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
-    /// 点击整行或按 Shift+Enter：仅写回剪贴板并隐藏窗口，不发送自动粘贴。
+    /// 点击整行或按 Shift+Enter：仅写回剪贴板并隐藏窗口，不发送自动粘贴（富文本保留格式）。
     Paste(i64),
-    /// 按 Enter / Ctrl+1..0：写回剪贴板、隐藏窗口并在支持时自动粘贴。
+    /// 按 Enter / Ctrl+1..0：写回剪贴板、隐藏窗口并在支持时自动粘贴（富文本保留格式）。
     PasteAuto(i64),
+    /// 按 Ctrl+Alt+C 或点击「纯文本」按钮：仅以纯文本写回剪贴板并隐藏窗口，不删除已存富文本。
+    CopyPlainText(i64),
+    /// 按 Ctrl+Shift+Enter：仅以纯文本写回剪贴板、隐藏窗口并在支持时自动粘贴，不删除已存富文本。
+    PastePlainTextAuto(i64),
     /// 切换收藏。
     ToggleFavorite(i64),
     /// 编辑条目内容与备注（F2 或点击编辑按钮）。
@@ -397,7 +401,17 @@ impl ListState {
         ) {
             return false;
         }
-        let (id, timestamp, line_count, char_count, image_path, first_file_path) = match event {
+        let (
+            id,
+            timestamp,
+            line_count,
+            char_count,
+            image_path,
+            first_file_path,
+            has_rich_text,
+            has_html,
+            has_rtf,
+        ) = match event {
             CaptureEvent::Text(capture) => (
                 capture.id,
                 capture.timestamp.as_str(),
@@ -405,6 +419,9 @@ impl ListState {
                 Some(capture.content_len),
                 None,
                 None,
+                capture.has_rich_text,
+                capture.has_html,
+                capture.has_rtf,
             ),
             CaptureEvent::Image(capture) => (
                 capture.id,
@@ -413,6 +430,9 @@ impl ListState {
                 None,
                 Some(capture.content.clone()),
                 None,
+                false,
+                false,
+                false,
             ),
             CaptureEvent::Files(capture) => (
                 capture.id,
@@ -421,6 +441,9 @@ impl ListState {
                 Some(capture.content.chars().count()),
                 None,
                 capture.paths.first().cloned(),
+                false,
+                false,
+                false,
             ),
         };
         let existing_note = self
@@ -440,6 +463,9 @@ impl ListState {
             char_count,
             image_path,
             first_file_path,
+            has_rich_text,
+            has_html,
+            has_rtf,
         });
         true
     }
@@ -523,6 +549,9 @@ mod tests {
             char_count: Some(char_count),
             image_path: None,
             first_file_path: None,
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         }
     }
 
@@ -534,6 +563,9 @@ mod tests {
             content_len: text.chars().count(),
             content: text.to_owned(),
             is_favorite: favorite,
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
         })
     }
 

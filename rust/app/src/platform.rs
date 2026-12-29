@@ -668,6 +668,16 @@ pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
     pyclip_core::write_files_to_clipboard(paths)
 }
 
+/// 将纯文本与可选的 `HTML Format` / `Rich Text Format` 原子写入系统剪贴板
+/// （非 Windows 或无富文本负载时回退 `arboard::Clipboard::set_text`）。
+pub fn write_rich_text_to_clipboard(
+    plain: &str,
+    html: Option<&str>,
+    rtf: Option<&str>,
+) -> Result<(), String> {
+    pyclip_core::write_rich_text_to_clipboard(plain, html, rtf)
+}
+
 #[cfg(not(windows))]
 pub fn open_url(url: &str) -> Result<(), String> {
     validate_open_url(url)?;

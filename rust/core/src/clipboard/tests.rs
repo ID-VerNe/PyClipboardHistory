@@ -251,7 +251,7 @@ impl SequencedFakeReader {
 impl ClipboardReader for SequencedFakeReader {
     fn read(&mut self) -> Option<String> {
         match self.read_capture() {
-            Some(CapturePayload::Text(text)) => Some(text),
+            Some(CapturePayload::Text { text, .. }) => Some(text),
             _ => None,
         }
     }
@@ -363,7 +363,7 @@ fn pause_gates_text_and_resume_skips_paused_secret_via_sequence() {
     let (_dir, db) = temp_db();
     let state = Arc::new(Mutex::new(SequencedClipboardState {
         sequence: 1,
-        payload: Some(CapturePayload::Text("before-pause".to_string())),
+        payload: Some(CapturePayload::plain_text("before-pause")),
     }));
     let skip_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tx, rx) = channel();
@@ -393,7 +393,7 @@ fn pause_gates_text_and_resume_skips_paused_secret_via_sequence() {
     {
         let mut guard = state.lock().unwrap();
         guard.sequence = 2;
-        guard.payload = Some(CapturePayload::Text("super-secret-api-key".to_string()));
+        guard.payload = Some(CapturePayload::plain_text("super-secret-api-key"));
     }
     assert!(
         rx.recv_timeout(Duration::from_millis(80)).is_err(),
@@ -419,7 +419,7 @@ fn pause_gates_text_and_resume_skips_paused_secret_via_sequence() {
     {
         let mut guard = state.lock().unwrap();
         guard.sequence = 3;
-        guard.payload = Some(CapturePayload::Text("after-resume".to_string()));
+        guard.payload = Some(CapturePayload::plain_text("after-resume"));
     }
     let second = rx
         .recv_timeout(Duration::from_secs(2))
@@ -449,7 +449,7 @@ fn pause_gates_images_and_default_skip_current_skips_repeating_reader() {
     impl ClipboardReader for RepeatingReader {
         fn read(&mut self) -> Option<String> {
             match self.current.lock().unwrap().clone() {
-                Some(CapturePayload::Text(text)) => Some(text),
+                Some(CapturePayload::Text { text, .. }) => Some(text),
                 _ => None,
             }
         }
@@ -495,7 +495,7 @@ fn pause_gates_images_and_default_skip_current_skips_repeating_reader() {
     assert_eq!(db.lock().unwrap().history_count().unwrap(), 0);
 
     // 随后复制的新文本应正常捕获。
-    *current.lock().unwrap() = Some(CapturePayload::Text("fresh-text".to_string()));
+    *current.lock().unwrap() = Some(CapturePayload::plain_text("fresh-text"));
     let event = rx
         .recv_timeout(Duration::from_secs(2))
         .expect("恢复后的新文本应正常捕获");
@@ -584,7 +584,7 @@ fn captures_files_deduplicates_in_memory_and_bumps_existing_row() {
     }
     {
         let mut queue = items.lock().unwrap();
-        queue.push_back(Some(CapturePayload::Text("interlude".to_owned())));
+        queue.push_back(Some(CapturePayload::plain_text("interlude")));
         queue.push_back(Some(CapturePayload::Files(first_files)));
     }
 
@@ -766,7 +766,7 @@ struct SourceQueuedReader {
 impl ClipboardReader for SourceQueuedReader {
     fn read(&mut self) -> Option<String> {
         match self.read_capture() {
-            Some(CapturePayload::Text(text)) => Some(text),
+            Some(CapturePayload::Text { text, .. }) => Some(text),
             _ => None,
         }
     }
@@ -783,7 +783,7 @@ impl ClipboardReader for SourceQueuedReader {
     fn read_with_source(&mut self) -> Option<(String, Option<String>)> {
         let item = self.read_capture_with_source()?;
         match item.payload {
-            CapturePayload::Text(text) => Some((text, item.source_process)),
+            CapturePayload::Text { text, .. } => Some((text, item.source_process)),
             CapturePayload::Image { .. } | CapturePayload::Files(_) => None,
         }
     }
@@ -805,7 +805,7 @@ fn monitor_excludes_text_and_images_from_excluded_processes_and_fails_open() {
 
     let items = Arc::new(Mutex::new(VecDeque::from([
         CapturedItem {
-            payload: CapturePayload::Text("keepass-master-password".to_owned()),
+            payload: CapturePayload::plain_text("keepass-master-password"),
             source_process: Some("KeePass.exe".to_owned()),
         },
         CapturedItem {
@@ -817,11 +817,11 @@ fn monitor_excludes_text_and_images_from_excluded_processes_and_fails_open() {
             source_process: Some("PuTTY-portable.exe".to_owned()),
         },
         CapturedItem {
-            payload: CapturePayload::Text("elevated-but-allowed".to_owned()),
+            payload: CapturePayload::plain_text("elevated-but-allowed"),
             source_process: None,
         },
         CapturedItem {
-            payload: CapturePayload::Text("normal-note".to_owned()),
+            payload: CapturePayload::plain_text("normal-note"),
             source_process: Some("notepad.exe".to_owned()),
         },
         CapturedItem {
@@ -910,7 +910,7 @@ fn monitor_runtime_privacy_config_update_takes_effect_immediately() {
         .expect("启动监听失败");
 
     items.lock().unwrap().push_back(CapturedItem {
-        payload: CapturePayload::Text("before-rule".to_owned()),
+        payload: CapturePayload::plain_text("before-rule"),
         source_process: Some("custom-vault.exe".to_owned()),
     });
     let first = rx
@@ -925,7 +925,7 @@ fn monitor_runtime_privacy_config_update_takes_effect_immediately() {
     std::thread::sleep(Duration::from_millis(25));
 
     items.lock().unwrap().push_back(CapturedItem {
-        payload: CapturePayload::Text("secret-after-rule".to_owned()),
+        payload: CapturePayload::plain_text("secret-after-rule"),
         source_process: Some("Custom-Vault.exe".to_owned()),
     });
     assert!(
@@ -946,4 +946,96 @@ fn monitor_runtime_privacy_config_update_takes_effect_immediately() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn captures_rich_text_upgrades_duplicate_and_avoids_self_capture_loop() {
+    let (_dir, db) = temp_db();
+    let items = Arc::new(Mutex::new(VecDeque::from([
+        // 1. 先捕获纯文本。
+        CapturedItem {
+            payload: CapturePayload::plain_text("Formatted Link"),
+            source_process: None,
+        },
+        // 2. 紧接着捕获同文本的 HTML 富文本版本：应单调升级该行，不新建记录。
+        CapturedItem {
+            payload: CapturePayload::Text {
+                text: "Formatted Link".to_owned(),
+                html_content: Some(
+                    "Version:0.9\r\n<a href=\"https://example.com\">Formatted Link</a>".to_owned(),
+                ),
+                rtf_content: None,
+            },
+            source_process: None,
+        },
+        // 3. 回贴该富文本条目（完全相同的文本与 HTML）：内存中直接跳过，无自捕获循环。
+        CapturedItem {
+            payload: CapturePayload::Text {
+                text: "Formatted Link".to_owned(),
+                html_content: Some(
+                    "Version:0.9\r\n<a href=\"https://example.com\">Formatted Link</a>".to_owned(),
+                ),
+                rtf_content: None,
+            },
+            source_process: None,
+        },
+        // 4. 以纯文本方式回贴该条目（仅 CF_UNICODETEXT）：同样跳过且不抹掉已存 HTML。
+        CapturedItem {
+            payload: CapturePayload::plain_text("Formatted Link"),
+            source_process: None,
+        },
+    ])));
+    let filter_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (tx, rx) = channel();
+
+    let mut monitor = ClipboardMonitor::new(Arc::clone(&db), Duration::from_millis(5));
+    monitor
+        .start_with_events_reader(
+            SourceQueuedReader {
+                items,
+                last_filter_privacy: filter_flag,
+            },
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .expect("启动监听失败");
+
+    let first = match rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("应捕获纯文本")
+    {
+        CaptureEvent::Text(capture) => capture,
+        other => panic!("期望 Text 事件，实际: {other:?}"),
+    };
+    assert!(!first.has_rich_text);
+    assert!(!first.has_html);
+    assert!(!first.has_rtf);
+
+    let upgraded = match rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("同文本富文本升级应触发刷新事件")
+    {
+        CaptureEvent::Text(capture) => capture,
+        other => panic!("期望 Text 事件，实际: {other:?}"),
+    };
+    assert_eq!(upgraded.id, first.id, "升级应复用原记录 id");
+    assert!(upgraded.has_rich_text);
+    assert!(upgraded.has_html);
+    assert!(!upgraded.has_rtf);
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "重复回贴富文本或纯文本不应再次触发自捕获事件"
+    );
+    monitor.stop();
+
+    let guard = db.lock().unwrap();
+    assert_eq!(guard.history_count().unwrap(), 1);
+    let (html, rtf) = guard.get_rich_formats(first.id).unwrap();
+    assert!(
+        html.as_deref()
+            .is_some_and(|s| s.contains("https://example.com"))
+    );
+    assert_eq!(rtf, None);
 }

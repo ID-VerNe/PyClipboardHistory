@@ -2231,3 +2231,162 @@ fn prune_db_only_defers_image_file_unlinking() {
     assert!(!Path::new(&img.content).exists());
     assert!(!Path::new(img.thumbnail_path.as_deref().unwrap()).exists());
 }
+
+#[test]
+fn rich_text_storage_duplicate_refresh_search_isolation_and_edit_clearing() {
+    let (_dir, db) = temp_db();
+
+    // 1. 先按纯文本插入，确认标志位为 false。
+    let plain_hash = text_hash("Styled Heading");
+    let id = db
+        .add_entry(
+            "TEXT",
+            "Styled Heading",
+            &plain_hash,
+            Some("Styled Heading"),
+            None,
+        )
+        .unwrap();
+    let entry = db.get_by_id(id).unwrap().unwrap();
+    assert!(!entry.has_rich_text);
+    assert!(!entry.has_html);
+    assert!(!entry.has_rtf);
+    assert_eq!(db.get_rich_formats(id).unwrap(), (None, None));
+
+    // 2. 相同纯文本携带 HTML 与 RTF 再次到达：刷新富文本列且复用原 id。
+    let html_payload =
+        "Version:0.9\r\n<div class=\"secret-markup-token\"><b>Styled Heading</b></div>";
+    let rtf_payload = "{\\rtf1\\ansi{\\b Styled Heading}\\par rtfonlytoken}";
+    let dup_id = db
+        .add_entry_with_rich_formats(
+            "TEXT",
+            "Styled Heading",
+            &plain_hash,
+            Some("Styled Heading"),
+            None,
+            Some(html_payload),
+            Some(rtf_payload),
+        )
+        .unwrap();
+    assert_eq!(dup_id, id);
+    assert_eq!(db.history_count().unwrap(), 1);
+
+    let upgraded = db.get_by_id(id).unwrap().unwrap();
+    assert!(upgraded.has_rich_text);
+    assert!(upgraded.has_html);
+    assert!(upgraded.has_rtf);
+
+    let summary = db.get_entry_summary_by_id(id).unwrap().unwrap();
+    assert!(summary.has_rich_text);
+    assert!(summary.has_html);
+    assert!(summary.has_rtf);
+
+    let (stored_html, stored_rtf) = db.get_rich_formats(id).unwrap();
+    assert_eq!(stored_html.as_deref(), Some(html_payload));
+    assert_eq!(stored_rtf.as_deref(), Some(rtf_payload));
+
+    // 3. 再次以纯文本到达：不得抹掉已有富文本。
+    let plain_again_id = db
+        .add_entry(
+            "TEXT",
+            "Styled Heading",
+            &plain_hash,
+            Some("Styled Heading"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(plain_again_id, id);
+    assert_eq!(
+        db.get_rich_formats(id).unwrap(),
+        (Some(html_payload.to_owned()), Some(rtf_payload.to_owned()))
+    );
+
+    // 4. FTS5 与模糊搜索只索引纯文本，绝不索引原始 HTML/RTF 标记。
+    assert_eq!(
+        db.get_history(HistoryFilter::Text, Some("Styled Heading"), 10, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        db.get_history(HistoryFilter::Text, Some("secret-markup-token"), 10, 0)
+            .unwrap()
+            .is_empty(),
+        "FTS5 不得索引 HTML 原始标签"
+    );
+    assert!(
+        db.get_history(HistoryFilter::Text, Some("rtfonlytoken"), 10, 0)
+            .unwrap()
+            .is_empty(),
+        "FTS5 不得索引 RTF 原始标记"
+    );
+    assert!(
+        db.fuzzy_search("secret-markup-token", HistoryFilter::Text, 10)
+            .unwrap()
+            .is_empty(),
+        "模糊搜索不得匹配 HTML 原始标签"
+    );
+
+    // 5. 仅编辑备注（正文未变）应保留富文本格式。
+    let note_only = db
+        .update_entry(id, Some("Styled Heading"), Some("重要标题"))
+        .unwrap();
+    assert!(note_only.has_rich_text);
+    assert_eq!(note_only.note.as_deref(), Some("重要标题"));
+    assert_eq!(
+        db.get_rich_formats(id).unwrap(),
+        (Some(html_payload.to_owned()), Some(rtf_payload.to_owned()))
+    );
+
+    // 6. 编辑正文后必须清空 html_content 与 rtf_content，避免陈旧格式污染后续粘贴。
+    let edited = db
+        .update_entry(id, Some("Edited Plain Heading"), Some("重要标题"))
+        .unwrap();
+    assert_eq!(edited.content, "Edited Plain Heading");
+    assert!(!edited.has_rich_text);
+    assert!(!edited.has_html);
+    assert!(!edited.has_rtf);
+    assert_eq!(db.get_rich_formats(id).unwrap(), (None, None));
+}
+
+#[test]
+fn legacy_db_upgrades_with_rich_text_columns_via_apply_column_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy_no_rich.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE clipboard_history (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+              data_type TEXT NOT NULL,
+              content TEXT NOT NULL,
+              preview TEXT,
+              is_favorite INTEGER DEFAULT 0 NOT NULL,
+              thumbnail_path TEXT,
+              content_hash TEXT
+            );
+            INSERT INTO clipboard_history (data_type, content, preview, content_hash)
+            VALUES ('TEXT', 'legacy clip', 'legacy clip', 'h-legacy');
+            "#,
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path).unwrap();
+    assert!(
+        db.column_exists("clipboard_history", "html_content")
+            .unwrap()
+    );
+    assert!(
+        db.column_exists("clipboard_history", "rtf_content")
+            .unwrap()
+    );
+
+    let entries = db.get_history(HistoryFilter::All, None, 10, 0).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].content, "legacy clip");
+    assert!(!entries[0].has_rich_text);
+    assert_eq!(db.get_rich_formats(entries[0].id).unwrap(), (None, None));
+}

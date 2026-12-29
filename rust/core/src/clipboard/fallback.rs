@@ -13,6 +13,17 @@ pub fn write_files_to_clipboard(paths: &[String]) -> Result<(), String> {
     Err("写入剪贴板文件仅支持 Windows".to_owned())
 }
 
+/// 非 Windows 平台回退 `arboard::Clipboard::set_text` 写入纯文本。
+pub fn write_rich_text_to_clipboard(
+    plain: &str,
+    _html: Option<&str>,
+    _rtf: Option<&str>,
+) -> Result<(), String> {
+    Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(plain.to_owned()))
+        .map_err(|err| err.to_string())
+}
+
 /// 基于 arboard 的轮询读取器。
 pub struct ArboardReader {
     clipboard: Option<Clipboard>,
@@ -83,15 +94,15 @@ impl ClipboardReader for ArboardReader {
                 height: image.height as u32,
                 rgba: image.bytes.into_owned(),
             }),
-            Ok(_) => self.read().map(CapturePayload::Text),
-            Err(arboard::Error::ContentNotAvailable) => self.read().map(CapturePayload::Text),
+            Ok(_) => self.read().map(CapturePayload::plain_text),
+            Err(arboard::Error::ContentNotAvailable) => self.read().map(CapturePayload::plain_text),
             Err(err) => {
                 let message = err.to_string();
                 if self.last_error.as_deref() != Some(message.as_str()) {
                     eprintln!("pyclip: 读取剪贴板图片失败: {message}");
                     self.last_error = Some(message);
                 }
-                self.read().map(CapturePayload::Text)
+                self.read().map(CapturePayload::plain_text)
             }
         }
     }

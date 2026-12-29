@@ -39,6 +39,12 @@ pub struct TextCapture {
     pub content: String,
     /// 该记录当前的收藏状态（重复内容可能早已被收藏）。
     pub is_favorite: bool,
+    /// 是否携带任意富文本格式（HTML 或 RTF）。
+    pub has_rich_text: bool,
+    /// 是否携带 `HTML Format` 富文本负载。
+    pub has_html: bool,
+    /// 是否携带 `Rich Text Format` 富文本负载。
+    pub has_rtf: bool,
 }
 
 /// 监听器启动错误。
@@ -281,6 +287,7 @@ impl ClipboardMonitor {
                 // reader 在监听线程内构造，避免把平台句柄跨线程移动。
                 let mut reader = make_reader();
                 let mut last_hash: Option<String> = None;
+                let mut last_rich_flags: (bool, bool) = (false, false);
                 let mut last_image: Option<(u32, u32, usize)> = None;
 
                 while !stop.load(Ordering::Relaxed) {
@@ -297,7 +304,12 @@ impl ClipboardMonitor {
                     }
 
                     if resync_needed.swap(false, Ordering::AcqRel) {
-                        sync_after_resume(&mut reader, &mut last_hash, &mut last_image);
+                        sync_after_resume(
+                            &mut reader,
+                            &mut last_hash,
+                            &mut last_rich_flags,
+                            &mut last_image,
+                        );
                         thread::sleep(interval);
                         continue;
                     }
@@ -333,10 +345,23 @@ impl ClipboardMonitor {
                                         }
                                     }
                                 }
-                                CapturePayload::Text(text) => {
-                                    handle_text(&db, &on_capture, &mut last_hash, text);
+                                CapturePayload::Text {
+                                    text,
+                                    html_content,
+                                    rtf_content,
+                                } => {
+                                    handle_text(
+                                        &db,
+                                        &on_capture,
+                                        &mut last_hash,
+                                        &mut last_rich_flags,
+                                        text,
+                                        html_content,
+                                        rtf_content,
+                                    );
                                 }
                                 CapturePayload::Files(paths) => {
+                                    last_rich_flags = (false, false);
                                     handle_files(&db, &on_capture, &mut last_hash, paths);
                                 }
                             }
@@ -345,7 +370,15 @@ impl ClipboardMonitor {
                         if !text.is_empty()
                             && !is_source_excluded(&privacy, source_process.as_deref())
                         {
-                            handle_text(&db, &on_capture, &mut last_hash, text);
+                            handle_text(
+                                &db,
+                                &on_capture,
+                                &mut last_hash,
+                                &mut last_rich_flags,
+                                text,
+                                None,
+                                None,
+                            );
                         }
                     }
 
@@ -405,11 +438,20 @@ fn is_source_excluded(privacy: &Arc<RwLock<PrivacyConfig>>, source_process: Opti
 fn sync_after_resume<R: ClipboardReader>(
     reader: &mut R,
     last_hash: &mut Option<String>,
+    last_rich_flags: &mut (bool, bool),
     last_image: &mut Option<(u32, u32, usize)>,
 ) {
     match reader.skip_current() {
-        Some(CapturePayload::Text(text)) if !text.is_empty() => {
+        Some(CapturePayload::Text {
+            text,
+            html_content,
+            rtf_content,
+        }) if !text.is_empty() => {
             *last_hash = Some(text_hash(&text));
+            *last_rich_flags = (
+                html_content.as_deref().is_some_and(|s| !s.is_empty()),
+                rtf_content.as_deref().is_some_and(|s| !s.is_empty()),
+            );
         }
         Some(CapturePayload::Image {
             width,
@@ -423,40 +465,84 @@ fn sync_after_resume<R: ClipboardReader>(
             if !normalized.is_empty() {
                 let content = normalized.join("\n");
                 *last_hash = Some(files_hash(&content));
+                *last_rich_flags = (false, false);
             }
         }
-        Some(CapturePayload::Text(_)) | None => {}
+        Some(CapturePayload::Text { .. }) | None => {}
     }
 }
 
 /// 文本路径：内存快速跳过 → 写库 → 回调。
-fn handle_text<F>(db: &Arc<Mutex<Db>>, on_capture: &F, last_hash: &mut Option<String>, text: String)
-where
+fn handle_text<F>(
+    db: &Arc<Mutex<Db>>,
+    on_capture: &F,
+    last_hash: &mut Option<String>,
+    last_rich_flags: &mut (bool, bool),
+    text: String,
+    html_content: Option<String>,
+    rtf_content: Option<String>,
+) where
     F: Fn(CaptureEvent),
 {
     if text.is_empty() {
         return;
     }
+    let html_content = html_content.filter(|s| !s.is_empty());
+    let rtf_content = rtf_content.filter(|s| !s.is_empty());
+    let incoming_html = html_content.is_some();
+    let incoming_rtf = rtf_content.is_some();
+
     let hash = text_hash(&text);
-    // 内存快速跳过：与上次相同则完全跳过，不写库、不提升 timestamp。
+    // 内存快速跳过：同文本且未新增富文本格式时完全跳过，防止回贴富文本或纯文本产生自捕获循环；
+    // 若先前捕获的是纯文本，随后立即复制同文本的富文本版本，则单调升级一次并写库。
     if last_hash.as_deref() == Some(hash.as_str()) {
-        return;
+        let upgrades_rich =
+            (incoming_html && !last_rich_flags.0) || (incoming_rtf && !last_rich_flags.1);
+        if !upgrades_rich {
+            return;
+        }
+        last_rich_flags.0 |= incoming_html;
+        last_rich_flags.1 |= incoming_rtf;
+    } else {
+        *last_hash = Some(hash.clone());
+        *last_rich_flags = (incoming_html, incoming_rtf);
     }
-    *last_hash = Some(hash.clone());
 
     let preview = text_preview(&text);
-    if let Some(capture) = persist_text(db, &text, &hash, &preview) {
+    if let Some(capture) = persist_text(
+        db,
+        &text,
+        &hash,
+        &preview,
+        html_content.as_deref(),
+        rtf_content.as_deref(),
+    ) {
         on_capture(CaptureEvent::Text(capture));
     }
 }
 
 /// 写入文本记录并读取回写记录；锁在删除淘汰图片文件与回调之前释放。
-fn persist_text(db: &Arc<Mutex<Db>>, text: &str, hash: &str, preview: &str) -> Option<TextCapture> {
+fn persist_text(
+    db: &Arc<Mutex<Db>>,
+    text: &str,
+    hash: &str,
+    preview: &str,
+    html_content: Option<&str>,
+    rtf_content: Option<&str>,
+) -> Option<TextCapture> {
     let outcome = {
         let guard = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let db_path = guard.path().to_path_buf();
         guard
-            .add_entry_returning_pruned_images("TEXT", text, hash, Some(preview), None)
+            .add_entry_with_rich_formats_returning_pruned_images(
+                "TEXT",
+                text,
+                hash,
+                Some(preview),
+                None,
+                html_content,
+                rtf_content,
+            )
             .and_then(|(id, pruned_images)| {
                 guard
                     .get_by_id(id)
@@ -479,6 +565,9 @@ fn persist_text(db: &Arc<Mutex<Db>>, text: &str, hash: &str, preview: &str) -> O
                 content_len: text.chars().count(),
                 content: text.to_string(),
                 is_favorite: entry.is_favorite,
+                has_rich_text: entry.has_rich_text,
+                has_html: entry.has_html,
+                has_rtf: entry.has_rtf,
             })
         }
         Ok((_id, None, db_path, pruned_images)) => {

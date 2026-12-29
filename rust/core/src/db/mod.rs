@@ -228,7 +228,9 @@ CREATE TABLE IF NOT EXISTS clipboard_history (
   content_hash TEXT,
   note TEXT,
   line_count INTEGER,
-  char_count INTEGER
+  char_count INTEGER,
+  html_content TEXT,
+  rtf_content TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_history(content_hash);
 CREATE INDEX IF NOT EXISTS idx_timestamp_desc ON clipboard_history(timestamp DESC);
@@ -287,11 +289,11 @@ const SEARCH_SUBQUERY: &str = r#"(
   SELECT rowid FROM clipboard_history_fts WHERE note LIKE ?
 )"#;
 
-/// 历史列表查询的公共 SELECT 列。
-const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite, note FROM clipboard_history";
+/// 历史列表查询的公共 SELECT 列（富文本仅投影非空标志，不加载大字符串）。
+const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite, note, CASE WHEN html_content IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN rtf_content IS NOT NULL THEN 1 ELSE 0 END FROM clipboard_history";
 
-/// 轻量级列表摘要投影列：对 TEXT 行跳过读取完整 `content`。
-const SELECT_SUMMARY_COLUMNS: &str = "SELECT id, timestamp, data_type, preview, thumbnail_path, is_favorite, note, line_count, char_count, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, CASE WHEN data_type = 'FILES' THEN CASE WHEN instr(content, char(10)) > 0 THEN substr(content, 1, instr(content, char(10)) - 1) ELSE content END ELSE NULL END FROM clipboard_history";
+/// 轻量级列表摘要投影列：对 TEXT 行跳过读取完整 `content` 及富文本正文。
+const SELECT_SUMMARY_COLUMNS: &str = "SELECT id, timestamp, data_type, preview, thumbnail_path, is_favorite, note, line_count, char_count, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, CASE WHEN data_type = 'FILES' THEN CASE WHEN instr(content, char(10)) > 0 THEN substr(content, 1, instr(content, char(10)) - 1) ELSE content END ELSE NULL END, CASE WHEN html_content IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN rtf_content IS NOT NULL THEN 1 ELSE 0 END FROM clipboard_history";
 
 /// IMAGE 记录的路径对：`(content, thumbnail_path)`。
 pub type ImagePathPair = (Option<String>, Option<String>);
@@ -591,12 +593,15 @@ impl Db {
 
     /// 只做加法式兼容：补齐缺失的列，绝不 DROP。
     fn apply_column_compat(&self) -> Result<(), DbError> {
-        // preview_base64 为历史兼容列；pinyin 两列为搜索派生列；note 为可搜索备注列。
+        // preview_base64 为历史兼容列；pinyin 两列为搜索派生列；note 为可搜索备注列；
+        // html_content / rtf_content 为富文本按需存储列（不进入 FTS 索引）。
         for column in [
             "preview_base64",
             "content_pinyin",
             "content_initials",
             "note",
+            "html_content",
+            "rtf_content",
         ] {
             if !self.column_exists("clipboard_history", column)? {
                 self.conn.execute_batch(&format!(
@@ -846,6 +851,19 @@ impl Db {
             )
             .optional()?;
         Ok(content)
+    }
+
+    /// 按 id 按需读取单条记录的 `(html_content, rtf_content)`（仅在粘贴/复制时调用，避免列表查询加载大字段）。
+    pub fn get_rich_formats(&self, id: i64) -> Result<(Option<String>, Option<String>), DbError> {
+        let pair = self
+            .conn
+            .query_row(
+                "SELECT html_content, rtf_content FROM clipboard_history WHERE id = ?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(pair.unwrap_or((None, None)))
     }
 
     /// 幂等后台回填旧库缺失的 `line_count` 与 `char_count`（不触发 FTS 重建）。
@@ -1159,12 +1177,38 @@ impl Db {
         preview: Option<&str>,
         thumbnail_path: Option<&str>,
     ) -> Result<i64, DbError> {
-        let (id, pruned_images) = self.add_entry_returning_pruned_images(
+        self.add_entry_with_rich_formats(
             data_type,
             content,
             content_hash,
             preview,
             thumbnail_path,
+            None,
+            None,
+        )
+    }
+
+    /// 新增记录并可选写入 `html_content` / `rtf_content`（仅 `TEXT` 生效）；
+    /// 重复内容命中 `content_hash` 时提升时间戳，并在新捕获携带富文本时刷新对应富文本列。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_entry_with_rich_formats(
+        &self,
+        data_type: &str,
+        content: &str,
+        content_hash: &str,
+        preview: Option<&str>,
+        thumbnail_path: Option<&str>,
+        html_content: Option<&str>,
+        rtf_content: Option<&str>,
+    ) -> Result<i64, DbError> {
+        let (id, pruned_images) = self.add_entry_with_rich_formats_returning_pruned_images(
+            data_type,
+            content,
+            content_hash,
+            preview,
+            thumbnail_path,
+            html_content,
+            rtf_content,
         )?;
         if !pruned_images.is_empty() {
             let store = ImageStore::from_db_path(&self.path);
@@ -1185,11 +1229,56 @@ impl Db {
         preview: Option<&str>,
         thumbnail_path: Option<&str>,
     ) -> Result<(i64, Vec<ImagePathPair>), DbError> {
+        self.add_entry_with_rich_formats_returning_pruned_images(
+            data_type,
+            content,
+            content_hash,
+            preview,
+            thumbnail_path,
+            None,
+            None,
+        )
+    }
+
+    /// 新增记录（带可选 HTML/RTF 富文本负载）并执行数据库侧保留策略裁剪，返回待在锁外删除的淘汰图片路径。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_entry_with_rich_formats_returning_pruned_images(
+        &self,
+        data_type: &str,
+        content: &str,
+        content_hash: &str,
+        preview: Option<&str>,
+        thumbnail_path: Option<&str>,
+        html_content: Option<&str>,
+        rtf_content: Option<&str>,
+    ) -> Result<(i64, Vec<ImagePathPair>), DbError> {
+        let html_content = if data_type == "TEXT" {
+            html_content.filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let rtf_content = if data_type == "TEXT" {
+            rtf_content.filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
         if let Some(id) = self.get_by_hash(content_hash)? {
-            self.conn.execute(
-                "UPDATE clipboard_history SET timestamp = CURRENT_TIMESTAMP WHERE id = ?",
-                [id],
-            )?;
+            if html_content.is_some() || rtf_content.is_some() {
+                self.conn.execute(
+                    "UPDATE clipboard_history
+                     SET timestamp = CURRENT_TIMESTAMP,
+                         html_content = COALESCE(?1, html_content),
+                         rtf_content = COALESCE(?2, rtf_content)
+                     WHERE id = ?3",
+                    params![html_content, rtf_content, id],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE clipboard_history SET timestamp = CURRENT_TIMESTAMP WHERE id = ?",
+                    [id],
+                )?;
+            }
             return Ok((id, Vec::new()));
         }
 
@@ -1214,8 +1303,8 @@ impl Db {
 
         self.conn.execute(
             r#"INSERT INTO clipboard_history
-                 (data_type, content, preview, thumbnail_path, content_hash, content_pinyin, content_initials, line_count, char_count)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                 (data_type, content, preview, thumbnail_path, content_hash, content_pinyin, content_initials, line_count, char_count, html_content, rtf_content)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
             params![
                 data_type,
                 content,
@@ -1225,7 +1314,9 @@ impl Db {
                 content_pinyin,
                 content_initials,
                 line_count,
-                char_count
+                char_count,
+                html_content,
+                rtf_content
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -1651,23 +1742,44 @@ impl Db {
 
                 let line_count = count_lines(new_content) as i64;
                 let char_count = new_content.chars().count() as i64;
+                let content_changed = new_content != existing.content;
 
-                self.conn.execute(
-                    "UPDATE clipboard_history
-                     SET content = ?, preview = ?, content_hash = ?, content_pinyin = ?, content_initials = ?, note = ?, line_count = ?, char_count = ?
-                     WHERE id = ?",
-                    params![
-                        new_content,
-                        preview,
-                        content_hash,
-                        content_pinyin,
-                        content_initials,
-                        normalized_note,
-                        line_count,
-                        char_count,
-                        id
-                    ],
-                )?;
+                if content_changed {
+                    // 正文被编辑后清空陈旧的 HTML / RTF 富文本，确保后续粘贴与编辑后的纯文本一致。
+                    self.conn.execute(
+                        "UPDATE clipboard_history
+                         SET content = ?, preview = ?, content_hash = ?, content_pinyin = ?, content_initials = ?, note = ?, line_count = ?, char_count = ?, html_content = NULL, rtf_content = NULL
+                         WHERE id = ?",
+                        params![
+                            new_content,
+                            preview,
+                            content_hash,
+                            content_pinyin,
+                            content_initials,
+                            normalized_note,
+                            line_count,
+                            char_count,
+                            id
+                        ],
+                    )?;
+                } else {
+                    self.conn.execute(
+                        "UPDATE clipboard_history
+                         SET content = ?, preview = ?, content_hash = ?, content_pinyin = ?, content_initials = ?, note = ?, line_count = ?, char_count = ?
+                         WHERE id = ?",
+                        params![
+                            new_content,
+                            preview,
+                            content_hash,
+                            content_pinyin,
+                            content_initials,
+                            normalized_note,
+                            line_count,
+                            char_count,
+                            id
+                        ],
+                    )?;
+                }
             } else {
                 self.conn.execute(
                     "UPDATE clipboard_history SET note = ? WHERE id = ?",
@@ -1779,6 +1891,8 @@ impl Db {
 
 /// 将查询行映射为 `HistoryEntry`。
 fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
+    let has_html = row.get::<_, i64>(8)? != 0;
+    let has_rtf = row.get::<_, i64>(9)? != 0;
     Ok(HistoryEntry {
         id: row.get(0)?,
         timestamp: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -1788,6 +1902,9 @@ fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         thumbnail_path: row.get(5)?,
         is_favorite: row.get::<_, i64>(6)? != 0,
         note: row.get(7)?,
+        has_rich_text: has_html || has_rtf,
+        has_html,
+        has_rtf,
     })
 }
 
@@ -1799,6 +1916,8 @@ fn map_entry_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntrySu
     let char_count = row
         .get::<_, Option<i64>>(8)?
         .and_then(|v| usize::try_from(v).ok());
+    let has_html = row.get::<_, i64>(11)? != 0;
+    let has_rtf = row.get::<_, i64>(12)? != 0;
     Ok(HistoryEntrySummary {
         id: row.get(0)?,
         timestamp: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -1811,5 +1930,8 @@ fn map_entry_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntrySu
         char_count,
         image_path: row.get(9)?,
         first_file_path: row.get(10)?,
+        has_rich_text: has_html || has_rtf,
+        has_html,
+        has_rtf,
     })
 }

@@ -11,13 +11,15 @@ pub mod image;
 pub mod search;
 
 pub use clipboard::{
-    CF_HDROP_FORMAT, CaptureEvent, CapturePayload, CapturedItem, ClipboardMonitor, ClipboardReader,
-    DEFAULT_EXCLUDED_PROCESSES, DEFAULT_INTERVAL, DROPEFFECT_COPY, ExistingPathsSplit,
-    FilesCapture, ImageCapture, MonitorError, PrivacyConfig, PrivacyConfigError, TextCapture,
-    count_lines, default_reader, encode_dropfiles_utf16, extract_executable_name,
-    file_display_name, files_hash, files_preview, matches_process_pattern, normalize_file_paths,
-    parse_dropfiles_bytes, parse_file_paths, partition_existing_paths, partition_paths_with,
-    serialize_file_paths, text_hash, text_preview, write_files_to_clipboard,
+    CF_HDROP_FORMAT, CF_UNICODETEXT_FORMAT, CaptureEvent, CapturePayload, CapturedItem,
+    ClipboardMonitor, ClipboardReader, DEFAULT_EXCLUDED_PROCESSES, DEFAULT_INTERVAL,
+    DROPEFFECT_COPY, ExistingPathsSplit, FORMAT_HTML, FORMAT_RTF, FilesCapture, ImageCapture,
+    MAX_RICH_FORMAT_BYTES, MonitorError, PrivacyConfig, PrivacyConfigError, TextCapture,
+    count_lines, default_reader, encode_dropfiles_utf16, encode_utf8_nul, encode_utf16_nul,
+    extract_executable_name, file_display_name, files_hash, files_preview, matches_process_pattern,
+    normalize_file_paths, parse_dropfiles_bytes, parse_file_paths, parse_rich_format_bytes,
+    partition_existing_paths, partition_paths_with, serialize_file_paths, text_hash, text_preview,
+    write_files_to_clipboard, write_rich_text_to_clipboard,
 };
 pub use db::{
     BackfillReport, ClearMode, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES,

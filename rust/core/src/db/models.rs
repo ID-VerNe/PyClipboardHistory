@@ -15,13 +15,20 @@ pub struct HistoryEntry {
     pub thumbnail_path: Option<String>,
     pub is_favorite: bool,
     pub note: Option<String>,
+    /// 是否携带任意富文本格式（`HTML Format` 或 `Rich Text Format`）。
+    pub has_rich_text: bool,
+    /// 是否携带 `HTML Format` 富文本负载（正文按需加载）。
+    pub has_html: bool,
+    /// 是否携带 `Rich Text Format` 富文本负载（正文按需加载）。
+    pub has_rtf: bool,
 }
 
 /// 轻量级历史列表摘要投影：列表与搜索渲染无需加载完整文本 `content`。
 ///
 /// - `image_path` 仅在 `data_type == "IMAGE"` 时填充（原图路径）；
 /// - `first_file_path` 仅在 `data_type == "FILES"` 时填充（首条路径，用于卡片摘要）；
-/// - `line_count` 与 `char_count` 在写入或后台回填时持久化，避免 UI 线程重复扫描。
+/// - `line_count` 与 `char_count` 在写入或后台回填时持久化，避免 UI 线程重复扫描；
+/// - `has_rich_text` / `has_html` / `has_rtf` 仅反映非空标志位，不在列表查询中加载富文本大字段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntrySummary {
     pub id: i64,
@@ -35,6 +42,9 @@ pub struct HistoryEntrySummary {
     pub char_count: Option<usize>,
     pub image_path: Option<String>,
     pub first_file_path: Option<String>,
+    pub has_rich_text: bool,
+    pub has_html: bool,
+    pub has_rtf: bool,
 }
 
 impl HistoryEntrySummary {
@@ -73,6 +83,9 @@ impl HistoryEntrySummary {
             char_count,
             image_path,
             first_file_path,
+            has_rich_text: entry.has_rich_text,
+            has_html: entry.has_html,
+            has_rtf: entry.has_rtf,
         }
     }
 }
