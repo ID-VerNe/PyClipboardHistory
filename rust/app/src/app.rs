@@ -30,7 +30,7 @@ use crate::preview::{
 use crate::restore::{RestoreJob, RestoreOutcome, RestorePayload, RestoreResult, RestoreWorker};
 use crate::session::{AppEvent, DbRequest, DbSession};
 use crate::system::{self, SystemAction};
-use crate::theme;
+use crate::theme::{self, Palette, ThemeMode};
 use crate::thumbnails::{ThumbnailCache, ThumbnailState};
 use crate::updater::{self, CheckTrigger, UpdateInfo, UpdateState, Updater};
 
@@ -54,68 +54,6 @@ const UNDO_DELETE_WINDOW: Duration = Duration::from_secs(5);
 const DELETE_FAVORITE_GAP: f32 = 8.0;
 /// `app_settings` 表中已保存全局快捷键的设置键。
 const HOTKEY_SETTING_KEY: &str = "ui.hotkey";
-
-const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
-
-/// 主题相关的配色，尽量贴近 Electron 版的暗色卡片风格。
-struct Palette {
-    bg: Color32,
-    card: Color32,
-    card_selected: Color32,
-    badge_bg: Color32,
-    badge_text: Color32,
-    field: Color32,
-    border: Color32,
-    text: Color32,
-    muted: Color32,
-    accent: Color32,
-    on_accent: Color32,
-    favorite: Color32,
-    danger: Color32,
-    warning_bg: Color32,
-    warning_text: Color32,
-}
-
-impl Palette {
-    fn for_theme(theme: egui::Theme) -> Self {
-        match theme {
-            egui::Theme::Dark => Self {
-                bg: Color32::from_rgb(24, 24, 28),
-                card: Color32::from_rgb(37, 37, 43),
-                card_selected: Color32::from_rgb(47, 43, 66),
-                badge_bg: Color32::from_rgb(50, 50, 62),
-                badge_text: Color32::from_rgb(184, 184, 200),
-                field: Color32::from_rgb(31, 31, 36),
-                border: Color32::from_rgb(58, 58, 68),
-                text: Color32::from_rgb(236, 236, 242),
-                muted: Color32::from_rgb(148, 148, 160),
-                accent: ACCENT,
-                on_accent: Color32::WHITE,
-                favorite: Color32::from_rgb(245, 190, 80),
-                danger: Color32::from_rgb(240, 120, 130),
-                warning_bg: Color32::from_rgb(70, 32, 36),
-                warning_text: Color32::from_rgb(255, 190, 190),
-            },
-            egui::Theme::Light => Self {
-                bg: Color32::from_rgb(245, 245, 248),
-                card: Color32::from_rgb(255, 255, 255),
-                card_selected: Color32::from_rgb(239, 235, 255),
-                badge_bg: Color32::from_rgb(235, 235, 244),
-                badge_text: Color32::from_rgb(92, 92, 110),
-                field: Color32::from_rgb(255, 255, 255),
-                border: Color32::from_rgb(220, 220, 228),
-                text: Color32::from_rgb(32, 32, 38),
-                muted: Color32::from_rgb(112, 112, 124),
-                accent: ACCENT,
-                on_accent: Color32::WHITE,
-                favorite: Color32::from_rgb(214, 142, 20),
-                danger: Color32::from_rgb(200, 52, 64),
-                warning_bg: Color32::from_rgb(253, 232, 232),
-                warning_text: Color32::from_rgb(160, 32, 32),
-            },
-        }
-    }
-}
 
 /// 提示条样式：普通状态提示 vs 错误警告。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +79,7 @@ enum KeyboardAction {
     PasteSelectedPlainText,
     CopySelectedPlainTextOnly,
     DeleteSelected,
+    ToggleFavorite,
     EditSelected,
     EditSelectedNote,
     PasteSlot(usize),
@@ -384,7 +323,7 @@ pub struct PyClipApp {
     ime_composing: bool,
     ime_commit_frame: bool,
     auto_hide: bool,
-    theme: egui::Theme,
+    theme: ThemeMode,
     font_warning: Option<String>,
     /// 等待窗口真正获得焦点后再聚焦搜索框。
     pending_focus: bool,
@@ -479,8 +418,8 @@ impl PyClipApp {
         db_path: Option<PathBuf>,
     ) -> Self {
         let font = fonts::install(&cc.egui_ctx);
-        let theme = theme::read_system_theme();
-        cc.egui_ctx.set_theme(theme);
+        let theme = theme::read_system_theme_mode();
+        cc.egui_ctx.set_theme(theme.egui_theme());
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = Vec2::new(8.0, 8.0);
             style.spacing.button_padding = Vec2::new(10.0, 4.0);
@@ -494,7 +433,7 @@ impl PyClipApp {
                 }
             }
         }
-        println!("[theme] 系统主题: {}", theme::theme_name(theme));
+        println!("[theme] 系统主题: {}", theme::theme_mode_name(theme));
 
         let system = system::SystemIntegration::install(&cc.egui_ctx, None);
         let initial_hotkey_error = system.hotkey_error().map(str::to_owned);
@@ -2030,11 +1969,11 @@ impl PyClipApp {
             }
             self.ever_focused = true;
 
-            let theme = theme::read_system_theme();
+            let theme = theme::read_system_theme_mode();
             if theme != self.theme {
                 self.theme = theme;
-                ctx.set_theme(theme);
-                println!("[theme] 跟随系统切换为: {}", theme::theme_name(theme));
+                ctx.set_theme(theme.egui_theme());
+                println!("[theme] 跟随系统切换为: {}", theme::theme_mode_name(theme));
             }
         }
         self.was_focused = focused;
@@ -2142,9 +2081,9 @@ impl PyClipApp {
             return;
         }
 
-        let search_focused = self
-            .search_id
-            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
+        let focused_id = ctx.memory(|memory| memory.focused());
+        let search_focused = self.search_id.is_some() && focused_id == self.search_id;
+        let non_search_focused = focused_id.is_some() && !search_focused;
         let query_empty = self.query.is_empty();
 
         if let Some(action) = consume_list_keyboard_action(
@@ -2152,6 +2091,7 @@ impl PyClipApp {
             ime_busy,
             self.list_visible_rows,
             search_focused,
+            non_search_focused,
             query_empty,
         ) {
             match action {
@@ -2209,6 +2149,14 @@ impl PyClipApp {
                     {
                         self.handle_row_action(ctx, RowAction::Delete(id));
                         self.scroll_to_selected = true;
+                    }
+                }
+                KeyboardAction::ToggleFavorite => {
+                    if !self.flush_pending_search(ime_busy)
+                        && !self.search_results_stale()
+                        && let Some(id) = self.list.selected_id()
+                    {
+                        self.handle_row_action(ctx, RowAction::ToggleFavorite(id));
                     }
                 }
                 KeyboardAction::EditSelected => {
@@ -2521,7 +2469,12 @@ impl PyClipApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.session.is_some() {
                     let (label, fill, text_color, border) = if self.settings_open {
-                        ("返回", palette.accent, palette.on_accent, palette.accent)
+                        (
+                            "返回",
+                            palette.accent_fill,
+                            palette.on_accent,
+                            palette.accent_fill,
+                        )
                     } else {
                         ("设置", palette.card, palette.text, palette.border)
                     };
@@ -2538,6 +2491,7 @@ impl PyClipApp {
                         } else {
                             "保留策略、存储统计与批量清理"
                         });
+                    paint_focus_ring(ui, &btn, 8.0, palette);
                     if btn.clicked() {
                         if self.settings_open {
                             self.close_settings();
@@ -2642,7 +2596,7 @@ impl PyClipApp {
             UpdateState::Checking => {
                 egui::Frame::NONE
                     .fill(palette.card)
-                    .stroke(Stroke::new(1.0, palette.accent))
+                    .stroke(Stroke::new(1.0, palette.accent_text))
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -2657,7 +2611,7 @@ impl PyClipApp {
             UpdateState::UpToDate => {
                 egui::Frame::NONE
                     .fill(palette.card)
-                    .stroke(Stroke::new(1.0, palette.accent))
+                    .stroke(Stroke::new(1.0, palette.accent_text))
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -2684,7 +2638,7 @@ impl PyClipApp {
                 let can_download = info.download_url.is_some() && info.sha256.is_some();
                 egui::Frame::NONE
                     .fill(palette.card)
-                    .stroke(Stroke::new(1.0, palette.accent))
+                    .stroke(Stroke::new(1.0, palette.accent_text))
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -2750,7 +2704,7 @@ impl PyClipApp {
                 };
                 egui::Frame::NONE
                     .fill(palette.card)
-                    .stroke(Stroke::new(1.0, palette.accent))
+                    .stroke(Stroke::new(1.0, palette.accent_text))
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -2771,7 +2725,7 @@ impl PyClipApp {
                         ui.add(
                             egui::ProgressBar::new(fraction)
                                 .desired_width(ui.available_width())
-                                .fill(palette.accent)
+                                .fill(palette.accent_fill)
                                 .text(format!("{:.0}%", fraction * 100.0)),
                         );
                     });
@@ -2779,7 +2733,7 @@ impl PyClipApp {
             UpdateState::Ready { info, installer } => {
                 egui::Frame::NONE
                     .fill(palette.card)
-                    .stroke(Stroke::new(1.0, palette.accent))
+                    .stroke(Stroke::new(1.0, palette.accent_text))
                     .corner_radius(8.0)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -2891,6 +2845,31 @@ impl PyClipApp {
     }
 
     fn render_search(&mut self, ui: &mut egui::Ui, palette: &Palette, ctx: &egui::Context) {
+        let ime_busy = self.ime_composing || self.ime_commit_frame;
+        let search_focused = self
+            .search_id
+            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
+        let mut search_delete_triggered = false;
+        let mut search_undo_triggered = false;
+        if search_focused && !ime_busy {
+            // egui::TextEdit 会抢先消费 Delete / Shift+Delete / Ctrl+Z；
+            // 在搜索框聚焦时提前接管列表删除（Shift+Delete 或空查询 Delete）与空查询撤销删除（Ctrl+Z），
+            // 同时完整保留 Home/End 给 TextEdit 原生光标移动。
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete))
+                || (self.query.is_empty()
+                    && ctx.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                    }))
+            {
+                search_delete_triggered = true;
+            } else if self.pending_delete.is_some()
+                && self.query.is_empty()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+            {
+                search_undo_triggered = true;
+            }
+        }
+
         let has_query = !self.query.is_empty();
         let mut clear_clicked = false;
         let mut response = None;
@@ -2903,28 +2882,28 @@ impl PyClipApp {
             };
             // 预留搜索框左右内边距（12 + 8），避免加号按钮被挤出行外。
             let input_width = (ui.available_width() - clear_reserve - 20.0).max(60.0);
-            response = Some(
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .id_salt("clipboard-search")
-                        .hint_text("搜索剪贴板历史（Ctrl+F）")
-                        .font(FontId::proportional(14.0))
-                        .text_color(palette.text)
-                        .desired_width(input_width)
-                        .frame(
-                            egui::Frame::NONE
-                                .fill(palette.field)
-                                .stroke(Stroke::new(1.0, palette.border))
-                                .corner_radius(10.0)
-                                .inner_margin(Margin {
-                                    left: 12,
-                                    right: 8,
-                                    top: 7,
-                                    bottom: 7,
-                                }),
-                        ),
-                ),
+            let search_response = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .id_salt("clipboard-search")
+                    .hint_text("搜索剪贴板历史（Ctrl+F）")
+                    .font(FontId::proportional(14.0))
+                    .text_color(palette.text)
+                    .desired_width(input_width)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(palette.field)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(10.0)
+                            .inner_margin(Margin {
+                                left: 12,
+                                right: 8,
+                                top: 7,
+                                bottom: 7,
+                            }),
+                    ),
             );
+            paint_focus_ring(ui, &search_response, 10.0, palette);
+            response = Some(search_response);
             if has_query {
                 ui.scope(|ui| {
                     ui.spacing_mut().button_padding = Vec2::ZERO;
@@ -2937,6 +2916,7 @@ impl PyClipApp {
                                 .corner_radius(6.0),
                         )
                         .on_hover_text("清空搜索");
+                    paint_focus_ring(ui, &clear_btn, 6.0, palette);
                     if clear_btn.clicked() {
                         clear_clicked = true;
                     }
@@ -2956,6 +2936,17 @@ impl PyClipApp {
             response.request_focus();
             self.pending_focus = false;
         }
+        if search_delete_triggered {
+            if !self.flush_pending_search(ime_busy)
+                && !self.search_results_stale()
+                && let Some(id) = self.list.selected_id()
+            {
+                self.handle_row_action(ctx, RowAction::Delete(id));
+                self.scroll_to_selected = true;
+            }
+        } else if search_undo_triggered {
+            self.undo_pending_delete();
+        }
     }
 
     fn render_filters(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -2963,7 +2954,7 @@ impl PyClipApp {
             for filter in Filter::ALL {
                 let selected = self.list.filter == filter;
                 let (fill, text_color, border) = if selected {
-                    (palette.accent, palette.on_accent, palette.accent)
+                    (palette.accent_fill, palette.on_accent, palette.accent_fill)
                 } else {
                     (palette.card, palette.muted, palette.border)
                 };
@@ -2973,7 +2964,9 @@ impl PyClipApp {
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(13.0)
                         .min_size(Vec2::new(0.0, 26.0));
-                if ui.add(button).clicked() && self.list.filter != filter {
+                let response = ui.add(button);
+                paint_focus_ring(ui, &response, 13.0, palette);
+                if response.clicked() && self.list.filter != filter {
                     self.list.filter = filter;
                     self.reload_first(false);
                 }
@@ -2982,9 +2975,13 @@ impl PyClipApp {
             if self.session.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (fill, text_color, border) = if self.clear_confirm_open {
-                        (palette.warning_bg, palette.warning_text, palette.danger)
+                        (
+                            palette.warning_bg,
+                            palette.warning_text,
+                            palette.danger_text,
+                        )
                     } else {
-                        (palette.card, palette.danger, palette.border)
+                        (palette.card, palette.danger_text, palette.border)
                     };
                     let clear_btn = ui
                         .add_enabled(
@@ -3004,6 +3001,7 @@ impl PyClipApp {
                             .min_size(Vec2::new(0.0, 26.0)),
                         )
                         .on_hover_text("批量清空历史（可选非收藏、按天数或全部含收藏）");
+                    paint_focus_ring(ui, &clear_btn, 13.0, palette);
                     if clear_btn.clicked() {
                         self.clear_confirm_open = !self.clear_confirm_open;
                         self.pending_clear_confirm = false;
@@ -3046,7 +3044,7 @@ impl PyClipApp {
                             for group in &self.groups {
                                 let selected = self.list.filter == Filter::Group(group.id);
                                 let (fill, text_color, border) = if selected {
-                                    (palette.accent, palette.on_accent, palette.accent)
+                                    (palette.accent_fill, palette.on_accent, palette.accent_fill)
                                 } else {
                                     (palette.card, palette.muted, palette.border)
                                 };
@@ -3062,6 +3060,7 @@ impl PyClipApp {
                                         .min_size(Vec2::new(0.0, 24.0)),
                                     )
                                     .on_hover_text(format!("{}（右键可重命名或删除）", group.name));
+                                paint_focus_ring(ui, &resp, 12.0, palette);
                                 if resp.clicked() {
                                     if selected {
                                         select_filter = Some(Filter::All);
@@ -3075,7 +3074,9 @@ impl PyClipApp {
                                         ui.close();
                                     }
                                     if ui
-                                        .button(RichText::new("删除分组").color(palette.danger))
+                                        .button(
+                                            RichText::new("删除分组").color(palette.danger_text),
+                                        )
                                         .clicked()
                                     {
                                         start_delete = Some((group.id, group.name.clone()));
@@ -3091,11 +3092,11 @@ impl PyClipApp {
                 let creating =
                     matches!(self.group_inline_mode, Some(GroupInlineMode::Create { .. }));
                 let (plus_fill, plus_text, plus_border) = if creating {
-                    (palette.accent, palette.on_accent, palette.accent)
+                    (palette.accent_fill, palette.on_accent, palette.accent_fill)
                 } else {
                     (palette.card, palette.text, palette.border)
                 };
-                if ui
+                let plus_resp = ui
                     .add(
                         egui::Button::new(RichText::new("+").size(13.0).strong().color(plus_text))
                             .fill(plus_fill)
@@ -3103,27 +3104,29 @@ impl PyClipApp {
                             .corner_radius(12.0)
                             .min_size(Vec2::new(24.0, 24.0)),
                     )
-                    .on_hover_text("新建分组 (Ctrl+N)")
-                    .clicked()
-                {
+                    .on_hover_text("新建分组 (Ctrl+N)");
+                paint_focus_ring(ui, &plus_resp, 12.0, palette);
+                if plus_resp.clicked() {
                     start_create = true;
                 }
 
                 if let Some(group) = &active_group {
-                    if ui
+                    let del_resp = ui
                         .add(
-                            egui::Button::new(RichText::new("删").size(11.0).color(palette.danger))
-                                .fill(palette.card)
-                                .stroke(Stroke::new(1.0, palette.border))
-                                .corner_radius(10.0)
-                                .min_size(Vec2::new(0.0, 24.0)),
+                            egui::Button::new(
+                                RichText::new("删").size(11.0).color(palette.danger_text),
+                            )
+                            .fill(palette.card)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(10.0)
+                            .min_size(Vec2::new(0.0, 24.0)),
                         )
-                        .on_hover_text(format!("删除分组「{}」", group.name))
-                        .clicked()
-                    {
+                        .on_hover_text(format!("删除分组「{}」", group.name));
+                    paint_focus_ring(ui, &del_resp, 10.0, palette);
+                    if del_resp.clicked() {
                         start_delete = Some((group.id, group.name.clone()));
                     }
-                    if ui
+                    let ren_resp = ui
                         .add(
                             egui::Button::new(
                                 RichText::new("改名").size(11.0).color(palette.muted),
@@ -3133,9 +3136,9 @@ impl PyClipApp {
                             .corner_radius(10.0)
                             .min_size(Vec2::new(0.0, 24.0)),
                         )
-                        .on_hover_text(format!("重命名分组「{}」", group.name))
-                        .clicked()
-                    {
+                        .on_hover_text(format!("重命名分组「{}」", group.name));
+                    paint_focus_ring(ui, &ren_resp, 10.0, palette);
+                    if ren_resp.clicked() {
                         start_rename = Some((group.id, group.name.clone()));
                     }
                 }
@@ -3179,7 +3182,7 @@ impl PyClipApp {
                 } => {
                     egui::Frame::NONE
                         .fill(palette.card)
-                        .stroke(Stroke::new(1.0, palette.accent))
+                        .stroke(Stroke::new(1.0, palette.accent_fill))
                         .corner_radius(8.0)
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -3201,6 +3204,7 @@ impl PyClipApp {
                                                 .inner_margin(Margin::symmetric(6, 4)),
                                         ),
                                 );
+                                paint_focus_ring(ui, &resp, 6.0, palette);
                                 if resp.changed() {
                                     *error = None;
                                 }
@@ -3213,19 +3217,16 @@ impl PyClipApp {
                                 {
                                     inline_action = Some(InlineAction::SubmitCreate);
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !self.group_busy,
-                                        egui::Button::new(
-                                            RichText::new("创建")
-                                                .size(11.5)
-                                                .color(palette.on_accent),
-                                        )
-                                        .fill(palette.accent)
-                                        .corner_radius(6.0),
+                                let create_btn = ui.add_enabled(
+                                    !self.group_busy,
+                                    egui::Button::new(
+                                        RichText::new("创建").size(11.5).color(palette.on_accent),
                                     )
-                                    .clicked()
-                                {
+                                    .fill(palette.accent_fill)
+                                    .corner_radius(6.0),
+                                );
+                                paint_focus_ring(ui, &create_btn, 6.0, palette);
+                                if create_btn.clicked() {
                                     inline_action = Some(InlineAction::SubmitCreate);
                                 }
                                 if action_button(ui, "取消", palette, palette.muted).clicked() {
@@ -3235,7 +3236,9 @@ impl PyClipApp {
                             if let Some(err) = error {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(err.as_str()).size(11.0).color(palette.danger),
+                                    RichText::new(err.as_str())
+                                        .size(11.0)
+                                        .color(palette.danger_text),
                                 );
                             }
                         });
@@ -3248,7 +3251,7 @@ impl PyClipApp {
                 } => {
                     egui::Frame::NONE
                         .fill(palette.card)
-                        .stroke(Stroke::new(1.0, palette.accent))
+                        .stroke(Stroke::new(1.0, palette.accent_fill))
                         .corner_radius(8.0)
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -3270,6 +3273,7 @@ impl PyClipApp {
                                                 .inner_margin(Margin::symmetric(6, 4)),
                                         ),
                                 );
+                                paint_focus_ring(ui, &resp, 6.0, palette);
                                 if resp.changed() {
                                     *error = None;
                                 }
@@ -3282,19 +3286,16 @@ impl PyClipApp {
                                 {
                                     inline_action = Some(InlineAction::SubmitRename);
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !self.group_busy,
-                                        egui::Button::new(
-                                            RichText::new("保存")
-                                                .size(11.5)
-                                                .color(palette.on_accent),
-                                        )
-                                        .fill(palette.accent)
-                                        .corner_radius(6.0),
+                                let save_btn = ui.add_enabled(
+                                    !self.group_busy,
+                                    egui::Button::new(
+                                        RichText::new("保存").size(11.5).color(palette.on_accent),
                                     )
-                                    .clicked()
-                                {
+                                    .fill(palette.accent_fill)
+                                    .corner_radius(6.0),
+                                );
+                                paint_focus_ring(ui, &save_btn, 6.0, palette);
+                                if save_btn.clicked() {
                                     inline_action = Some(InlineAction::SubmitRename);
                                 }
                                 if action_button(ui, "取消", palette, palette.muted).clicked() {
@@ -3304,7 +3305,9 @@ impl PyClipApp {
                             if let Some(err) = error {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(err.as_str()).size(11.0).color(palette.danger),
+                                    RichText::new(err.as_str())
+                                        .size(11.0)
+                                        .color(palette.danger_text),
                                 );
                             }
                         });
@@ -3314,7 +3317,7 @@ impl PyClipApp {
                     let group_name = name.clone();
                     egui::Frame::NONE
                         .fill(palette.warning_bg)
-                        .stroke(Stroke::new(1.0, palette.danger))
+                        .stroke(Stroke::new(1.0, palette.danger_text))
                         .corner_radius(8.0)
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -3331,19 +3334,18 @@ impl PyClipApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !self.group_busy,
-                                                egui::Button::new(
-                                                    RichText::new("确认删除")
-                                                        .size(11.5)
-                                                        .color(palette.on_accent),
-                                                )
-                                                .fill(palette.danger)
-                                                .corner_radius(6.0),
+                                        let confirm_btn = ui.add_enabled(
+                                            !self.group_busy,
+                                            egui::Button::new(
+                                                RichText::new("确认删除")
+                                                    .size(11.5)
+                                                    .color(palette.on_danger),
                                             )
-                                            .clicked()
-                                        {
+                                            .fill(palette.danger_fill)
+                                            .corner_radius(6.0),
+                                        );
+                                        paint_focus_ring(ui, &confirm_btn, 6.0, palette);
+                                        if confirm_btn.clicked() {
                                             inline_action =
                                                 Some(InlineAction::ConfirmDelete(group_id));
                                         }
@@ -3557,27 +3559,26 @@ impl PyClipApp {
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.saving_retention,
-                                    egui::Button::new(
-                                        RichText::new(if self.saving_retention {
-                                            "保存并清理中…"
-                                        } else {
-                                            "保存并立即清理"
-                                        })
-                                        .size(12.0)
-                                        .color(palette.on_accent),
-                                    )
-                                    .fill(palette.accent)
-                                    .corner_radius(8.0)
-                                    .min_size(Vec2::new(0.0, 28.0)),
+                            let save_btn = ui.add_enabled(
+                                !self.saving_retention,
+                                egui::Button::new(
+                                    RichText::new(if self.saving_retention {
+                                        "保存并清理中…"
+                                    } else {
+                                        "保存并立即清理"
+                                    })
+                                    .size(12.0)
+                                    .color(palette.on_accent),
                                 )
-                                .clicked()
-                            {
+                                .fill(palette.accent_fill)
+                                .corner_radius(8.0)
+                                .min_size(Vec2::new(0.0, 28.0)),
+                            );
+                            paint_focus_ring(ui, &save_btn, 8.0, palette);
+                            if save_btn.clicked() {
                                 save_clicked = true;
                             }
-                            if ui
+                            let reset_btn = ui
                                 .add_enabled(
                                     !self.saving_retention,
                                     egui::Button::new(
@@ -3588,9 +3589,9 @@ impl PyClipApp {
                                     .corner_radius(8.0)
                                     .min_size(Vec2::new(0.0, 28.0)),
                                 )
-                                .on_hover_text("仅填入默认草稿数值，点击「保存并立即清理」后生效")
-                                .clicked()
-                            {
+                                .on_hover_text("仅填入默认草稿数值，点击「保存并立即清理」后生效");
+                            paint_focus_ring(ui, &reset_btn, 8.0, palette);
+                            if reset_btn.clicked() {
                                 reset_clicked = true;
                             }
                         });
@@ -3624,8 +3625,13 @@ impl PyClipApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if action_button(ui, "批量清空…", palette, palette.danger)
-                                            .clicked()
+                                        if action_button(
+                                            ui,
+                                            "批量清空…",
+                                            palette,
+                                            palette.danger_text,
+                                        )
+                                        .clicked()
                                         {
                                             self.settings_clear_expanded = true;
                                             self.clear_confirm_all_armed = false;
@@ -3777,7 +3783,7 @@ impl PyClipApp {
             return;
         };
         let (fill, stroke, text_color) = match kind {
-            NoticeKind::Info => (palette.card, palette.accent, palette.text),
+            NoticeKind::Info => (palette.card, palette.accent_text, palette.text),
             NoticeKind::Error => (
                 palette.warning_bg,
                 palette.warning_text,
@@ -3801,18 +3807,17 @@ impl PyClipApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("撤销 (Ctrl+Z)")
-                                                    .size(11.0)
-                                                    .color(palette.on_accent),
-                                            )
-                                            .fill(palette.accent)
-                                            .corner_radius(6.0),
+                                    let undo_btn = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("撤销 (Ctrl+Z)")
+                                                .size(11.0)
+                                                .color(palette.on_accent),
                                         )
-                                        .clicked()
-                                    {
+                                        .fill(palette.accent_fill)
+                                        .corner_radius(6.0),
+                                    );
+                                    paint_focus_ring(ui, &undo_btn, 6.0, palette);
+                                    if undo_btn.clicked() {
                                         undo_clicked = true;
                                     }
                                 },
@@ -4104,7 +4109,7 @@ impl PyClipApp {
             layout.panel,
             12.0,
             palette.card,
-            Stroke::new(1.0, palette.accent),
+            Stroke::new(1.0, palette.accent_text),
             egui::StrokeKind::Inside,
         );
         painter.image(
@@ -4129,17 +4134,26 @@ impl PyClipApp {
         let count = self.list.entries.len();
         let (text, retry) = footer_status_text(&self.list);
         ui.horizontal(|ui| {
-            let label = ui.add(
-                egui::Label::new(
-                    RichText::new(format!("已加载 {count} 条 · {text}"))
-                        .size(10.5)
-                        .color(palette.muted),
-                )
-                .sense(egui::Sense::click()),
-            );
-            if retry && label.clicked() {
-                self.list.retry_more();
-                self.load_more();
+            let status_text = format!("已加载 {count} 条 · {text}");
+            if retry {
+                let button = ui.add(
+                    egui::Button::new(
+                        RichText::new(status_text)
+                            .size(10.5)
+                            .color(palette.danger_text),
+                    )
+                    .fill(palette.field)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(6.0)
+                    .min_size(Vec2::new(0.0, 22.0)),
+                );
+                paint_focus_ring(ui, &button, 6.0, palette);
+                if button.clicked() {
+                    self.list.retry_more();
+                    self.load_more();
+                }
+            } else {
+                ui.label(RichText::new(status_text).size(10.5).color(palette.muted));
             }
         });
     }
@@ -4190,11 +4204,11 @@ impl eframe::App for PyClipApp {
         }
 
         self.follow_focus_and_theme(ctx);
-        // 先同步本帧 IME 组合/提交状态，再处理键盘导航与激活，避免误吞 IME 候选键或回车。
+        // 先同步本帧 IME 组合/提交状态，键盘导航与激活推迟到 App::ui 控件渲染之后执行，
+        // 避免全局快捷键抢占聚焦按钮的 Enter/Space 或误吞 IME 候选键。
         self.track_ime(ctx);
         self.poll_events(ctx);
         self.poll_restore(ctx);
-        self.handle_input(ctx);
         self.poll_search(ctx);
         self.expire_notice(ctx);
         if let Some(thumbnails) = &mut self.thumbnails {
@@ -4240,7 +4254,7 @@ impl eframe::App for PyClipApp {
                 println!("[startup] 首帧已渲染，进程启动后 {ms} ms");
             }
         }
-        let palette = Palette::for_theme(self.theme);
+        let palette = Palette::for_mode(self.theme);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.bg))
@@ -4269,6 +4283,7 @@ impl eframe::App for PyClipApp {
             });
 
         self.render_editor_overlay(&ctx, &palette);
+        self.handle_input(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -4320,9 +4335,9 @@ fn render_row(
     };
     ui.painter().rect_filled(rect, 12.0, fill);
     let (stroke_width, border) = if selected {
-        (2.0, palette.accent)
+        (2.0, palette.accent_text)
     } else if hovered {
-        (1.0, palette.accent)
+        (1.0, palette.accent_text)
     } else {
         (1.0, palette.border)
     };
@@ -4337,7 +4352,16 @@ fn render_row(
             pos2(rect.left() + 3.0, rect.top() + 10.0),
             pos2(rect.left() + 6.0, rect.bottom() - 10.0),
         );
-        ui.painter().rect_filled(indicator, 1.5, palette.accent);
+        ui.painter()
+            .rect_filled(indicator, 1.5, palette.accent_text);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            12.0,
+            Stroke::new(2.0, palette.focus_ring),
+            egui::StrokeKind::Inside,
+        );
     }
 
     let inner = rect.shrink2(Vec2::new(12.0, 8.0));
@@ -4360,7 +4384,7 @@ fn render_row(
             ui.horizontal(|ui| {
                 if let Some(slot) = slot_badge_label(index) {
                     let (badge_fill, badge_text) = if selected {
-                        (palette.accent, palette.on_accent)
+                        (palette.accent_fill, palette.on_accent)
                     } else {
                         (palette.badge_bg, palette.badge_text)
                     };
@@ -4391,7 +4415,7 @@ fn render_row(
                                     RichText::new("文件")
                                         .size(10.0)
                                         .strong()
-                                        .color(palette.accent),
+                                        .color(palette.accent_text),
                                 )
                                 .selectable(false),
                             );
@@ -4414,7 +4438,7 @@ fn render_row(
                             RichText::new(type_label(&entry.data_type))
                                 .size(10.0)
                                 .strong()
-                                .color(palette.accent),
+                                .color(palette.accent_text),
                         )
                         .selectable(false),
                     );
@@ -4429,7 +4453,7 @@ fn render_row(
                                         RichText::new(rich_badge)
                                             .size(9.5)
                                             .strong()
-                                            .color(palette.accent),
+                                            .color(palette.accent_text),
                                     )
                                     .selectable(false),
                                 );
@@ -4455,7 +4479,7 @@ fn render_row(
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if action_button(ui, "删除", palette, palette.danger).clicked() {
+                    if action_button(ui, "删除", palette, palette.danger_text).clicked() {
                         actions.push(RowAction::Delete(entry.id));
                     }
                     ui.add_space(DELETE_FAVORITE_GAP);
@@ -4480,7 +4504,7 @@ fn render_row(
                         actions.push(RowAction::Edit(entry.id));
                     }
                     let group_btn_color = if entry.group_id.is_some() {
-                        palette.accent
+                        palette.accent_text
                     } else {
                         palette.muted
                     };
@@ -4587,7 +4611,7 @@ fn render_row(
                                 egui::Label::new(
                                     RichText::new(format!("注 {}", truncate_chars(note, 12)))
                                         .size(10.5)
-                                        .color(palette.accent),
+                                        .color(palette.accent_text),
                                 )
                                 .selectable(false),
                             );
@@ -4721,19 +4745,38 @@ fn render_thumbnail(
     }
 }
 
+/// 为获得键盘焦点的控件绘制统一的高对比度焦点环（2.0px 描边）。
+fn paint_focus_ring(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    corner_radius: f32,
+    palette: &Palette,
+) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            corner_radius,
+            Stroke::new(2.0, palette.focus_ring),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
 fn action_button(
     ui: &mut egui::Ui,
     label: &str,
     palette: &Palette,
     color: Color32,
 ) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(RichText::new(label).size(11.0).color(color))
             .fill(palette.field)
             .stroke(Stroke::new(1.0, palette.border))
             .corner_radius(6.0)
             .min_size(Vec2::new(0.0, 20.0)),
-    )
+    );
+    paint_focus_ring(ui, &response, 6.0, palette);
+    response
 }
 
 /// 截断字符串到最多 `max_chars` 个 Unicode 字符，超出时追加省略号。
@@ -4774,7 +4817,7 @@ fn render_clip_editor_overlay(
         .show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(palette.card)
-                .stroke(Stroke::new(1.0, palette.accent))
+                .stroke(Stroke::new(1.0, palette.accent_text))
                 .corner_radius(12.0)
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
@@ -4821,6 +4864,7 @@ fn render_clip_editor_overlay(
                                                 .inner_margin(Margin::same(8)),
                                         ),
                                 );
+                                paint_focus_ring(ui, &response, 8.0, palette);
                                 if response.changed() {
                                     editor.validation_error = None;
                                     editor.confirm_discard = false;
@@ -4889,7 +4933,7 @@ fn render_clip_editor_overlay(
                                                 RichText::new("文件")
                                                     .size(10.0)
                                                     .strong()
-                                                    .color(palette.accent),
+                                                    .color(palette.accent_text),
                                             );
                                         });
                                     ui.label(
@@ -4942,6 +4986,7 @@ fn render_clip_editor_overlay(
                                     .inner_margin(Margin::same(8)),
                             ),
                     );
+                    paint_focus_ring(ui, &note_response, 8.0, palette);
                     if note_response.changed() {
                         editor.confirm_discard = false;
                     }
@@ -4956,34 +5001,30 @@ fn render_clip_editor_overlay(
                     ui.horizontal_wrapped(|ui| {
                         let none_selected = editor.group_id.is_none();
                         let (fill, text_color, border) = if none_selected {
-                            (palette.accent, palette.on_accent, palette.accent)
+                            (palette.accent_fill, palette.on_accent, palette.accent_fill)
                         } else {
                             (palette.field, palette.muted, palette.border)
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("未分组").size(11.5).color(text_color),
-                                )
+                        let none_resp = ui.add(
+                            egui::Button::new(RichText::new("未分组").size(11.5).color(text_color))
                                 .fill(fill)
                                 .stroke(Stroke::new(1.0, border))
                                 .corner_radius(10.0)
                                 .min_size(Vec2::new(0.0, 24.0)),
-                            )
-                            .clicked()
-                            && editor.group_id.is_some()
-                        {
+                        );
+                        paint_focus_ring(ui, &none_resp, 10.0, palette);
+                        if none_resp.clicked() && editor.group_id.is_some() {
                             editor.group_id = None;
                             editor.confirm_discard = false;
                         }
                         for group in groups {
                             let selected = editor.group_id == Some(group.id);
                             let (fill, text_color, border) = if selected {
-                                (palette.accent, palette.on_accent, palette.accent)
+                                (palette.accent_fill, palette.on_accent, palette.accent_fill)
                             } else {
                                 (palette.field, palette.muted, palette.border)
                             };
-                            if ui
+                            let group_resp = ui
                                 .add(
                                     egui::Button::new(
                                         RichText::new(truncate_chars(&group.name, 14))
@@ -4995,10 +5036,9 @@ fn render_clip_editor_overlay(
                                     .corner_radius(10.0)
                                     .min_size(Vec2::new(0.0, 24.0)),
                                 )
-                                .on_hover_text(&group.name)
-                                .clicked()
-                                && !selected
-                            {
+                                .on_hover_text(&group.name);
+                            paint_focus_ring(ui, &group_resp, 10.0, palette);
+                            if group_resp.clicked() && !selected {
                                 editor.group_id = Some(group.id);
                                 editor.confirm_discard = false;
                             }
@@ -5039,35 +5079,33 @@ fn render_clip_editor_overlay(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("放弃修改")
-                                                            .size(11.5)
-                                                            .color(palette.on_accent),
-                                                    )
-                                                    .fill(palette.danger)
-                                                    .corner_radius(6.0)
-                                                    .min_size(Vec2::new(0.0, 24.0)),
+                                            let discard_btn = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new("放弃修改")
+                                                        .size(11.5)
+                                                        .color(palette.on_danger),
                                                 )
-                                                .clicked()
-                                            {
+                                                .fill(palette.danger_fill)
+                                                .corner_radius(6.0)
+                                                .min_size(Vec2::new(0.0, 24.0)),
+                                            );
+                                            paint_focus_ring(ui, &discard_btn, 6.0, palette);
+                                            if discard_btn.clicked() {
                                                 action = Some(EditorOverlayAction::ConfirmDiscard);
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("继续编辑")
-                                                            .size(11.5)
-                                                            .color(palette.text),
-                                                    )
-                                                    .fill(palette.card)
-                                                    .stroke(Stroke::new(1.0, palette.border))
-                                                    .corner_radius(6.0)
-                                                    .min_size(Vec2::new(0.0, 24.0)),
+                                            let continue_btn = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new("继续编辑")
+                                                        .size(11.5)
+                                                        .color(palette.text),
                                                 )
-                                                .clicked()
-                                            {
+                                                .fill(palette.card)
+                                                .stroke(Stroke::new(1.0, palette.border))
+                                                .corner_radius(6.0)
+                                                .min_size(Vec2::new(0.0, 24.0)),
+                                            );
+                                            paint_focus_ring(ui, &continue_btn, 6.0, palette);
+                                            if continue_btn.clicked() {
                                                 action = Some(EditorOverlayAction::ContinueEditing);
                                             }
                                         },
@@ -5079,56 +5117,53 @@ fn render_clip_editor_overlay(
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !editor.saving,
-                                    egui::Button::new(
-                                        RichText::new(if editor.saving {
-                                            "保存中…"
-                                        } else {
-                                            "保存 (Ctrl+S)"
-                                        })
-                                        .size(11.5)
-                                        .color(palette.on_accent),
-                                    )
-                                    .fill(palette.accent)
-                                    .corner_radius(6.0)
-                                    .min_size(Vec2::new(0.0, 26.0)),
+                            let save_btn = ui.add_enabled(
+                                !editor.saving,
+                                egui::Button::new(
+                                    RichText::new(if editor.saving {
+                                        "保存中…"
+                                    } else {
+                                        "保存 (Ctrl+S)"
+                                    })
+                                    .size(11.5)
+                                    .color(palette.on_accent),
                                 )
-                                .clicked()
-                            {
+                                .fill(palette.accent_fill)
+                                .corner_radius(6.0)
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            );
+                            paint_focus_ring(ui, &save_btn, 6.0, palette);
+                            if save_btn.clicked() {
                                 action = Some(EditorOverlayAction::Save);
                             }
-                            if ui
-                                .add_enabled(
-                                    !editor.saving,
-                                    egui::Button::new(
-                                        RichText::new("保存并复制 (Ctrl+Enter)")
-                                            .size(11.5)
-                                            .color(palette.text),
-                                    )
-                                    .fill(palette.field)
-                                    .stroke(Stroke::new(1.0, palette.accent))
-                                    .corner_radius(6.0)
-                                    .min_size(Vec2::new(0.0, 26.0)),
+                            let save_copy_btn = ui.add_enabled(
+                                !editor.saving,
+                                egui::Button::new(
+                                    RichText::new("保存并复制 (Ctrl+Enter)")
+                                        .size(11.5)
+                                        .color(palette.text),
                                 )
-                                .clicked()
-                            {
+                                .fill(palette.field)
+                                .stroke(Stroke::new(1.0, palette.accent_text))
+                                .corner_radius(6.0)
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            );
+                            paint_focus_ring(ui, &save_copy_btn, 6.0, palette);
+                            if save_copy_btn.clicked() {
                                 action = Some(EditorOverlayAction::SaveAndCopy);
                             }
-                            if ui
-                                .add_enabled(
-                                    !editor.saving,
-                                    egui::Button::new(
-                                        RichText::new("取消 (Esc)").size(11.5).color(palette.muted),
-                                    )
-                                    .fill(palette.field)
-                                    .stroke(Stroke::new(1.0, palette.border))
-                                    .corner_radius(6.0)
-                                    .min_size(Vec2::new(0.0, 26.0)),
+                            let cancel_btn = ui.add_enabled(
+                                !editor.saving,
+                                egui::Button::new(
+                                    RichText::new("取消 (Esc)").size(11.5).color(palette.muted),
                                 )
-                                .clicked()
-                            {
+                                .fill(palette.field)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(6.0)
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            );
+                            paint_focus_ring(ui, &cancel_btn, 6.0, palette);
+                            if cancel_btn.clicked() {
                                 action = Some(EditorOverlayAction::Cancel);
                             }
                         });
@@ -5188,7 +5223,7 @@ fn paint_text_hover_preview(
         layout.panel,
         12.0,
         palette.card,
-        Stroke::new(1.0, palette.accent),
+        Stroke::new(1.0, palette.accent_text),
         egui::StrokeKind::Inside,
     );
     painter
@@ -5359,19 +5394,18 @@ fn placeholder_card(
                 }
                 if let Some(action_label) = action {
                     ui.add_space(10.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(action_label)
-                                    .size(12.0)
-                                    .color(palette.on_accent),
-                            )
-                            .fill(palette.accent)
-                            .corner_radius(8.0)
-                            .min_size(Vec2::new(0.0, 28.0)),
+                    let action_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(action_label)
+                                .size(12.0)
+                                .color(palette.on_accent),
                         )
-                        .clicked()
-                    {
+                        .fill(palette.accent_fill)
+                        .corner_radius(8.0)
+                        .min_size(Vec2::new(0.0, 28.0)),
+                    );
+                    paint_focus_ring(ui, &action_btn, 8.0, palette);
+                    if action_btn.clicked() {
                         clicked = true;
                     }
                 }
@@ -5396,16 +5430,13 @@ fn error_card(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str)
                         .color(palette.warning_text),
                 );
                 ui.add_space(8.0);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(action).size(12.0).color(palette.on_accent),
-                        )
-                        .fill(palette.accent)
+                let retry_btn = ui.add(
+                    egui::Button::new(RichText::new(action).size(12.0).color(palette.on_accent))
+                        .fill(palette.accent_fill)
                         .corner_radius(8.0),
-                    )
-                    .clicked()
-                {
+                );
+                paint_focus_ring(ui, &retry_btn, 8.0, palette);
+                if retry_btn.clicked() {
                     clicked = true;
                 }
             });
@@ -5448,7 +5479,7 @@ fn render_tiered_clear_panel(
         *confirm_all_armed = false;
     }
     let stroke_color = if is_danger_all {
-        palette.danger
+        palette.danger_text
     } else {
         palette.border
     };
@@ -5472,9 +5503,9 @@ fn render_tiered_clear_panel(
                         let selected = *tier == candidate;
                         let (fill, text_color, border) = if selected {
                             if candidate == ClearTier::AllIncludingFavorites {
-                                (palette.danger, palette.on_accent, palette.danger)
+                                (palette.danger_fill, palette.on_danger, palette.danger_fill)
                             } else {
-                                (palette.accent, palette.on_accent, palette.accent)
+                                (palette.accent_fill, palette.on_accent, palette.accent_fill)
                             }
                         } else {
                             (palette.card, palette.text, palette.border)
@@ -5488,7 +5519,9 @@ fn render_tiered_clear_panel(
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(10.0)
                         .min_size(Vec2::new(0.0, 22.0));
-                        if ui.add_enabled(!clearing, btn).clicked() && *tier != candidate {
+                        let response = ui.add_enabled(!clearing, btn);
+                        paint_focus_ring(ui, &response, 10.0, palette);
+                        if response.clicked() && *tier != candidate {
                             *tier = candidate;
                             *confirm_all_armed = false;
                         }
@@ -5506,7 +5539,7 @@ fn render_tiered_clear_panel(
                         for preset in CLEAR_AGE_PRESETS {
                             let selected = *age_days == preset;
                             let (fill, text_color, border) = if selected {
-                                (palette.accent, palette.on_accent, palette.accent)
+                                (palette.accent_fill, palette.on_accent, palette.accent_fill)
                             } else {
                                 (palette.card, palette.muted, palette.border)
                             };
@@ -5519,7 +5552,9 @@ fn render_tiered_clear_panel(
                             .stroke(Stroke::new(1.0, border))
                             .corner_radius(8.0)
                             .min_size(Vec2::new(0.0, 20.0));
-                            if ui.add_enabled(!clearing, btn).clicked() {
+                            let response = ui.add_enabled(!clearing, btn);
+                            paint_focus_ring(ui, &response, 8.0, palette);
+                            if response.clicked() {
                                 *age_days = preset;
                             }
                         }
@@ -5538,7 +5573,7 @@ fn render_tiered_clear_panel(
                         RichText::new("请再次确认：此操作将永久删除全部记录（含收藏），无法撤销！")
                             .size(11.5)
                             .strong()
-                            .color(palette.danger),
+                            .color(palette.danger_text),
                     );
                 }
                 ui.add_space(6.0);
@@ -5550,20 +5585,19 @@ fn render_tiered_clear_panel(
                             } else {
                                 tier.confirm_button_label()
                             };
-                        if ui
-                            .add_enabled(
-                                !clearing,
-                                egui::Button::new(
-                                    RichText::new(confirm_label)
-                                        .size(11.5)
-                                        .color(palette.on_accent),
-                                )
-                                .fill(palette.danger)
-                                .corner_radius(6.0)
-                                .min_size(Vec2::new(0.0, 24.0)),
+                        let confirm_btn = ui.add_enabled(
+                            !clearing,
+                            egui::Button::new(
+                                RichText::new(confirm_label)
+                                    .size(11.5)
+                                    .color(palette.on_danger),
                             )
-                            .clicked()
-                        {
+                            .fill(palette.danger_fill)
+                            .corner_radius(6.0)
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        );
+                        paint_focus_ring(ui, &confirm_btn, 6.0, palette);
+                        if confirm_btn.clicked() {
                             if *tier == ClearTier::AllIncludingFavorites && !*confirm_all_armed {
                                 *confirm_all_armed = true;
                             } else {
@@ -5571,18 +5605,15 @@ fn render_tiered_clear_panel(
                                 action = Some(ClearConfirmAction::Confirm);
                             }
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("取消").size(11.5).color(palette.text),
-                                )
+                        let cancel_btn = ui.add(
+                            egui::Button::new(RichText::new("取消").size(11.5).color(palette.text))
                                 .fill(palette.card)
                                 .stroke(Stroke::new(1.0, palette.border))
                                 .corner_radius(6.0)
                                 .min_size(Vec2::new(0.0, 24.0)),
-                            )
-                            .clicked()
-                        {
+                        );
+                        paint_focus_ring(ui, &cancel_btn, 6.0, palette);
+                        if cancel_btn.clicked() {
                             *confirm_all_armed = false;
                             action = Some(ClearConfirmAction::Cancel);
                         }
@@ -5693,36 +5724,34 @@ fn render_privacy_card(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("确认恢复默认")
-                                                    .size(11.0)
-                                                    .color(palette.on_accent),
-                                            )
-                                            .fill(palette.danger)
-                                            .corner_radius(6.0)
-                                            .min_size(Vec2::new(0.0, 22.0)),
+                                    let confirm_reset_btn = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("确认恢复默认")
+                                                .size(11.0)
+                                                .color(palette.on_danger),
                                         )
-                                        .clicked()
-                                    {
+                                        .fill(palette.danger_fill)
+                                        .corner_radius(6.0)
+                                        .min_size(Vec2::new(0.0, 22.0)),
+                                    );
+                                    paint_focus_ring(ui, &confirm_reset_btn, 6.0, palette);
+                                    if confirm_reset_btn.clicked() {
                                         *confirm_reset = false;
                                         action = Some(PrivacyPanelAction::ResetDefaults);
                                     }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("取消")
-                                                    .size(11.0)
-                                                    .color(palette.text),
-                                            )
-                                            .fill(palette.card)
-                                            .stroke(Stroke::new(1.0, palette.border))
-                                            .corner_radius(6.0)
-                                            .min_size(Vec2::new(0.0, 22.0)),
+                                    let cancel_reset_btn = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("取消")
+                                                .size(11.0)
+                                                .color(palette.text),
                                         )
-                                        .clicked()
-                                    {
+                                        .fill(palette.card)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .corner_radius(6.0)
+                                        .min_size(Vec2::new(0.0, 22.0)),
+                                    );
+                                    paint_focus_ring(ui, &cancel_reset_btn, 6.0, palette);
+                                    if cancel_reset_btn.clicked() {
                                         *confirm_reset = false;
                                     }
                                 },
@@ -5786,9 +5815,10 @@ fn render_privacy_card(
                         .hint_text("例如 onepassword.exe 或 vault*")
                         .desired_width((ui.available_width() - 64.0).max(80.0)),
                 );
+                paint_focus_ring(ui, &response, 4.0, palette);
                 let submitted = response.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if action_button(ui, "添加", palette, palette.accent).clicked() || submitted {
+                if action_button(ui, "添加", palette, palette.accent_text).clicked() || submitted {
                     let pattern = new_pattern.trim().to_owned();
                     if !pattern.is_empty() {
                         *confirm_reset = false;
@@ -5869,7 +5899,7 @@ fn render_hotkey_autostart_card(
         .stroke(Stroke::new(
             1.0,
             if model.recording_hotkey {
-                palette.accent
+                palette.accent_text
             } else {
                 palette.border
             },
@@ -5887,7 +5917,7 @@ fn render_hotkey_autostart_card(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (status_text, status_color) = if model.hotkey_registered {
-                        ("已生效", palette.accent)
+                        ("已生效", palette.accent_text)
                     } else {
                         ("注册失败", palette.warning_text)
                     };
@@ -5905,7 +5935,7 @@ fn render_hotkey_autostart_card(
                 ui.add_space(6.0);
                 egui::Frame::NONE
                     .fill(palette.field)
-                    .stroke(Stroke::new(1.0, palette.accent))
+                    .stroke(Stroke::new(1.0, palette.accent_text))
                     .corner_radius(6.0)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -5926,7 +5956,7 @@ fn render_hotkey_autostart_card(
                 (
                     "请按下新的组合键…（按 Esc 取消）".to_owned(),
                     palette.card_selected,
-                    palette.accent,
+                    palette.accent_text,
                 )
             } else {
                 (
@@ -5945,6 +5975,7 @@ fn render_hotkey_autostart_card(
                     ))
                     .corner_radius(8.0),
             );
+            paint_focus_ring(ui, &record_box, 8.0, palette);
             if record_box.clicked() {
                 action = Some(if model.recording_hotkey {
                     HotkeyPanelAction::CancelRecording
@@ -5959,7 +5990,7 @@ fn render_hotkey_autostart_card(
                     if action_button(ui, "取消录制", palette, palette.muted).clicked() {
                         action = Some(HotkeyPanelAction::CancelRecording);
                     }
-                } else if action_button(ui, "录制快捷键", palette, palette.accent).clicked() {
+                } else if action_button(ui, "录制快捷键", palette, palette.accent_text).clicked() {
                     action = Some(HotkeyPanelAction::StartRecording);
                 }
                 if action_button(ui, "恢复默认 (Ctrl+Alt+V)", palette, palette.muted).clicked() {
@@ -5980,7 +6011,7 @@ fn render_hotkey_autostart_card(
                     });
             } else if let Some(status) = model.hotkey_status {
                 ui.add_space(8.0);
-                ui.label(RichText::new(status).size(11.0).color(palette.accent));
+                ui.label(RichText::new(status).size(11.0).color(palette.accent_text));
             }
         });
 
@@ -6200,16 +6231,18 @@ fn update_banner_button(
     primary: bool,
 ) -> egui::Response {
     let (fill, text_color, border) = if primary {
-        (palette.accent, palette.on_accent, palette.accent)
+        (palette.accent_fill, palette.on_accent, palette.accent_fill)
     } else {
         (palette.card, palette.text, palette.border)
     };
-    ui.add(
+    let response = ui.add(
         egui::Button::new(RichText::new(label).size(11.0).color(text_color))
             .fill(fill)
             .stroke(Stroke::new(1.0, border))
             .corner_radius(6.0),
-    )
+    );
+    paint_focus_ring(ui, &response, 6.0, palette);
+    response
 }
 
 /// 渲染设置页中的单行数字输入项。
@@ -6225,7 +6258,7 @@ fn render_number_field(
         ui.label(RichText::new(label).size(12.0).color(palette.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(unit).size(11.0).color(palette.muted));
-            ui.add(
+            let response = ui.add(
                 egui::TextEdit::singleline(value)
                     .id_salt(id_salt)
                     .desired_width(84.0)
@@ -6239,6 +6272,7 @@ fn render_number_field(
                             .inner_margin(Margin::symmetric(8, 4)),
                     ),
             );
+            paint_focus_ring(ui, &response, 6.0, palette);
         });
     });
 }
@@ -6283,16 +6317,15 @@ fn banner(ui: &mut egui::Ui, palette: &Palette, message: &str, action: &str) -> 
                         .color(palette.warning_text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(action).size(11.0).color(palette.on_accent),
-                            )
-                            .fill(palette.accent)
-                            .corner_radius(6.0),
+                    let action_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(action).size(11.0).color(palette.on_accent),
                         )
-                        .clicked()
-                    {
+                        .fill(palette.accent_fill)
+                        .corner_radius(6.0),
+                    );
+                    paint_focus_ring(ui, &action_btn, 6.0, palette);
+                    if action_btn.clicked() {
                         clicked = true;
                     }
                 });
@@ -6338,20 +6371,22 @@ fn scroll_offset_for_row(
     }
 }
 
-/// 解析并消费列表键盘导航/激活/删除/快捷槽位按键；IME 组合或提交帧直接放行。
+/// 解析并消费列表键盘导航/激活/删除/收藏/快捷槽位按键；IME 组合或提交帧直接放行。
 fn consume_list_keyboard_action(
     ctx: &egui::Context,
     ime_busy: bool,
     page_step: usize,
     search_focused: bool,
+    non_search_focused: bool,
     query_empty: bool,
 ) -> Option<KeyboardAction> {
     if ime_busy {
         return None;
     }
 
-    let allow_bare_delete = !search_focused && query_empty;
-    let allow_home_end = !search_focused || query_empty;
+    let allow_enter = !non_search_focused;
+    let allow_bare_delete = !non_search_focused && query_empty;
+    let allow_home_end = !search_focused;
 
     const SLOT_KEYS: [(egui::Key, usize); 10] = [
         (egui::Key::Num1, 0),
@@ -6372,16 +6407,21 @@ fn consume_list_keyboard_action(
                 return Some(KeyboardAction::PasteSlot(slot));
             }
         }
+        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::D) {
+            return Some(KeyboardAction::ToggleFavorite);
+        }
         if input.consume_key(egui::Modifiers::SHIFT, egui::Key::F2) {
             return Some(KeyboardAction::EditSelectedNote);
         }
         if input.consume_key(egui::Modifiers::NONE, egui::Key::F2) {
             return Some(KeyboardAction::EditSelected);
         }
-        if input.consume_key(
-            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
-            egui::Key::Enter,
-        ) {
+        if allow_enter
+            && input.consume_key(
+                egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                egui::Key::Enter,
+            )
+        {
             return Some(KeyboardAction::PasteSelectedPlainText);
         }
         if input.consume_key(
@@ -6390,13 +6430,13 @@ fn consume_list_keyboard_action(
         ) {
             return Some(KeyboardAction::CopySelectedPlainTextOnly);
         }
-        if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter) {
+        if allow_enter && input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter) {
             return Some(KeyboardAction::CopySelectedOnly);
         }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+        if allow_enter && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
             return Some(KeyboardAction::PasteSelected);
         }
-        if !search_focused && input.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete) {
+        if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete) {
             return Some(KeyboardAction::DeleteSelected);
         }
         if allow_bare_delete && input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
@@ -6524,8 +6564,8 @@ fn window_hwnd(_frame: &eframe::Frame) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClearConfirmAction, KeyboardAction, Margin, Palette, ROW_HEIGHT, Rect, RowAction, Vec2,
-        consume_list_keyboard_action, escape_hides_window, footer_status_text,
+        ClearConfirmAction, Filter, KeyboardAction, Margin, Palette, ROW_HEIGHT, Rect, RowAction,
+        ThemeMode, Vec2, consume_list_keyboard_action, escape_hides_window, footer_status_text,
         paint_failed_image_hover_preview, paint_text_hover_preview, pos2, render_clear_confirm_bar,
         render_row, scroll_offset_for_row, should_auto_hide, slot_badge_label,
     };
@@ -6554,7 +6594,7 @@ mod tests {
         groups: &[pyclip_core::ClipGroup],
         point: impl Fn(Rect) -> Pos2,
     ) -> (Rect, Vec<RowAction>, bool) {
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let formatter = TimestampFormatter::now();
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| {
@@ -6630,7 +6670,7 @@ mod tests {
     /// 用无头 egui 把指针移到卡片上的指定位置，返回 `render_row` 报告的
     /// 悬停图片卡片矩形（仅悬停的图片卡片会返回 `Some`）。
     fn hover_row(entry: &HistoryEntrySummary, point: impl Fn(Rect) -> Pos2) -> Option<Rect> {
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let formatter = TimestampFormatter::now();
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| {
@@ -6885,7 +6925,7 @@ mod tests {
     #[test]
     fn clicking_multiline_card_with_badge_and_open_overlay_still_pastes() {
         let entry = multiline_text_entry(21);
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let formatter = TimestampFormatter::now();
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| {
@@ -6987,7 +7027,7 @@ mod tests {
 
     #[test]
     fn failed_image_hover_overlay_stays_within_viewport_bounds() {
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
         let card = Rect::from_min_size(Pos2::new(16.0, 710.0), Vec2::new(388.0, ROW_HEIGHT));
@@ -7142,7 +7182,7 @@ mod tests {
     #[test]
     fn inline_clear_confirm_bar_supports_confirm_and_cancel() {
         let click_bar = |point: &dyn Fn(Rect) -> Pos2| -> Option<ClearConfirmAction> {
-            let palette = Palette::for_theme(egui::Theme::Dark);
+            let palette = Palette::for_mode(ThemeMode::Dark);
             let ctx = egui::Context::default();
             let bar_rect = RefCell::new(Rect::NOTHING);
             let action = RefCell::new(None);
@@ -7233,7 +7273,7 @@ mod tests {
             ime_composing: false,
             ime_commit_frame: false,
             auto_hide: true,
-            theme: egui::Theme::Dark,
+            theme: ThemeMode::Dark,
             font_warning: None,
             pending_focus: false,
             was_focused: false,
@@ -7607,7 +7647,7 @@ mod tests {
         assert!(!super::should_undo_delete(true, true, true, true, true));
 
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let mut app = test_app(None);
         app.list.entries = vec![long_text_entry(1), long_text_entry(2)];
         app.list.select_index(0);
@@ -7709,7 +7749,7 @@ mod tests {
     #[test]
     fn undo_banner_button_click_restores_entry() {
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let mut app = test_app(None);
         app.list.entries = vec![long_text_entry(10), long_text_entry(20)];
         app.schedule_delete_at(&ctx, 10, Instant::now());
@@ -7909,6 +7949,7 @@ mod tests {
                 ime_busy,
                 page_step,
                 search_focused,
+                false,
                 query_empty,
             );
             key_still_present = ui.ctx().input(|input| input.key_pressed(key));
@@ -8027,7 +8068,7 @@ mod tests {
             .0,
             Some(KeyboardAction::DeleteSelected)
         );
-        // 搜索框聚焦时，Shift+Delete 属于搜索框编辑（剪切选中文字），不能被列表删条目截走。
+        // 搜索框聚焦时，Shift+Delete 仍允许直接删除选中条目。
         let (action, still_present) = run_key_frame(
             egui::Key::Delete,
             egui::Modifiers::SHIFT,
@@ -8036,9 +8077,22 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(action, None);
-        assert!(still_present, "搜索框聚焦时 Shift+Delete 必须透传");
-        // 搜索框聚焦或非空时，单独 Delete 留给搜索框编辑。
+        assert_eq!(action, Some(KeyboardAction::DeleteSelected));
+        assert!(!still_present, "Shift+Delete 应由列表消费以删除选中条目");
+        // Ctrl+D 触发收藏切换。
+        assert_eq!(
+            run_key_frame(
+                egui::Key::D,
+                egui::Modifiers::COMMAND,
+                false,
+                6,
+                true,
+                false
+            )
+            .0,
+            Some(KeyboardAction::ToggleFavorite)
+        );
+        // 搜索框非空时，单独 Delete 留给搜索框编辑。
         assert_eq!(
             run_key_frame(
                 egui::Key::Delete,
@@ -8118,25 +8172,20 @@ mod tests {
 
     #[test]
     fn home_and_end_pass_through_when_search_focused_with_text() {
-        // 搜索框聚焦且非空：Home / End 不应被列表导航吞掉，应留给文本框移动光标。
-        for key in [egui::Key::Home, egui::Key::End] {
-            let (action, still_present) =
-                run_key_frame(key, egui::Modifiers::NONE, false, 6, true, false);
-            assert_eq!(action, None);
-            assert!(still_present, "搜索框聚焦且非空时 {key:?} 必须透传");
+        // 搜索框聚焦（无论空或非空）：Home / End 不应被列表导航吞掉，应留给 TextEdit 原生移动光标。
+        for query_empty in [false, true] {
+            for key in [egui::Key::Home, egui::Key::End] {
+                let (action, still_present) =
+                    run_key_frame(key, egui::Modifiers::NONE, false, 6, true, query_empty);
+                assert_eq!(action, None);
+                assert!(
+                    still_present,
+                    "搜索框聚焦时（query_empty={query_empty}）{key:?} 必须透传给 TextEdit"
+                );
+            }
         }
 
-        // 搜索框聚焦但为空：Home / End 跳转到列表首尾。
-        assert_eq!(
-            run_key_frame(egui::Key::Home, egui::Modifiers::NONE, false, 6, true, true).0,
-            Some(KeyboardAction::SelectFirst)
-        );
-        assert_eq!(
-            run_key_frame(egui::Key::End, egui::Modifiers::NONE, false, 6, true, true).0,
-            Some(KeyboardAction::SelectLast)
-        );
-
-        // 搜索框未聚焦且非空：Home / End 仍跳转到列表首尾。
+        // 搜索框未聚焦：Home / End 跳转到列表首尾。
         assert_eq!(
             run_key_frame(
                 egui::Key::Home,
@@ -8340,7 +8389,7 @@ mod tests {
     fn search_bar_inline_clear_button_resets_query_and_keeps_focus() {
         let (_dir, db_path, text_id, image_id, _, _) = seed_temp_db();
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
         session.stop_monitor();
         let mut app = test_app(Some(session));
@@ -8426,7 +8475,7 @@ mod tests {
     fn empty_search_card_clear_button_resets_query_and_reloads() {
         let (_dir, db_path, _, _, _, _) = seed_temp_db();
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
         session.stop_monitor();
         let mut app = test_app(Some(session));
@@ -8507,7 +8556,7 @@ mod tests {
     fn debounced_search_and_filter_switch_keep_rows_visible_with_footer_status() {
         let (_dir, db_path, text_id, image_id, _, _) = seed_temp_db();
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let mut session = super::DbSession::open(&db_path, &ctx).expect("打开会话失败");
         session.stop_monitor();
         let mut app = test_app(Some(session));
@@ -9099,7 +9148,7 @@ mod tests {
     #[test]
     fn hotkey_autostart_card_renders_within_popup_width() {
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let model = super::HotkeyAutostartViewModel {
             active_hotkey: "Ctrl+Shift+V".to_owned(),
             hotkey_registered: true,
@@ -9127,7 +9176,7 @@ mod tests {
     #[test]
     fn privacy_card_renders_defaults_and_reports_no_action() {
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let config = pyclip_core::PrivacyConfig::default();
         let mut new_pattern = String::new();
         let mut confirm_reset = false;
@@ -9383,7 +9432,7 @@ mod tests {
         assert!(editor.confirm_discard, "脏编辑器按 Esc 应进入放弃确认状态");
 
         // 渲染编辑浮层时可看到确认条（无 panic）。
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(420.0, 800.0))),
             ..Default::default()
@@ -9398,7 +9447,7 @@ mod tests {
     #[test]
     fn non_text_editor_populates_image_and_files_preview_headers() {
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let mut app = test_app(None);
         let image_entry = HistoryEntrySummary {
             id: 10,
@@ -9473,7 +9522,7 @@ mod tests {
     #[test]
     fn bulk_clear_all_including_favorites_requires_two_step_confirmation() {
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 320.0));
         let mut age_days = 30;
 
@@ -9613,7 +9662,7 @@ mod tests {
     #[test]
     fn privacy_reset_defaults_requires_inline_two_step_confirmation() {
         let ctx = egui::Context::default();
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 520.0));
         let config = pyclip_core::PrivacyConfig::default();
         let mut new_pattern = String::new();
@@ -9900,7 +9949,7 @@ mod tests {
 
     #[test]
     fn group_inline_bar_renders_and_handles_crud_events() {
-        let palette = Palette::for_theme(egui::Theme::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
         let ctx = egui::Context::default();
         let mut app = test_app(None);
 
@@ -10111,5 +10160,355 @@ mod tests {
                 RowAction::Delete(10),
             ]
         );
+    }
+
+    #[test]
+    fn non_search_focused_blocks_enter_shortcuts_in_list_router() {
+        for (key, modifiers) in [
+            (egui::Key::Enter, egui::Modifiers::NONE),
+            (egui::Key::Enter, egui::Modifiers::SHIFT),
+            (
+                egui::Key::Enter,
+                egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut still_present = false;
+            let output = ctx.run_ui(raw, |ui| {
+                action = consume_list_keyboard_action(ui.ctx(), false, 6, false, true, true);
+                still_present = ui.ctx().input(|input| input.key_pressed(key));
+            });
+            output.drop_without_applying_deltas();
+            assert_eq!(
+                action, None,
+                "非搜索控件聚焦时 {modifiers:?}+{key:?} 不得触发列表快捷粘贴"
+            );
+            assert!(still_present, "非搜索控件聚焦时 Enter 按键不得被列表消费");
+        }
+    }
+
+    #[test]
+    fn post_widget_enter_activates_focused_buttons_without_pasting() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let key_event = |key: egui::Key| {
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // 1. 筛选按钮聚焦后按 Enter：应切换筛选，不得触发粘贴。
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(None);
+            app.list.entries = vec![short_text_entry(101), short_text_entry(102)];
+            app.list.select_index(0);
+            assert_eq!(app.list.filter, Filter::All);
+
+            let run = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| {
+                    let ui_ctx = ui.ctx().clone();
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.render_search(ui, &palette, &ui_ctx);
+                        app.render_filters(ui, &palette);
+                    });
+                    app.handle_input(&ui_ctx);
+                });
+                out.drop_without_applying_deltas();
+            };
+
+            run(&mut app, vec![]);
+            // 从搜索框 Tab 两次到第二个筛选按钮（收藏）。
+            let search_id = app.search_id.expect("search_id 应已记录");
+            ctx.memory_mut(|m| m.request_focus(search_id));
+            run(&mut app, vec![]);
+            run(&mut app, key_event(egui::Key::Tab));
+            run(&mut app, key_event(egui::Key::Tab));
+            let focused = ctx.memory(|m| m.focused());
+            assert!(
+                focused.is_some() && focused != Some(search_id),
+                "Tab 后应聚焦到筛选按钮"
+            );
+
+            run(&mut app, key_event(egui::Key::Enter));
+            assert_eq!(
+                app.list.filter,
+                Filter::Text,
+                "聚焦「文本」筛选按钮按 Enter 应切换筛选"
+            );
+            assert!(
+                app.dispatched_row_actions.is_empty(),
+                "聚焦筛选按钮按 Enter 不得劫持为粘贴条目"
+            );
+        }
+
+        // 2. 清空确认条中的取消按钮聚焦后按 Enter：应关闭确认条，不得触发粘贴。
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(None);
+            app.list.entries = vec![short_text_entry(201)];
+            app.list.select_index(0);
+            app.clear_confirm_open = true;
+
+            let run = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| {
+                    let ui_ctx = ui.ctx().clone();
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.render_clear_confirm(ui, &palette);
+                    });
+                    app.handle_input(&ui_ctx);
+                });
+                out.drop_without_applying_deltas();
+            };
+
+            run(&mut app, vec![]);
+            // 依次 Tab 到确认面板的最后一个按钮（「取消」）。
+            for _ in 0..5 {
+                run(&mut app, key_event(egui::Key::Tab));
+            }
+            assert!(ctx.memory(|m| m.focused()).is_some());
+            run(&mut app, key_event(egui::Key::Enter));
+            assert!(
+                !app.clear_confirm_open,
+                "聚焦确认面板取消按钮按 Enter 应关闭确认面板"
+            );
+            assert!(
+                app.dispatched_row_actions.is_empty(),
+                "聚焦清空确认按钮按 Enter 不得劫持为粘贴条目"
+            );
+        }
+
+        // 3. 卡片内操作按钮聚焦后按 Enter：应触发对应行操作（删除/收藏/编辑），不得额外触发 PasteAuto。
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(None);
+            app.list.entries = vec![short_text_entry(301)];
+            app.list.select_index(0);
+
+            let run = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| {
+                    let ui_ctx = ui.ctx().clone();
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.render_list(ui, &palette, &ui_ctx);
+                    });
+                    app.handle_input(&ui_ctx);
+                });
+                out.drop_without_applying_deltas();
+            };
+
+            run(&mut app, vec![]);
+            // 第 1 次 Tab 聚焦卡片本身，第 2 次 Tab 聚焦卡片内第一个操作按钮（「删除」）。
+            run(&mut app, key_event(egui::Key::Tab));
+            run(&mut app, key_event(egui::Key::Tab));
+            assert!(ctx.memory(|m| m.focused()).is_some());
+            run(&mut app, key_event(egui::Key::Enter));
+            assert_eq!(
+                app.dispatched_row_actions,
+                vec![RowAction::Delete(301)],
+                "聚焦行内操作按钮按 Enter 应仅激活该按钮，不得触发 PasteAuto"
+            );
+        }
+
+        // 4. 底栏重试按钮可聚焦并响应 Enter 与 Space，且不得触发粘贴。
+        for activate_key in [egui::Key::Enter, egui::Key::Space] {
+            let ctx = egui::Context::default();
+            let mut app = test_app(None);
+            app.list.entries = vec![short_text_entry(401)];
+            app.list.select_index(0);
+            app.list.has_more = true;
+            app.list.more_error = Some("模拟分页失败".to_owned());
+
+            let run = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| {
+                    let ui_ctx = ui.ctx().clone();
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.render_footer(ui, &palette);
+                    });
+                    app.handle_input(&ui_ctx);
+                });
+                out.drop_without_applying_deltas();
+            };
+
+            run(&mut app, vec![]);
+            run(&mut app, key_event(egui::Key::Tab));
+            assert!(
+                ctx.memory(|m| m.focused()).is_some(),
+                "more_error 存在时底栏重试控件应为可聚焦按钮"
+            );
+            run(&mut app, key_event(activate_key));
+            assert_eq!(
+                app.list.more_error.as_deref(),
+                Some("数据库尚未打开"),
+                "底栏重试按钮聚焦后按 {activate_key:?} 应触发 retry_more 并重新调用 load_more"
+            );
+            assert!(
+                app.dispatched_row_actions.is_empty(),
+                "底栏重试按钮按 {activate_key:?} 不得劫持为粘贴条目"
+            );
+        }
+
+        // 5. 无错误时底栏状态文字为非交互标签，Tab 不会聚焦。
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(None);
+            app.list.entries = vec![short_text_entry(402)];
+            app.list.more_error = None;
+
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: key_event(egui::Key::Tab),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_footer(ui, &palette);
+                });
+            });
+            out.drop_without_applying_deltas();
+            assert!(
+                ctx.memory(|m| m.focused()).is_none(),
+                "普通底栏状态文本不应参与键盘焦点"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_d_toggles_favorite_and_shift_delete_works_while_search_focused() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0));
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let mut app = test_app(None);
+        app.list.entries = vec![short_text_entry(501), short_text_entry(502)];
+        app.list.select_index(0);
+        app.query = "abc".to_owned();
+        app.list.query = "abc".to_owned();
+        app.pending_focus = true;
+
+        let run = |app: &mut super::PyClipApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                let ui_ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_search(ui, &palette, &ui_ctx);
+                });
+                app.handle_input(&ui_ctx);
+            });
+            out.drop_without_applying_deltas();
+        };
+
+        // 首帧聚焦搜索框。
+        run(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), app.search_id);
+
+        // 搜索框聚焦且非空时按 Ctrl+D：应派发 ToggleFavorite(501)。
+        run(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                egui::Event::Key {
+                    key: egui::Key::D,
+                    physical_key: Some(egui::Key::D),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+        );
+        assert_eq!(
+            app.dispatched_row_actions,
+            vec![RowAction::ToggleFavorite(501)]
+        );
+        assert!(app.list.entries[0].is_favorite);
+
+        // 搜索框聚焦且非空时按 Shift+Delete：应派发 Delete(501) 并进入待删除状态。
+        app.dispatched_row_actions.clear();
+        // test_app(None) 无 DB 会话，上一步 ToggleFavorite 触发了 reload_first 置位 loading_first。
+        app.list.loading_first = false;
+        run(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: Some(egui::Key::Delete),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+        );
+        assert_eq!(app.dispatched_row_actions, vec![RowAction::Delete(501)]);
+        assert!(app.pending_delete.is_some());
+
+        // 清空查询后按 Ctrl+Z：应撤销待删除条目。
+        app.query.clear();
+        app.list.query.clear();
+        run(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: Some(egui::Key::Z),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+        );
+        assert!(app.pending_delete.is_none());
+        assert_eq!(app.list.entries.len(), 2);
+        assert_eq!(app.list.entries[0].id, 501);
     }
 }
