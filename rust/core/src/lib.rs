@@ -22,10 +22,10 @@ pub use clipboard::{
     write_files_to_clipboard, write_rich_text_to_clipboard,
 };
 pub use db::{
-    BackfillReport, ClearMode, DEFAULT_MAX_HISTORY_AGE_DAYS, DEFAULT_MAX_HISTORY_ENTRIES,
-    DEFAULT_MAX_IMAGE_STORAGE_MB, DEFAULT_PROTECT_FAVORITES, Db, DbError, FuzzyCandidate,
-    HistoryEntry, HistoryEntrySummary, HistoryFilter, ImagePathPair, PruneReport, RetentionPolicy,
-    StorageStats, score_fuzzy_candidates,
+    BackfillReport, ClearMode, ClipGroup, DEFAULT_MAX_HISTORY_AGE_DAYS,
+    DEFAULT_MAX_HISTORY_ENTRIES, DEFAULT_MAX_IMAGE_STORAGE_MB, DEFAULT_PROTECT_FAVORITES, Db,
+    DbError, FuzzyCandidate, HistoryEntry, HistoryEntrySummary, HistoryFilter, ImagePathPair,
+    PruneReport, RetentionPolicy, StorageStats, score_fuzzy_candidates,
 };
 pub use image::{
     CleanupReport, ImageError, ImageStore, OPTIMIZED_MARKER, PreviewImage, run_one_shot_cleanup,

@@ -1,5 +1,15 @@
 //! 数据模型：历史记录条目与筛选条件。
 
+/// 一个自定义剪贴板分组（扁平结构，每条记录最多归属一个分组）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipGroup {
+    pub id: i64,
+    pub name: String,
+    pub sort_order: i64,
+    /// SQLite `CURRENT_TIMESTAMP` 生成的 `YYYY-MM-DD HH:MM:SS` 字符串。
+    pub created_at: String,
+}
+
 /// 一条剪贴板历史记录。
 ///
 /// 字段与 Electron 版 `clipboard_history` 表的查询列保持一致；
@@ -14,6 +24,7 @@ pub struct HistoryEntry {
     pub preview: Option<String>,
     pub thumbnail_path: Option<String>,
     pub is_favorite: bool,
+    pub group_id: Option<i64>,
     pub note: Option<String>,
     /// 是否携带任意富文本格式（`HTML Format` 或 `Rich Text Format`）。
     pub has_rich_text: bool,
@@ -37,6 +48,7 @@ pub struct HistoryEntrySummary {
     pub preview: Option<String>,
     pub thumbnail_path: Option<String>,
     pub is_favorite: bool,
+    pub group_id: Option<i64>,
     pub note: Option<String>,
     pub line_count: Option<usize>,
     pub char_count: Option<usize>,
@@ -78,6 +90,7 @@ impl HistoryEntrySummary {
             preview: entry.preview.clone(),
             thumbnail_path: entry.thumbnail_path.clone(),
             is_favorite: entry.is_favorite,
+            group_id: entry.group_id,
             note: entry.note.clone(),
             line_count,
             char_count,
@@ -103,21 +116,31 @@ pub enum HistoryFilter {
     Files,
     /// 仅收藏。
     Favorites,
+    /// 指定自定义分组。
+    Group(i64),
 }
 
 impl HistoryFilter {
-    /// 类型筛选对应的 `data_type` 值；`All` / `Favorites` 不使用类型过滤。
+    /// 类型筛选对应的 `data_type` 值；`All` / `Favorites` / `Group` 不使用类型过滤。
     pub(crate) fn data_type(self) -> Option<&'static str> {
         match self {
             HistoryFilter::Text => Some("TEXT"),
             HistoryFilter::Image => Some("IMAGE"),
             HistoryFilter::Files => Some("FILES"),
-            HistoryFilter::All | HistoryFilter::Favorites => None,
+            HistoryFilter::All | HistoryFilter::Favorites | HistoryFilter::Group(_) => None,
         }
     }
 
     /// 是否为收藏筛选。
     pub(crate) fn favorites_only(self) -> bool {
         matches!(self, HistoryFilter::Favorites)
+    }
+
+    /// 自定义分组筛选对应的 `group_id`。
+    pub(crate) fn group_id(self) -> Option<i64> {
+        match self {
+            HistoryFilter::Group(id) => Some(id),
+            _ => None,
+        }
     }
 }

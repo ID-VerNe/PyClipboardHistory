@@ -2390,3 +2390,319 @@ fn legacy_db_upgrades_with_rich_text_columns_via_apply_column_compat() {
     assert!(!entries[0].has_rich_text);
     assert_eq!(db.get_rich_formats(entries[0].id).unwrap(), (None, None));
 }
+
+#[test]
+fn legacy_db_upgrades_with_clip_groups_without_rebuilding_fts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy_no_groups.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE clipboard_history (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+              data_type TEXT NOT NULL,
+              content TEXT NOT NULL,
+              preview TEXT,
+              preview_base64 TEXT,
+              is_favorite INTEGER DEFAULT 0 NOT NULL,
+              thumbnail_path TEXT,
+              content_hash TEXT,
+              content_pinyin TEXT,
+              content_initials TEXT,
+              note TEXT,
+              line_count INTEGER,
+              char_count INTEGER,
+              html_content TEXT,
+              rtf_content TEXT
+            );
+            CREATE VIRTUAL TABLE clipboard_history_fts USING fts5(
+              content, preview, content_pinyin, content_initials, note,
+              content='clipboard_history', content_rowid=id, tokenize='trigram'
+            );
+            INSERT INTO clipboard_history (data_type, content, preview, content_hash, note)
+            VALUES ('TEXT', 'existing query', 'existing query', 'h-existing', 'keep me');
+            INSERT INTO clipboard_history_fts(rowid, content, preview, content_pinyin, content_initials, note)
+            SELECT id, content, preview, content_pinyin, content_initials, note FROM clipboard_history;
+            -- 写入一条标记行以检测是否被重建覆盖。
+            CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "#,
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path).unwrap();
+    assert!(db.table_exists("clip_groups").unwrap());
+    assert!(db.column_exists("clipboard_history", "group_id").unwrap());
+    let has_index: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_group_ts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_index, 1);
+
+    let entries = db.get_history(HistoryFilter::All, None, 10, 0).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].content, "existing query");
+    assert_eq!(entries[0].group_id, None);
+    assert!(!db.fts_health_check().unwrap());
+}
+
+#[test]
+fn group_crud_enforces_case_insensitive_uniqueness_and_preserves_clips_on_delete() {
+    let (_dir, db) = temp_db();
+
+    assert!(matches!(
+        db.create_group("   "),
+        Err(DbError::EmptyGroupName)
+    ));
+    let sql_group = db.create_group("  Work SQL  ").unwrap();
+    assert_eq!(sql_group.name, "Work SQL");
+    assert_eq!(sql_group.sort_order, 0);
+
+    // 忽略大小写重名应被拒绝。
+    assert!(matches!(
+        db.create_group("work sql"),
+        Err(DbError::DuplicateGroupName)
+    ));
+
+    let notes_group = db.create_group("日常模板").unwrap();
+    assert_eq!(notes_group.sort_order, 1);
+
+    let groups = db.list_groups().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].id, sql_group.id);
+    assert_eq!(groups[1].id, notes_group.id);
+
+    // 重命名校验：空名、与其他分组忽略大小写冲突、允许自身调整大小写。
+    assert!(matches!(
+        db.rename_group(sql_group.id, "  "),
+        Err(DbError::EmptyGroupName)
+    ));
+    assert!(matches!(
+        db.rename_group(notes_group.id, "WORK SQL"),
+        Err(DbError::DuplicateGroupName)
+    ));
+    let renamed = db.rename_group(sql_group.id, "work sql").unwrap();
+    assert_eq!(renamed.name, "work sql");
+
+    // 分配条目并验证删除分组只清空 group_id，不删除条目。
+    let clip_id = db
+        .add_entry(
+            "TEXT",
+            "SELECT * FROM users;",
+            "h-sql",
+            Some("SELECT * FROM users;"),
+            None,
+        )
+        .unwrap();
+    let updated = db.set_entry_group(clip_id, Some(sql_group.id)).unwrap();
+    assert_eq!(updated.group_id, Some(sql_group.id));
+    assert_eq!(
+        db.get_by_id(clip_id).unwrap().unwrap().group_id,
+        Some(sql_group.id)
+    );
+
+    db.delete_group(sql_group.id).unwrap();
+    assert_eq!(db.list_groups().unwrap().len(), 1);
+    let intact = db
+        .get_by_id(clip_id)
+        .unwrap()
+        .expect("删除分组不应删除剪贴板条目");
+    assert_eq!(intact.group_id, None);
+    assert_eq!(intact.content, "SELECT * FROM users;");
+}
+
+#[test]
+fn group_filter_scopes_list_fts_pinyin_and_fuzzy_search() {
+    let (_dir, db) = temp_db();
+    let work = db.create_group("Work SQL").unwrap();
+    let other = db.create_group("Other").unwrap();
+
+    let id_work_sql = db
+        .add_entry(
+            "TEXT",
+            "welcome production database query",
+            "h-w1",
+            Some("welcome production database query"),
+            None,
+        )
+        .unwrap();
+    let id_work_cn = db
+        .add_entry(
+            "TEXT",
+            "北京研发周报模板",
+            "h-w2",
+            Some("北京研发周报模板"),
+            None,
+        )
+        .unwrap();
+    let id_other = db
+        .add_entry(
+            "TEXT",
+            "welcome other group snippet",
+            "h-o1",
+            Some("welcome other group snippet"),
+            None,
+        )
+        .unwrap();
+    let id_ungrouped = db
+        .add_entry(
+            "TEXT",
+            "welcome ungrouped snippet",
+            "h-u1",
+            Some("welcome ungrouped snippet"),
+            None,
+        )
+        .unwrap();
+
+    db.set_entry_group(id_work_sql, Some(work.id)).unwrap();
+    db.set_entry_group(id_work_cn, Some(work.id)).unwrap();
+    db.set_entry_group(id_other, Some(other.id)).unwrap();
+
+    // 1. 普通列表分页按分组过滤。
+    let work_list = db
+        .get_history(HistoryFilter::Group(work.id), None, 50, 0)
+        .unwrap();
+    let work_ids: Vec<i64> = work_list.iter().map(|e| e.id).collect();
+    assert_eq!(work_ids.len(), 2);
+    assert!(work_ids.contains(&id_work_sql));
+    assert!(work_ids.contains(&id_work_cn));
+    assert!(!work_ids.contains(&id_other));
+    assert!(!work_ids.contains(&id_ungrouped));
+
+    let work_summaries = db
+        .get_history_summaries(HistoryFilter::Group(work.id), None, 50, 0)
+        .unwrap();
+    assert_eq!(work_summaries.len(), 2);
+    assert!(work_summaries.iter().all(|e| e.group_id == Some(work.id)));
+
+    // 2. FTS5 trigram 搜索按分组过滤。
+    let fts_hits = db
+        .get_history(HistoryFilter::Group(work.id), Some("welcome"), 50, 0)
+        .unwrap();
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].id, id_work_sql);
+
+    // 3. 拼音搜索按分组过滤。
+    let pinyin_hits = db
+        .get_history(HistoryFilter::Group(work.id), Some("beijing"), 50, 0)
+        .unwrap();
+    assert_eq!(pinyin_hits.len(), 1);
+    assert_eq!(pinyin_hits[0].id, id_work_cn);
+    assert!(
+        db.get_history(HistoryFilter::Group(other.id), Some("beijing"), 50, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. 模糊兜底（容错拼写）按分组过滤，且在缓存已加载时响应 set_entry_group 与 delete_group。
+    let fuzzy_work = db
+        .fuzzy_search("welocme", HistoryFilter::Group(work.id), 10)
+        .unwrap();
+    assert_eq!(fuzzy_work.len(), 1);
+    assert_eq!(fuzzy_work[0].id, id_work_sql);
+
+    // 把 id_ungrouped 加入 work 后，模糊缓存应立即感知。
+    db.set_entry_group(id_ungrouped, Some(work.id)).unwrap();
+    let fuzzy_after_assign = db
+        .fuzzy_search("welocme", HistoryFilter::Group(work.id), 10)
+        .unwrap();
+    assert_eq!(fuzzy_after_assign.len(), 2);
+
+    // 删除 work 分组后，缓存中不再匹配该分组。
+    db.delete_group(work.id).unwrap();
+    let fuzzy_after_delete = db
+        .fuzzy_search("welocme", HistoryFilter::Group(work.id), 10)
+        .unwrap();
+    assert!(fuzzy_after_delete.is_empty());
+}
+
+#[test]
+fn retention_pruning_and_clear_non_favorites_protect_grouped_clips() {
+    let (_dir, db) = temp_db();
+    let store = ImageStore::from_db_path(db.path());
+    let group = db.create_group("Templates").unwrap();
+
+    let ungrouped_old = db
+        .add_entry(
+            "TEXT",
+            "old ungrouped",
+            "h-old-u",
+            Some("old ungrouped"),
+            None,
+        )
+        .unwrap();
+    let grouped_old = db
+        .add_entry("TEXT", "old grouped", "h-old-g", Some("old grouped"), None)
+        .unwrap();
+    db.set_entry_group(grouped_old, Some(group.id)).unwrap();
+
+    // 将两者都设为 60 天前。
+    db.conn
+        .execute(
+            "UPDATE clipboard_history SET timestamp = datetime('now', '-60 days') WHERE id IN (?1, ?2)",
+            rusqlite::params![ungrouped_old, grouped_old],
+        )
+        .unwrap();
+
+    // 1. 按天数清理（protect_favorites = true）保护已分组条目。
+    let age_report = db
+        .prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: 0,
+                max_age_days: 30,
+                max_image_storage_mb: 0,
+                protect_favorites: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(age_report.removed, 1);
+    assert!(db.get_by_id(ungrouped_old).unwrap().is_none());
+    assert!(db.get_by_id(grouped_old).unwrap().is_some());
+
+    // 2. 按条数上限清理（protect_favorites = true）保护已分组条目。
+    let u1 = db
+        .add_entry("TEXT", "u1", "h-u1", Some("u1"), None)
+        .unwrap();
+    let u2 = db
+        .add_entry("TEXT", "u2", "h-u2", Some("u2"), None)
+        .unwrap();
+    let count_report = db
+        .prune_history_with_policy(
+            &store,
+            RetentionPolicy {
+                max_entries: 1,
+                max_age_days: 0,
+                max_image_storage_mb: 0,
+                protect_favorites: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(count_report.removed, 1);
+    assert!(db.get_by_id(grouped_old).unwrap().is_some());
+    assert_eq!(
+        [u1, u2]
+            .iter()
+            .filter(|&&id| db.get_by_id(id).unwrap().is_some())
+            .count(),
+        1
+    );
+
+    // 3. clear_non_favorites 保护已分组条目，仅删除未收藏且未分组的条目。
+    let cleared = db.clear_non_favorites(&store).unwrap();
+    assert_eq!(cleared, 1);
+    assert!(db.get_by_id(grouped_old).unwrap().is_some());
+
+    // 4. ClearMode::AllIncludingFavorites 仍清空全部条目（含收藏与已分组）。
+    let cleared_all = db
+        .clear_history(&store, ClearMode::AllIncludingFavorites)
+        .unwrap();
+    assert_eq!(cleared_all, 1);
+    assert!(db.get_by_id(grouped_old).unwrap().is_none());
+}

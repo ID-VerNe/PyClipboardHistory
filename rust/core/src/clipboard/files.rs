@@ -34,6 +34,8 @@ pub struct FilesCapture {
     pub paths: Vec<String>,
     /// 该记录当前的收藏状态（重复内容可能早已被收藏）。
     pub is_favorite: bool,
+    /// 该记录当前所属的自定义分组 id（重复内容可能早已归属某分组）。
+    pub group_id: Option<i64>,
 }
 
 /// 路径存在性校验结果：区分仍存在的路径与已移动/删除的路径。

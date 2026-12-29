@@ -71,6 +71,8 @@ pub struct ImageCapture {
     pub height: u32,
     /// 该记录当前的收藏状态。
     pub is_favorite: bool,
+    /// 该记录当前所属的自定义分组 id（重复内容可能早已归属某分组）。
+    pub group_id: Option<i64>,
     /// 是否为重复内容（复用原记录）。
     pub duplicate: bool,
 }
@@ -86,6 +88,7 @@ impl ImageCapture {
             width,
             height,
             is_favorite: entry.is_favorite,
+            group_id: entry.group_id,
             duplicate,
         }
     }

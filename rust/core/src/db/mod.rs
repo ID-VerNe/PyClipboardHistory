@@ -14,7 +14,7 @@ mod models;
 mod tests;
 
 pub use error::DbError;
-pub use models::{HistoryEntry, HistoryEntrySummary, HistoryFilter};
+pub use models::{ClipGroup, HistoryEntry, HistoryEntrySummary, HistoryFilter};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -230,13 +230,20 @@ CREATE TABLE IF NOT EXISTS clipboard_history (
   line_count INTEGER,
   char_count INTEGER,
   html_content TEXT,
-  rtf_content TEXT
+  rtf_content TEXT,
+  group_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_history(content_hash);
 CREATE INDEX IF NOT EXISTS idx_timestamp_desc ON clipboard_history(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_favorite_ts ON clipboard_history(is_favorite, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_favorite_ts_id ON clipboard_history(is_favorite, timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_type_ts ON clipboard_history(data_type, timestamp DESC);
+CREATE TABLE IF NOT EXISTS clip_groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -290,10 +297,10 @@ const SEARCH_SUBQUERY: &str = r#"(
 )"#;
 
 /// 历史列表查询的公共 SELECT 列（富文本仅投影非空标志，不加载大字符串）。
-const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite, note, CASE WHEN html_content IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN rtf_content IS NOT NULL THEN 1 ELSE 0 END FROM clipboard_history";
+const SELECT_COLUMNS: &str = "SELECT id, timestamp, data_type, content, preview, thumbnail_path, is_favorite, note, CASE WHEN html_content IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN rtf_content IS NOT NULL THEN 1 ELSE 0 END, group_id FROM clipboard_history";
 
 /// 轻量级列表摘要投影列：对 TEXT 行跳过读取完整 `content` 及富文本正文。
-const SELECT_SUMMARY_COLUMNS: &str = "SELECT id, timestamp, data_type, preview, thumbnail_path, is_favorite, note, line_count, char_count, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, CASE WHEN data_type = 'FILES' THEN CASE WHEN instr(content, char(10)) > 0 THEN substr(content, 1, instr(content, char(10)) - 1) ELSE content END ELSE NULL END, CASE WHEN html_content IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN rtf_content IS NOT NULL THEN 1 ELSE 0 END FROM clipboard_history";
+const SELECT_SUMMARY_COLUMNS: &str = "SELECT id, timestamp, data_type, preview, thumbnail_path, is_favorite, note, line_count, char_count, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, CASE WHEN data_type = 'FILES' THEN CASE WHEN instr(content, char(10)) > 0 THEN substr(content, 1, instr(content, char(10)) - 1) ELSE content END ELSE NULL END, CASE WHEN html_content IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN rtf_content IS NOT NULL THEN 1 ELSE 0 END, group_id FROM clipboard_history";
 
 /// IMAGE 记录的路径对：`(content, thumbnail_path)`。
 pub type ImagePathPair = (Option<String>, Option<String>);
@@ -315,9 +322,11 @@ pub struct FuzzyCandidate {
     note: String,
     note_mask: u64,
     is_favorite: bool,
+    group_id: Option<i64>,
 }
 
 impl FuzzyCandidate {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: i64,
         is_text: bool,
@@ -326,6 +335,7 @@ impl FuzzyCandidate {
         pinyin: &str,
         note: &str,
         is_favorite: bool,
+        group_id: Option<i64>,
     ) -> Self {
         let content = normalize_candidate(content);
         let content_mask = char_mask(&content);
@@ -344,6 +354,7 @@ impl FuzzyCandidate {
             note,
             note_mask,
             is_favorite,
+            group_id,
         }
     }
 }
@@ -378,6 +389,7 @@ pub fn score_fuzzy_candidates(
             HistoryFilter::Text => candidate.is_text,
             HistoryFilter::Files => candidate.is_files,
             HistoryFilter::Favorites => candidate.is_favorite,
+            HistoryFilter::Group(group_id) => candidate.group_id == Some(group_id),
             HistoryFilter::Image => false,
         };
         if !filter_matches {
@@ -609,14 +621,18 @@ impl Db {
                 ))?;
             }
         }
-        // line_count / char_count 为文本摘要持久化统计列，不在 FTS 索引中。
-        for column in ["line_count", "char_count"] {
+        // line_count / char_count 为文本摘要持久化统计列，group_id 为自定义分组外键列，均不在 FTS 索引中。
+        for column in ["line_count", "char_count", "group_id"] {
             if !self.column_exists("clipboard_history", column)? {
                 self.conn.execute_batch(&format!(
                     "ALTER TABLE clipboard_history ADD COLUMN {column} INTEGER"
                 ))?;
             }
         }
+        // 索引需在 group_id 列确保存在后再创建，兼容老库原地升级。
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_group_ts ON clipboard_history(group_id, timestamp DESC);",
+        )?;
         Ok(())
     }
 
@@ -734,6 +750,9 @@ impl Db {
                     params.push(Value::Text(data_type.to_string()));
                 } else if filter.favorites_only() {
                     sql.push_str("is_favorite = 1 AND ");
+                } else if let Some(group_id) = filter.group_id() {
+                    sql.push_str("group_id = ? AND ");
+                    params.push(Value::Integer(group_id));
                 }
                 sql.push_str("id IN ");
                 sql.push_str(SEARCH_SUBQUERY);
@@ -750,6 +769,9 @@ impl Db {
                     params.push(Value::Text(data_type.to_string()));
                 } else if filter.favorites_only() {
                     sql.push_str(" WHERE is_favorite = 1");
+                } else if let Some(group_id) = filter.group_id() {
+                    sql.push_str(" WHERE group_id = ?");
+                    params.push(Value::Integer(group_id));
                 }
                 sql.push_str(" ORDER BY timestamp DESC LIMIT ? OFFSET ?");
                 sql
@@ -789,6 +811,9 @@ impl Db {
                     params.push(Value::Text(data_type.to_string()));
                 } else if filter.favorites_only() {
                     sql.push_str("is_favorite = 1 AND ");
+                } else if let Some(group_id) = filter.group_id() {
+                    sql.push_str("group_id = ? AND ");
+                    params.push(Value::Integer(group_id));
                 }
                 sql.push_str("id IN ");
                 sql.push_str(SEARCH_SUBQUERY);
@@ -805,6 +830,9 @@ impl Db {
                     params.push(Value::Text(data_type.to_string()));
                 } else if filter.favorites_only() {
                     sql.push_str(" WHERE is_favorite = 1");
+                } else if let Some(group_id) = filter.group_id() {
+                    sql.push_str(" WHERE group_id = ?");
+                    params.push(Value::Integer(group_id));
                 }
                 sql.push_str(" ORDER BY timestamp DESC LIMIT ? OFFSET ?");
                 sql
@@ -1052,7 +1080,7 @@ impl Db {
     /// 读取全部 TEXT / FILES 候选及带备注的其他类型候选并转小写，供模糊匹配复用。
     fn load_fuzzy_candidates(&self) -> Result<Vec<FuzzyCandidate>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, data_type, content, COALESCE(content_pinyin, ''), COALESCE(note, ''), is_favorite
+            "SELECT id, data_type, content, COALESCE(content_pinyin, ''), COALESCE(note, ''), is_favorite, group_id
              FROM clipboard_history
              WHERE data_type IN ('TEXT', 'FILES') OR (note IS NOT NULL AND note != '')
              ORDER BY timestamp DESC",
@@ -1074,6 +1102,7 @@ impl Db {
             };
             let note: String = row.get(4)?;
             let is_favorite: i64 = row.get(5)?;
+            let group_id: Option<i64> = row.get(6)?;
             Ok(FuzzyCandidate::new(
                 id,
                 is_text,
@@ -1082,6 +1111,7 @@ impl Db {
                 &pinyin,
                 &note,
                 is_favorite != 0,
+                group_id,
             ))
         })?;
         let mut candidates = Vec::new();
@@ -1114,6 +1144,7 @@ impl Db {
                 pinyin.unwrap_or_default(),
                 "",
                 false,
+                None,
             ),
         );
     }
@@ -1155,6 +1186,35 @@ impl Db {
             if let Some(pos) = candidates.iter().position(|candidate| candidate.id == id) {
                 if candidates[pos].is_favorite != is_favorite {
                     Arc::make_mut(candidates)[pos].is_favorite = is_favorite;
+                }
+            }
+        }
+    }
+
+    /// 缓存已加载时，同步条目的分组归属（影响自定义分组筛选下的模糊结果）。
+    fn cache_set_group(&self, id: i64, group_id: Option<i64>) {
+        let mut cache = self.fuzzy_cache.borrow_mut();
+        if let Some(candidates) = cache.as_mut() {
+            if let Some(pos) = candidates.iter().position(|candidate| candidate.id == id) {
+                if candidates[pos].group_id != group_id {
+                    Arc::make_mut(candidates)[pos].group_id = group_id;
+                }
+            }
+        }
+    }
+
+    /// 缓存已加载时，清空已删除分组的成员标记。
+    fn cache_clear_group(&self, group_id: i64) {
+        let mut cache = self.fuzzy_cache.borrow_mut();
+        if let Some(candidates) = cache.as_mut() {
+            if candidates
+                .iter()
+                .any(|candidate| candidate.group_id == Some(group_id))
+            {
+                for candidate in Arc::make_mut(candidates) {
+                    if candidate.group_id == Some(group_id) {
+                        candidate.group_id = None;
+                    }
                 }
             }
         }
@@ -1441,6 +1501,7 @@ impl Db {
             "SELECT id, data_type, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, thumbnail_path
              FROM clipboard_history
              WHERE is_favorite = 0
+               AND group_id IS NULL
                AND timestamp IS NOT NULL
                AND timestamp < datetime('now', ?1)
              ORDER BY timestamp DESC, id DESC"
@@ -1458,6 +1519,7 @@ impl Db {
             "SELECT id, data_type, CASE WHEN data_type = 'IMAGE' THEN content ELSE NULL END, thumbnail_path
              FROM clipboard_history
              WHERE is_favorite = 0
+               AND group_id IS NULL
              ORDER BY timestamp DESC, id DESC
              LIMIT -1 OFFSET ?1"
         } else {
@@ -1504,7 +1566,7 @@ impl Db {
         Ok(candidates)
     }
 
-    /// 按图片磁盘总字节数上限从最旧图片开始淘汰（受保护收藏图片不删除）；
+    /// 按图片磁盘总字节数上限从最旧图片开始淘汰（受保护收藏及已分组图片不删除）；
     /// 仅删除数据库行并把关联图片路径追加到 `pruned_images`。
     fn prune_image_storage_bytes_db_only(
         &self,
@@ -1517,7 +1579,7 @@ impl Db {
         let mut image_rows: Vec<(i64, String, Option<String>, bool, u64)> = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, content, thumbnail_path, is_favorite
+                "SELECT id, content, thumbnail_path, is_favorite, group_id
                  FROM clipboard_history
                  WHERE data_type = 'IMAGE'
                  ORDER BY timestamp ASC, id ASC",
@@ -1527,12 +1589,18 @@ impl Db {
                 let content: String = row.get(1)?;
                 let thumbnail_path: Option<String> = row.get(2)?;
                 let is_favorite: i64 = row.get(3)?;
-                Ok((id, content, thumbnail_path, is_favorite != 0))
+                let group_id: Option<i64> = row.get(4)?;
+                Ok((
+                    id,
+                    content,
+                    thumbnail_path,
+                    is_favorite != 0 || group_id.is_some(),
+                ))
             })?;
             for row in rows {
-                let (id, content, thumbnail_path, is_favorite) = row?;
+                let (id, content, thumbnail_path, is_protected) = row?;
                 let bytes = store.entry_files_size(Some(&content), thumbnail_path.as_deref());
-                image_rows.push((id, content, thumbnail_path, is_favorite, bytes));
+                image_rows.push((id, content, thumbnail_path, is_protected, bytes));
             }
         }
 
@@ -1544,11 +1612,11 @@ impl Db {
         }
 
         let mut to_delete: Vec<PruneCandidate> = Vec::new();
-        for (id, content, thumbnail_path, is_favorite, size) in image_rows {
+        for (id, content, thumbnail_path, is_protected, size) in image_rows {
             if total_bytes <= max_bytes {
                 break;
             }
-            if protect_favorites && is_favorite {
+            if protect_favorites && is_protected {
                 continue;
             }
             total_bytes = total_bytes.saturating_sub(size);
@@ -1611,7 +1679,7 @@ impl Db {
                 }
                 let age_modifier = format!("-{days} days");
                 let fav_clause = if protect_favorites {
-                    "AND is_favorite = 0"
+                    "AND is_favorite = 0 AND group_id IS NULL"
                 } else {
                     ""
                 };
@@ -1672,14 +1740,14 @@ impl Db {
         }
     }
 
-    /// 批量清空所有非收藏记录：保留收藏条目，先删图片原图与缩略图再删数据库行。
+    /// 批量清空所有非收藏且未分组记录：保留收藏与已分组条目，先删图片原图与缩略图再删数据库行。
     pub fn clear_non_favorites(&self, store: &ImageStore) -> Result<usize, DbError> {
         let mut image_rows: Vec<(String, Option<String>)> = Vec::new();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT content, thumbnail_path
                  FROM clipboard_history
-                 WHERE is_favorite = 0 AND data_type = 'IMAGE'",
+                 WHERE is_favorite = 0 AND group_id IS NULL AND data_type = 'IMAGE'",
             )?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             for row in rows {
@@ -1691,9 +1759,10 @@ impl Db {
             store.remove_entry_files(Some(content), thumbnail_path.as_deref());
         }
 
-        let removed = self
-            .conn
-            .execute("DELETE FROM clipboard_history WHERE is_favorite = 0", [])?;
+        let removed = self.conn.execute(
+            "DELETE FROM clipboard_history WHERE is_favorite = 0 AND group_id IS NULL",
+            [],
+        )?;
         if removed > 0 {
             self.invalidate_fuzzy_cache();
         }
@@ -1809,6 +1878,143 @@ impl Db {
         Ok(())
     }
 
+    /// 列出全部自定义分组（按 `sort_order ASC, id ASC` 排序）。
+    pub fn list_groups(&self) -> Result<Vec<ClipGroup>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, sort_order, COALESCE(created_at, '')
+             FROM clip_groups
+             ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ClipGroup {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                sort_order: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        let mut groups = Vec::new();
+        for row in rows {
+            groups.push(row?);
+        }
+        Ok(groups)
+    }
+
+    /// 新建自定义分组；拒绝空名与忽略大小写的重复名称。
+    pub fn create_group(&self, name: &str) -> Result<ClipGroup, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::EmptyGroupName);
+        }
+        let lowered = trimmed.to_lowercase();
+        let existing = self.list_groups()?;
+        if existing
+            .iter()
+            .any(|group| group.name.to_lowercase() == lowered)
+        {
+            return Err(DbError::DuplicateGroupName);
+        }
+        let next_order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM clip_groups",
+            [],
+            |row| row.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO clip_groups (name, sort_order) VALUES (?1, ?2)",
+            params![trimmed, next_order],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_group_by_id(id)?.ok_or(DbError::GroupNotFound(id))
+    }
+
+    /// 重命名自定义分组；拒绝空名与忽略大小写的重复名称。
+    pub fn rename_group(&self, id: i64, name: &str) -> Result<ClipGroup, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::EmptyGroupName);
+        }
+        let existing = self.list_groups()?;
+        if !existing.iter().any(|group| group.id == id) {
+            return Err(DbError::GroupNotFound(id));
+        }
+        let lowered = trimmed.to_lowercase();
+        if existing
+            .iter()
+            .any(|group| group.id != id && group.name.to_lowercase() == lowered)
+        {
+            return Err(DbError::DuplicateGroupName);
+        }
+        self.conn.execute(
+            "UPDATE clip_groups SET name = ?1 WHERE id = ?2",
+            params![trimmed, id],
+        )?;
+        self.get_group_by_id(id)?.ok_or(DbError::GroupNotFound(id))
+    }
+
+    /// 删除自定义分组，并将该分组下所有条目的 `group_id` 置空（保留条目本身）。
+    pub fn delete_group(&self, id: i64) -> Result<(), DbError> {
+        let deleted = {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE clipboard_history SET group_id = NULL WHERE group_id = ?1",
+                [id],
+            )?;
+            let count = tx.execute("DELETE FROM clip_groups WHERE id = ?1", [id])?;
+            tx.commit()?;
+            count
+        };
+        if deleted == 0 {
+            return Err(DbError::GroupNotFound(id));
+        }
+        self.cache_clear_group(id);
+        Ok(())
+    }
+
+    /// 设置或清空单条历史记录的自定义分组归属，并返回更新后的轻量摘要。
+    pub fn set_entry_group(
+        &self,
+        entry_id: i64,
+        group_id: Option<i64>,
+    ) -> Result<HistoryEntrySummary, DbError> {
+        if let Some(gid) = group_id {
+            if self.get_group_by_id(gid)?.is_none() {
+                return Err(DbError::GroupNotFound(gid));
+            }
+        }
+        let updated = self.conn.execute(
+            "UPDATE clipboard_history SET group_id = ?1 WHERE id = ?2",
+            params![group_id, entry_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::NotFound(entry_id));
+        }
+        self.cache_set_group(entry_id, group_id);
+        self.get_entry_summary_by_id(entry_id)?
+            .ok_or(DbError::NotFound(entry_id))
+    }
+
+    /// 按 id 查询单个自定义分组。
+    pub fn get_group_by_id(&self, id: i64) -> Result<Option<ClipGroup>, DbError> {
+        let group = self
+            .conn
+            .query_row(
+                "SELECT id, name, sort_order, COALESCE(created_at, '')
+                 FROM clip_groups
+                 WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(ClipGroup {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        sort_order: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(group)
+    }
+
     /// 删除记录（AFTER DELETE 触发器会同步删除 FTS 索引行）。
     pub fn delete_entry(&self, id: i64) -> Result<(), DbError> {
         self.conn
@@ -1901,6 +2107,7 @@ fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         preview: row.get(4)?,
         thumbnail_path: row.get(5)?,
         is_favorite: row.get::<_, i64>(6)? != 0,
+        group_id: row.get(10)?,
         note: row.get(7)?,
         has_rich_text: has_html || has_rtf,
         has_html,
@@ -1925,6 +2132,7 @@ fn map_entry_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntrySu
         preview: row.get(3)?,
         thumbnail_path: row.get(4)?,
         is_favorite: row.get::<_, i64>(5)? != 0,
+        group_id: row.get(13)?,
         note: row.get(6)?,
         line_count,
         char_count,

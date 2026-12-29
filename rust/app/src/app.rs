@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Stroke, Vec2, pos2};
 use pyclip_core::{
-    CaptureEvent, ClearMode, HistoryEntrySummary, PrivacyConfig, RetentionPolicy, StorageStats,
-    file_display_name, parse_file_paths, partition_existing_paths,
+    CaptureEvent, ClearMode, ClipGroup, HistoryEntrySummary, PrivacyConfig, RetentionPolicy,
+    StorageStats, file_display_name, parse_file_paths, partition_existing_paths,
 };
 
 use crate::debounce::{DEFAULT_DEBOUNCE, QueryDebounce};
@@ -103,8 +103,10 @@ struct ClipEditorState {
     data_type: String,
     content: String,
     note: String,
+    group_id: Option<i64>,
     initial_content: String,
     initial_note: String,
+    initial_group_id: Option<i64>,
     confirm_discard: bool,
     thumbnail_path: Option<String>,
     files_summary: Option<FilesRowSummary>,
@@ -117,8 +119,29 @@ impl ClipEditorState {
     fn is_dirty(&self) -> bool {
         let content_dirty = self.data_type == "TEXT" && self.content != self.initial_content;
         let note_dirty = self.note != self.initial_note;
-        content_dirty || note_dirty
+        let group_dirty = self.group_id != self.initial_group_id;
+        content_dirty || note_dirty || group_dirty
     }
+}
+
+/// 分组栏内联管理模式（留在主弹窗内，避免系统模态对话框抢焦点触发自动隐藏）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupInlineMode {
+    Create {
+        name: String,
+        error: Option<String>,
+        pending_focus: bool,
+    },
+    Rename {
+        id: i64,
+        name: String,
+        error: Option<String>,
+        pending_focus: bool,
+    },
+    DeleteConfirm {
+        id: i64,
+        name: String,
+    },
 }
 
 /// 应用内编辑浮层上的按钮操作（绘制结束后统一处理）。
@@ -292,6 +315,12 @@ pub struct PyClipApp {
     restore_generation: Arc<AtomicU64>,
     db_open_error: Option<String>,
     list: ListState,
+    /// 自定义分组列表（按 `sort_order ASC, id ASC` 排序）。
+    groups: Vec<ClipGroup>,
+    /// 分组栏内联创建/重命名/删除确认状态。
+    group_inline_mode: Option<GroupInlineMode>,
+    /// 后台正在执行分组创建/重命名/删除，防止重复提交。
+    group_busy: bool,
     /// 搜索框实时文本；防抖后才写入 `list.query`。
     query: String,
     debounce: QueryDebounce,
@@ -428,6 +457,9 @@ impl PyClipApp {
             restore_generation: Arc::new(AtomicU64::new(0)),
             db_open_error: None,
             list: ListState::new(),
+            groups: Vec::new(),
+            group_inline_mode: None,
+            group_busy: false,
             query: String::new(),
             debounce: QueryDebounce::new(DEFAULT_DEBOUNCE),
             ime_composing: false,
@@ -559,9 +591,13 @@ impl PyClipApp {
                 self.privacy_error = None;
                 self.session = Some(session);
                 self.list = ListState::new();
+                self.groups.clear();
+                self.group_inline_mode = None;
+                self.group_busy = false;
                 self.query.clear();
                 self.debounce.reset();
                 self.reload_first(true);
+                self.request_groups();
                 self.request_retention_state();
                 self.restore_saved_hotkey();
             }
@@ -847,6 +883,93 @@ impl PyClipApp {
                     }
                 }
             }
+            AppEvent::GroupsLoaded { result } => match result {
+                Ok(groups) => {
+                    self.groups = groups;
+                    if let Some(active_id) = self.list.filter.group_id() {
+                        if !self.groups.iter().any(|group| group.id == active_id) {
+                            self.list.filter = Filter::All;
+                            self.reload_first(false);
+                        }
+                    }
+                }
+                Err(message) => {
+                    eprintln!("[group] 加载自定义分组失败: {message}");
+                }
+            },
+            AppEvent::GroupCreated { result } => {
+                self.group_busy = false;
+                match result {
+                    Ok(group) => {
+                        let name = group.name.clone();
+                        self.groups.push(group);
+                        self.group_inline_mode = None;
+                        self.set_info_notice(format!("已创建分组「{name}」"));
+                    }
+                    Err(message) => {
+                        if let Some(GroupInlineMode::Create { error, .. }) =
+                            self.group_inline_mode.as_mut()
+                        {
+                            *error = Some(message);
+                        } else {
+                            self.set_notice(format!("创建分组失败：{message}"));
+                        }
+                    }
+                }
+            }
+            AppEvent::GroupRenamed { id, result } => {
+                self.group_busy = false;
+                match result {
+                    Ok(group) => {
+                        let name = group.name.clone();
+                        if let Some(slot) = self.groups.iter_mut().find(|g| g.id == id) {
+                            *slot = group;
+                        }
+                        self.group_inline_mode = None;
+                        self.set_info_notice(format!("分组已重命名为「{name}」"));
+                    }
+                    Err(message) => {
+                        if let Some(GroupInlineMode::Rename {
+                            id: target_id,
+                            error,
+                            ..
+                        }) = self.group_inline_mode.as_mut()
+                            && *target_id == id
+                        {
+                            *error = Some(message);
+                        } else {
+                            self.set_notice(format!("重命名分组失败：{message}"));
+                        }
+                    }
+                }
+            }
+            AppEvent::GroupDeleted { id, result } => {
+                self.group_busy = false;
+                match result {
+                    Ok(()) => {
+                        self.groups.retain(|group| group.id != id);
+                        self.group_inline_mode = None;
+                        let was_active = self.list.clear_group(id);
+                        if was_active {
+                            self.reload_first(true);
+                        }
+                        self.set_info_notice("已删除分组（组内条目已保留）");
+                    }
+                    Err(message) => {
+                        self.group_inline_mode = None;
+                        self.set_notice(format!("删除分组失败：{message}"));
+                    }
+                }
+            }
+            AppEvent::EntryGroupUpdated { id, result } => match result {
+                Ok(summary) => {
+                    self.list.set_entry_group(id, summary.group_id);
+                }
+                Err(message) => {
+                    self.set_notice(format!("更新分组失败：{message}"));
+                    self.reload_first(false);
+                }
+            },
             AppEvent::Captured(event) => {
                 let (id, kind) = match &event {
                     CaptureEvent::Text(capture) => (capture.id, "文本"),
@@ -908,6 +1031,7 @@ impl PyClipApp {
         self.pending_focus = true;
         self.notice = None;
         self.editor = None;
+        self.group_inline_mode = None;
         self.clear_confirm_open = std::mem::take(&mut self.pending_clear_confirm);
         self.clear_confirm_all_armed = false;
         self.settings_open = std::mem::take(&mut self.pending_settings_open);
@@ -980,8 +1104,10 @@ impl PyClipApp {
             data_type: entry.data_type,
             initial_content: content.clone(),
             initial_note: note.clone(),
+            initial_group_id: entry.group_id,
             content,
             note,
+            group_id: entry.group_id,
             confirm_discard: false,
             thumbnail_path,
             files_summary,
@@ -1023,16 +1149,30 @@ impl PyClipApp {
         let content = is_text.then(|| editor.content.clone());
         let trimmed_note = editor.note.trim();
         let note = (!trimmed_note.is_empty()).then(|| trimmed_note.to_owned());
+        let group_changed = editor.group_id != editor.initial_group_id;
+        let target_group_id = editor.group_id;
         editor.validation_error = None;
         editor.saving = true;
 
         let result = match self.session.as_ref() {
-            Some(session) => session.send(DbRequest::UpdateEntry {
-                id,
-                content,
-                note,
-                copy_after_save,
-            }),
+            Some(session) => {
+                let group_res = if group_changed {
+                    session.send(DbRequest::SetEntryGroup {
+                        id,
+                        group_id: target_group_id,
+                    })
+                } else {
+                    Ok(())
+                };
+                group_res.and_then(|()| {
+                    session.send(DbRequest::UpdateEntry {
+                        id,
+                        content,
+                        note,
+                        copy_after_save,
+                    })
+                })
+            }
             None => Err("数据库尚未打开".to_owned()),
         };
         if let Err(err) = result {
@@ -1041,6 +1181,133 @@ impl PyClipApp {
                 editor.validation_error = Some(format!("保存失败：{err}"));
             }
         }
+    }
+
+    /// 异步请求最新的自定义分组列表。
+    fn request_groups(&self) {
+        if let Some(session) = self.session.as_ref() {
+            let _ = session.send(DbRequest::LoadGroups);
+        }
+    }
+
+    /// 打开内联新建分组输入框。
+    fn open_create_group_inline(&mut self) {
+        self.clear_confirm_open = false;
+        self.pending_clear_confirm = false;
+        self.clear_confirm_all_armed = false;
+        self.group_inline_mode = Some(GroupInlineMode::Create {
+            name: String::new(),
+            error: None,
+            pending_focus: true,
+        });
+    }
+
+    /// 打开内联重命名分组输入框。
+    fn open_rename_group_inline(&mut self, id: i64, current_name: String) {
+        self.clear_confirm_open = false;
+        self.pending_clear_confirm = false;
+        self.clear_confirm_all_armed = false;
+        self.group_inline_mode = Some(GroupInlineMode::Rename {
+            id,
+            name: current_name,
+            error: None,
+            pending_focus: true,
+        });
+    }
+
+    /// 打开内联删除分组确认条。
+    fn open_delete_group_confirm(&mut self, id: i64, name: String) {
+        self.clear_confirm_open = false;
+        self.pending_clear_confirm = false;
+        self.clear_confirm_all_armed = false;
+        self.group_inline_mode = Some(GroupInlineMode::DeleteConfirm { id, name });
+    }
+
+    /// 提交内联新建分组请求。
+    fn submit_create_group(&mut self) {
+        if self.group_busy {
+            return;
+        }
+        let Some(GroupInlineMode::Create { name, error, .. }) = self.group_inline_mode.as_mut()
+        else {
+            return;
+        };
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            *error = Some("分组名称不能为空".to_owned());
+            return;
+        }
+        *error = None;
+        self.group_busy = true;
+        let result = match self.session.as_ref() {
+            Some(session) => session.send(DbRequest::CreateGroup { name: trimmed }),
+            None => Err("数据库尚未打开".to_owned()),
+        };
+        if let Err(err) = result {
+            self.group_busy = false;
+            if let Some(GroupInlineMode::Create { error, .. }) = self.group_inline_mode.as_mut() {
+                *error = Some(err);
+            }
+        }
+    }
+
+    /// 提交内联重命名分组请求。
+    fn submit_rename_group(&mut self) {
+        if self.group_busy {
+            return;
+        }
+        let Some(GroupInlineMode::Rename {
+            id, name, error, ..
+        }) = self.group_inline_mode.as_mut()
+        else {
+            return;
+        };
+        let target_id = *id;
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            *error = Some("分组名称不能为空".to_owned());
+            return;
+        }
+        *error = None;
+        self.group_busy = true;
+        let result = match self.session.as_ref() {
+            Some(session) => session.send(DbRequest::RenameGroup {
+                id: target_id,
+                name: trimmed,
+            }),
+            None => Err("数据库尚未打开".to_owned()),
+        };
+        if let Err(err) = result {
+            self.group_busy = false;
+            if let Some(GroupInlineMode::Rename { error, .. }) = self.group_inline_mode.as_mut() {
+                *error = Some(err);
+            }
+        }
+    }
+
+    /// 提交删除分组请求。
+    fn submit_delete_group(&mut self, id: i64) {
+        if self.group_busy {
+            return;
+        }
+        self.group_busy = true;
+        let result = match self.session.as_ref() {
+            Some(session) => session.send(DbRequest::DeleteGroup { id }),
+            None => Err("数据库尚未打开".to_owned()),
+        };
+        if let Err(err) = result {
+            self.group_busy = false;
+            self.group_inline_mode = None;
+            self.set_notice(format!("删除分组失败：{err}"));
+        }
+    }
+
+    /// 当前是否正在内联输入分组名称（创建或重命名）。
+    fn is_group_text_input_active(&self) -> bool {
+        matches!(
+            self.group_inline_mode,
+            Some(GroupInlineMode::Create { .. } | GroupInlineMode::Rename { .. })
+        )
     }
 
     /// 异步请求最新的保留策略与存储占用统计。
@@ -1722,9 +1989,12 @@ impl PyClipApp {
         self.was_focused = focused;
     }
 
-    /// 当前是否允许失焦自动隐藏（编辑浮层、设置页打开或 OLE 拖拽进行中时保持窗口可见）。
+    /// 当前是否允许失焦自动隐藏（编辑浮层、设置页、内联分组操作打开或 OLE 拖拽进行中时保持窗口可见）。
     fn can_auto_hide(&self) -> bool {
-        self.editor.is_none() && !self.settings_open && !self.drag_active
+        self.editor.is_none()
+            && !self.settings_open
+            && !self.drag_active
+            && self.group_inline_mode.is_none()
     }
 
     /// 当前列表是否尚未反映最新搜索输入（防抖待触发、首屏查询中或搜索框与已生效查询不一致）。
@@ -1786,7 +2056,10 @@ impl PyClipApp {
 
         let escape_pressed =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if escape_pressed && self.clear_confirm_open {
+        if escape_pressed && self.group_inline_mode.is_some() {
+            self.group_inline_mode = None;
+            return;
+        } else if escape_pressed && self.clear_confirm_open {
             self.clear_confirm_open = false;
             self.pending_clear_confirm = false;
             self.clear_confirm_all_armed = false;
@@ -1802,6 +2075,18 @@ impl PyClipApp {
 
         if self.settings_open {
             // 设置页包含多个数值输入框，期间不拦截列表导航与快捷回贴按键。
+            return;
+        }
+        // Ctrl+N 打开内联新建分组输入框；IME 组合态、快捷键录制与设置页期间不触发。
+        if !ime_busy
+            && !self.recording_hotkey
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::N))
+        {
+            self.open_create_group_inline();
+            return;
+        }
+        if self.is_group_text_input_active() {
+            // 正在内联输入分组名时，屏蔽列表导航与快捷回贴按键以免误触发。
             return;
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
@@ -1997,6 +2282,18 @@ impl PyClipApp {
             }
             RowAction::EditNote(id) => {
                 self.open_editor(id, EditorFocusTarget::Note);
+            }
+            RowAction::SetGroup(id, group_id) => {
+                // 乐观更新本地列表，后台落盘后由 AppEvent::EntryGroupUpdated 对齐。
+                self.list.set_entry_group(id, group_id);
+                let result = match self.session.as_ref() {
+                    Some(session) => session.send(DbRequest::SetEntryGroup { id, group_id }),
+                    None => Err("数据库尚未打开".to_owned()),
+                };
+                if let Err(err) = result {
+                    self.set_notice(format!("更新分组失败：{err}"));
+                    self.reload_first(false);
+                }
             }
             RowAction::Delete(id) => {
                 self.schedule_delete(ctx, id);
@@ -2843,6 +3140,366 @@ impl PyClipApp {
         });
     }
 
+    /// 渲染筛选栏下方的横向可滚动自定义分组栏及内联创建/重命名/删除确认条。
+    fn render_group_bar(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let active_group = self
+            .list
+            .filter
+            .group_id()
+            .and_then(|gid| self.groups.iter().find(|g| g.id == gid).cloned());
+
+        let mut select_filter: Option<Filter> = None;
+        let mut start_create = false;
+        let mut start_rename: Option<(i64, String)> = None;
+        let mut start_delete: Option<(i64, String)> = None;
+
+        ui.horizontal(|ui| {
+            let right_reserve = if active_group.is_some() { 104.0 } else { 32.0 };
+            let scroll_width = (ui.available_width() - right_reserve).max(120.0);
+
+            egui::ScrollArea::horizontal()
+                .id_salt("group-bar-scroll")
+                .max_width(scroll_width)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.groups.is_empty() {
+                            ui.label(
+                                RichText::new("分组：点 + 或 Ctrl+N 新建")
+                                    .size(11.0)
+                                    .color(palette.muted),
+                            );
+                        } else {
+                            for group in &self.groups {
+                                let selected = self.list.filter == Filter::Group(group.id);
+                                let (fill, text_color, border) = if selected {
+                                    (palette.accent_fill, palette.on_accent, palette.accent_fill)
+                                } else {
+                                    (palette.card, palette.muted, palette.border)
+                                };
+                                let label = truncate_chars(&group.name, 12);
+                                let resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(11.5).color(text_color),
+                                        )
+                                        .fill(fill)
+                                        .stroke(Stroke::new(1.0, border))
+                                        .corner_radius(12.0)
+                                        .min_size(Vec2::new(0.0, 24.0)),
+                                    )
+                                    .on_hover_text(format!("{}（右键可重命名或删除）", group.name));
+                                paint_focus_ring(ui, &resp, 12.0, palette);
+                                if resp.clicked() {
+                                    if selected {
+                                        select_filter = Some(Filter::All);
+                                    } else {
+                                        select_filter = Some(Filter::Group(group.id));
+                                    }
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("重命名分组").clicked() {
+                                        start_rename = Some((group.id, group.name.clone()));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button(
+                                            RichText::new("删除分组").color(palette.danger_text),
+                                        )
+                                        .clicked()
+                                    {
+                                        start_delete = Some((group.id, group.name.clone()));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+                    });
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let creating =
+                    matches!(self.group_inline_mode, Some(GroupInlineMode::Create { .. }));
+                let (plus_fill, plus_text, plus_border) = if creating {
+                    (palette.accent_fill, palette.on_accent, palette.accent_fill)
+                } else {
+                    (palette.card, palette.text, palette.border)
+                };
+                let plus_resp = ui
+                    .add(
+                        egui::Button::new(RichText::new("+").size(13.0).strong().color(plus_text))
+                            .fill(plus_fill)
+                            .stroke(Stroke::new(1.0, plus_border))
+                            .corner_radius(12.0)
+                            .min_size(Vec2::new(24.0, 24.0)),
+                    )
+                    .on_hover_text("新建分组 (Ctrl+N)");
+                paint_focus_ring(ui, &plus_resp, 12.0, palette);
+                if plus_resp.clicked() {
+                    start_create = true;
+                }
+
+                if let Some(group) = &active_group {
+                    let del_resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("删").size(11.0).color(palette.danger_text),
+                            )
+                            .fill(palette.card)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(10.0)
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .on_hover_text(format!("删除分组「{}」", group.name));
+                    paint_focus_ring(ui, &del_resp, 10.0, palette);
+                    if del_resp.clicked() {
+                        start_delete = Some((group.id, group.name.clone()));
+                    }
+                    let ren_resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("改名").size(11.0).color(palette.muted),
+                            )
+                            .fill(palette.card)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(10.0)
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .on_hover_text(format!("重命名分组「{}」", group.name));
+                    paint_focus_ring(ui, &ren_resp, 10.0, palette);
+                    if ren_resp.clicked() {
+                        start_rename = Some((group.id, group.name.clone()));
+                    }
+                }
+            });
+        });
+
+        if let Some(next_filter) = select_filter {
+            if self.list.filter != next_filter {
+                self.list.filter = next_filter;
+                self.reload_first(false);
+            }
+        }
+        if start_create {
+            if matches!(self.group_inline_mode, Some(GroupInlineMode::Create { .. })) {
+                self.group_inline_mode = None;
+            } else {
+                self.open_create_group_inline();
+            }
+        } else if let Some((id, name)) = start_rename {
+            self.open_rename_group_inline(id, name);
+        } else if let Some((id, name)) = start_delete {
+            self.open_delete_group_confirm(id, name);
+        }
+
+        // 内联新建/重命名/删除确认条（留在主弹窗内）。
+        enum InlineAction {
+            SubmitCreate,
+            SubmitRename,
+            ConfirmDelete(i64),
+            Cancel,
+        }
+        let mut inline_action = None;
+
+        if let Some(mode) = self.group_inline_mode.as_mut() {
+            ui.add_space(6.0);
+            match mode {
+                GroupInlineMode::Create {
+                    name,
+                    error,
+                    pending_focus,
+                } => {
+                    egui::Frame::NONE
+                        .fill(palette.card)
+                        .stroke(Stroke::new(1.0, palette.accent_fill))
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let input_width = (ui.available_width() - 104.0).max(120.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(name)
+                                        .id_salt("group-create-input")
+                                        .desired_width(input_width)
+                                        .hint_text("输入分组名称…")
+                                        .font(FontId::proportional(12.0))
+                                        .text_color(palette.text)
+                                        .frame(
+                                            egui::Frame::NONE
+                                                .fill(palette.field)
+                                                .stroke(Stroke::new(1.0, palette.border))
+                                                .corner_radius(6.0)
+                                                .inner_margin(Margin::symmetric(6, 4)),
+                                        ),
+                                );
+                                paint_focus_ring(ui, &resp, 6.0, palette);
+                                if resp.changed() {
+                                    *error = None;
+                                }
+                                if *pending_focus {
+                                    resp.request_focus();
+                                    *pending_focus = false;
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    inline_action = Some(InlineAction::SubmitCreate);
+                                }
+                                let create_btn = ui.add_enabled(
+                                    !self.group_busy,
+                                    egui::Button::new(
+                                        RichText::new("创建").size(11.5).color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent_fill)
+                                    .corner_radius(6.0),
+                                );
+                                paint_focus_ring(ui, &create_btn, 6.0, palette);
+                                if create_btn.clicked() {
+                                    inline_action = Some(InlineAction::SubmitCreate);
+                                }
+                                if action_button(ui, "取消", palette, palette.muted).clicked() {
+                                    inline_action = Some(InlineAction::Cancel);
+                                }
+                            });
+                            if let Some(err) = error {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(err.as_str())
+                                        .size(11.0)
+                                        .color(palette.danger_text),
+                                );
+                            }
+                        });
+                }
+                GroupInlineMode::Rename {
+                    name,
+                    error,
+                    pending_focus,
+                    ..
+                } => {
+                    egui::Frame::NONE
+                        .fill(palette.card)
+                        .stroke(Stroke::new(1.0, palette.accent_fill))
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let input_width = (ui.available_width() - 104.0).max(120.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(name)
+                                        .id_salt("group-rename-input")
+                                        .desired_width(input_width)
+                                        .hint_text("输入新的分组名称…")
+                                        .font(FontId::proportional(12.0))
+                                        .text_color(palette.text)
+                                        .frame(
+                                            egui::Frame::NONE
+                                                .fill(palette.field)
+                                                .stroke(Stroke::new(1.0, palette.border))
+                                                .corner_radius(6.0)
+                                                .inner_margin(Margin::symmetric(6, 4)),
+                                        ),
+                                );
+                                paint_focus_ring(ui, &resp, 6.0, palette);
+                                if resp.changed() {
+                                    *error = None;
+                                }
+                                if *pending_focus {
+                                    resp.request_focus();
+                                    *pending_focus = false;
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    inline_action = Some(InlineAction::SubmitRename);
+                                }
+                                let save_btn = ui.add_enabled(
+                                    !self.group_busy,
+                                    egui::Button::new(
+                                        RichText::new("保存").size(11.5).color(palette.on_accent),
+                                    )
+                                    .fill(palette.accent_fill)
+                                    .corner_radius(6.0),
+                                );
+                                paint_focus_ring(ui, &save_btn, 6.0, palette);
+                                if save_btn.clicked() {
+                                    inline_action = Some(InlineAction::SubmitRename);
+                                }
+                                if action_button(ui, "取消", palette, palette.muted).clicked() {
+                                    inline_action = Some(InlineAction::Cancel);
+                                }
+                            });
+                            if let Some(err) = error {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(err.as_str())
+                                        .size(11.0)
+                                        .color(palette.danger_text),
+                                );
+                            }
+                        });
+                }
+                GroupInlineMode::DeleteConfirm { id, name } => {
+                    let group_id = *id;
+                    let group_name = name.clone();
+                    egui::Frame::NONE
+                        .fill(palette.warning_bg)
+                        .stroke(Stroke::new(1.0, palette.danger_text))
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "删除分组「{group_name}」？组内条目将保留在全部历史中。"
+                                ))
+                                .size(11.5)
+                                .color(palette.warning_text),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let confirm_btn = ui.add_enabled(
+                                            !self.group_busy,
+                                            egui::Button::new(
+                                                RichText::new("确认删除")
+                                                    .size(11.5)
+                                                    .color(palette.on_danger),
+                                            )
+                                            .fill(palette.danger_fill)
+                                            .corner_radius(6.0),
+                                        );
+                                        paint_focus_ring(ui, &confirm_btn, 6.0, palette);
+                                        if confirm_btn.clicked() {
+                                            inline_action =
+                                                Some(InlineAction::ConfirmDelete(group_id));
+                                        }
+                                        if action_button(ui, "取消", palette, palette.muted)
+                                            .clicked()
+                                        {
+                                            inline_action = Some(InlineAction::Cancel);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            }
+        }
+
+        match inline_action {
+            Some(InlineAction::SubmitCreate) => self.submit_create_group(),
+            Some(InlineAction::SubmitRename) => self.submit_rename_group(),
+            Some(InlineAction::ConfirmDelete(id)) => self.submit_delete_group(id),
+            Some(InlineAction::Cancel) => self.group_inline_mode = None,
+            None => {}
+        }
+    }
+
     fn render_clear_confirm(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         if !self.clear_confirm_open {
             return;
@@ -3394,6 +4051,7 @@ impl PyClipApp {
 
         let scroll_output = {
             let entries = &self.list.entries;
+            let groups = &self.groups;
             let mut thumbnails = self.thumbnails.as_mut();
             let drag_attempted_origin = &mut self.drag_attempted_origin;
             scroll.show_rows(ui, ROW_HEIGHT, total, |ui, range| {
@@ -3404,6 +4062,7 @@ impl PyClipApp {
                             ui,
                             palette,
                             entry,
+                            groups,
                             index,
                             selected_index == Some(index),
                             &formatter,
@@ -3452,7 +4111,13 @@ impl PyClipApp {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        let action = render_clip_editor_overlay(ctx, palette, editor, self.thumbnails.as_mut());
+        let action = render_clip_editor_overlay(
+            ctx,
+            palette,
+            editor,
+            &self.groups,
+            self.thumbnails.as_mut(),
+        );
         match action {
             Some(EditorOverlayAction::Save) => self.submit_editor_save(false),
             Some(EditorOverlayAction::SaveAndCopy) => self.submit_editor_save(true),
@@ -3757,6 +4422,8 @@ impl eframe::App for PyClipApp {
                             self.render_search(ui, &palette, &ctx);
                             ui.add_space(8.0);
                             self.render_filters(ui, &palette);
+                            ui.add_space(6.0);
+                            self.render_group_bar(ui, &palette);
                             ui.add_space(8.0);
                             self.render_body(ui, &palette, &ctx);
                         }
@@ -3785,6 +4452,7 @@ fn render_row(
     ui: &mut egui::Ui,
     palette: &Palette,
     entry: &HistoryEntrySummary,
+    groups: &[ClipGroup],
     index: usize,
     selected: bool,
     formatter: &TimestampFormatter,
@@ -3997,6 +4665,51 @@ fn render_row(
                     if edit.clicked() {
                         actions.push(RowAction::Edit(entry.id));
                     }
+                    let group_btn_color = if entry.group_id.is_some() {
+                        palette.accent_text
+                    } else {
+                        palette.muted
+                    };
+                    let group_btn = action_button(ui, "分组", palette, group_btn_color)
+                        .on_hover_text("设置所属分组");
+                    if press_origin.is_some_and(|pos| group_btn.rect.contains(pos)) {
+                        button_hit = true;
+                    }
+                    egui::Popup::menu(&group_btn)
+                        .id(ui.make_persistent_id(("row-group-menu", entry.id)))
+                        .show(|ui| {
+                            ui.set_min_width(120.0);
+                            let none_label = if entry.group_id.is_none() {
+                                "✓ 未分组"
+                            } else {
+                                "未分组"
+                            };
+                            if ui.button(none_label).clicked() && entry.group_id.is_some() {
+                                actions.push(RowAction::SetGroup(entry.id, None));
+                                ui.close();
+                            }
+                            if groups.is_empty() {
+                                ui.label(
+                                    RichText::new("暂无分组（Ctrl+N 新建）")
+                                        .size(11.0)
+                                        .color(palette.muted),
+                                );
+                            } else {
+                                ui.separator();
+                                for group in groups {
+                                    let assigned = entry.group_id == Some(group.id);
+                                    let label = if assigned {
+                                        format!("✓ {}", group.name)
+                                    } else {
+                                        group.name.clone()
+                                    };
+                                    if ui.button(label).clicked() && !assigned {
+                                        actions.push(RowAction::SetGroup(entry.id, Some(group.id)));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
                     if entry.has_rich_text {
                         let plain_btn = action_button(ui, "纯文本", palette, palette.muted)
                             .on_hover_text(
@@ -4030,6 +4743,10 @@ fn render_row(
                 .as_deref()
                 .map(str::trim)
                 .filter(|note| !note.is_empty());
+            let group_badge = entry
+                .group_id
+                .and_then(|gid| groups.iter().find(|group| group.id == gid))
+                .map(|group| group.name.as_str());
             if files_summary.is_some()
                 && hovered
                 && (entry.first_file_path.is_some()
@@ -4038,6 +4755,23 @@ fn render_row(
                 needs_text_preview = true;
             }
             ui.horizontal(|ui| {
+                if let Some(group_name) = group_badge {
+                    let badge = egui::Frame::NONE
+                        .fill(palette.badge_bg)
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("组 {}", truncate_chars(group_name, 8)))
+                                        .size(10.5)
+                                        .color(palette.favorite),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    badge.response.on_hover_text(format!("分组：{group_name}"));
+                }
                 if let Some(note) = note_badge {
                     let badge = egui::Frame::NONE
                         .fill(palette.badge_bg)
@@ -4254,6 +4988,7 @@ fn render_clip_editor_overlay(
     ctx: &egui::Context,
     palette: &Palette,
     editor: &mut ClipEditorState,
+    groups: &[ClipGroup],
     thumbnails: Option<&mut ThumbnailCache>,
 ) -> Option<EditorOverlayAction> {
     let screen = ctx.content_rect();
@@ -4452,6 +5187,56 @@ fn render_clip_editor_overlay(
                         note_response.request_focus();
                         editor.pending_focus = None;
                     }
+
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("所属分组").size(11.5).color(palette.muted));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let none_selected = editor.group_id.is_none();
+                        let (fill, text_color, border) = if none_selected {
+                            (palette.accent_fill, palette.on_accent, palette.accent_fill)
+                        } else {
+                            (palette.field, palette.muted, palette.border)
+                        };
+                        let none_resp = ui.add(
+                            egui::Button::new(RichText::new("未分组").size(11.5).color(text_color))
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(10.0)
+                                .min_size(Vec2::new(0.0, 24.0)),
+                        );
+                        paint_focus_ring(ui, &none_resp, 10.0, palette);
+                        if none_resp.clicked() && editor.group_id.is_some() {
+                            editor.group_id = None;
+                            editor.confirm_discard = false;
+                        }
+                        for group in groups {
+                            let selected = editor.group_id == Some(group.id);
+                            let (fill, text_color, border) = if selected {
+                                (palette.accent_fill, palette.on_accent, palette.accent_fill)
+                            } else {
+                                (palette.field, palette.muted, palette.border)
+                            };
+                            let group_resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(truncate_chars(&group.name, 14))
+                                            .size(11.5)
+                                            .color(text_color),
+                                    )
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0, border))
+                                    .corner_radius(10.0)
+                                    .min_size(Vec2::new(0.0, 24.0)),
+                                )
+                                .on_hover_text(&group.name);
+                            paint_focus_ring(ui, &group_resp, 10.0, palette);
+                            if group_resp.clicked() && !selected {
+                                editor.group_id = Some(group.id);
+                                editor.confirm_discard = false;
+                            }
+                        }
+                    });
 
                     if let Some(error) = &editor.validation_error {
                         ui.add_space(8.0);
@@ -4770,6 +5555,10 @@ fn empty_message(filter: Filter, query: &str) -> (&'static str, &'static str) {
             "在资源管理器中复制文件或文件夹后，这里会自动出现记录。",
         ),
         Filter::Favorites => ("暂无收藏", "点击条目上的星标即可收藏。"),
+        Filter::Group(_) => (
+            "该分组暂无记录",
+            "在条目上点击「分组」或按 F2 将剪贴板内容归入此分组。",
+        ),
     }
 }
 
@@ -5991,6 +6780,15 @@ mod tests {
         entry: &HistoryEntrySummary,
         point: impl Fn(Rect) -> Pos2,
     ) -> (Rect, Vec<RowAction>) {
+        let (rect, actions, _) = click_row_detailed(entry, &[], point);
+        (rect, actions)
+    }
+
+    fn click_row_detailed(
+        entry: &HistoryEntrySummary,
+        groups: &[pyclip_core::ClipGroup],
+        point: impl Fn(Rect) -> Pos2,
+    ) -> (Rect, Vec<RowAction>, bool) {
         let palette = Palette::for_mode(ThemeMode::Dark);
         let formatter = TimestampFormatter::now();
         let ctx = egui::Context::default();
@@ -6017,6 +6815,7 @@ mod tests {
                                     ui,
                                     &palette,
                                     entry,
+                                    groups,
                                     0,
                                     false,
                                     &formatter,
@@ -6061,7 +6860,8 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]));
         let triggered = actions.borrow().clone();
-        (rect, triggered)
+        let popup_open = egui::Popup::is_any_open(&ctx);
+        (rect, triggered, popup_open)
     }
 
     /// 用无头 egui 把指针移到卡片上的指定位置，返回 `render_row` 报告的
@@ -6094,6 +6894,7 @@ mod tests {
                                     ui,
                                     &palette,
                                     entry,
+                                    &[],
                                     0,
                                     false,
                                     &formatter,
@@ -6138,6 +6939,7 @@ mod tests {
             preview: Some(text),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(1),
             char_count: Some(char_count),
@@ -6159,6 +6961,7 @@ mod tests {
             preview: Some(text),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(1),
             char_count: Some(char_count),
@@ -6179,6 +6982,7 @@ mod tests {
             preview: Some("line 1 indented line 2 line 3".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(3),
             char_count: Some(text.chars().count()),
@@ -6198,6 +7002,7 @@ mod tests {
             preview: Some("[Image]".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: None,
             char_count: None,
@@ -6290,6 +7095,7 @@ mod tests {
             preview: Some("C:/a.txt C:/b.txt".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(2),
             char_count: Some(17),
@@ -6356,6 +7162,7 @@ mod tests {
                                     ui,
                                     &palette,
                                     &entry,
+                                    &[],
                                     0,
                                     false,
                                     &formatter,
@@ -6453,10 +7260,11 @@ mod tests {
         let mut paste = 0;
         let mut favorite = 0;
         let mut edit = 0;
+        let mut group_menu = 0;
         let mut delete = 0;
         for row in 0..rows {
             for col in 0..cols {
-                let (_, actions) = click_row(&entry, move |r| {
+                let (_, actions, popup_open) = click_row_detailed(&entry, &[], move |r| {
                     let x = r.left() + (col as f32 + 0.5) * r.width() / cols as f32;
                     let y = r.top() + (row as f32 + 0.5) * r.height() / rows as f32;
                     pos2(x, y)
@@ -6478,6 +7286,9 @@ mod tests {
                         assert_eq!(*id, 3);
                         delete += 1;
                     }
+                    [] if popup_open => {
+                        group_menu += 1;
+                    }
                     other => panic!(
                         "卡片 ({col}, {row}) 点击结果异常（应为回贴或按钮自身操作，且不叠加回贴）: {other:?}"
                     ),
@@ -6490,8 +7301,8 @@ mod tests {
             cols * rows
         );
         assert!(
-            favorite > 0 && edit > 0 && delete > 0,
-            "网格扫描应覆盖收藏/编辑/删除按钮：favorite={favorite}, edit={edit}, delete={delete}"
+            favorite > 0 && edit > 0 && group_menu > 0 && delete > 0,
+            "网格扫描应覆盖收藏/编辑/分组/删除按钮：favorite={favorite}, edit={edit}, group_menu={group_menu}, delete={delete}"
         );
     }
 
@@ -6669,6 +7480,9 @@ mod tests {
             restore_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             db_open_error: None,
             list: super::ListState::new(),
+            groups: Vec::new(),
+            group_inline_mode: None,
+            group_busy: false,
             query: String::new(),
             debounce: super::QueryDebounce::new(super::DEFAULT_DEBOUNCE),
             ime_composing: false,
@@ -8373,6 +9187,7 @@ mod tests {
             preview: Some("report.pdf".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(1),
             char_count: Some(30),
@@ -8394,6 +9209,7 @@ mod tests {
             preview: Some("report.pdf 等 2 项".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(2),
             char_count: Some(26),
@@ -8857,6 +9673,7 @@ mod tests {
             preview: None,
             thumbnail_path: Some("thumb_10.png".to_owned()),
             is_favorite: false,
+            group_id: None,
             note: Some("diagram".to_owned()),
             line_count: None,
             char_count: None,
@@ -8873,6 +9690,7 @@ mod tests {
             preview: Some("report.pdf 等 3 项".to_owned()),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(3),
             char_count: Some(40),
@@ -9329,6 +10147,7 @@ mod tests {
                                     ui,
                                     &palette,
                                     entry,
+                                    &[],
                                     0,
                                     false,
                                     &formatter,
@@ -9414,6 +10233,300 @@ mod tests {
         assert!(
             !actions.contains(&RowAction::StartDrag(99)),
             "在行内操作按钮上按住拖动不应启动卡片拖拽，实际动作: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_from_group_action_button_does_not_start_card_drag() {
+        let entry = short_text_entry(100);
+        // 先在顶行扫描定位「分组」按钮坐标（点击后仅打开分组弹出菜单，不触发其他行内动作）。
+        let mut group_btn_offset = None;
+        for step in 1..40 {
+            let x_ratio = step as f32 / 40.0;
+            let (_, actions, popup_open) = click_row_detailed(&entry, &[], move |rect| {
+                pos2(rect.left() + rect.width() * x_ratio, rect.top() + 16.0)
+            });
+            if actions.is_empty() && popup_open {
+                group_btn_offset = Some(x_ratio);
+                break;
+            }
+        }
+        let x_ratio = group_btn_offset.expect("应在卡片顶部找到「分组」按钮");
+        let actions = drag_row(
+            &entry,
+            |rect| pos2(rect.left() + rect.width() * x_ratio, rect.top() + 16.0),
+            Vec2::new(16.0, 0.0),
+        );
+        assert!(
+            !actions.contains(&RowAction::StartDrag(100)),
+            "在「分组」按钮上按住拖动不应启动卡片拖拽，实际动作: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_n_opens_inline_group_create_and_respects_guards() {
+        let ctrl = egui::Modifiers::COMMAND;
+        let dispatch_key =
+            |app: &mut super::PyClipApp, key: egui::Key, modifiers: egui::Modifiers| {
+                let ctx = egui::Context::default();
+                let raw = egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(raw, |ui| {
+                    app.handle_input(ui.ctx());
+                });
+                output.drop_without_applying_deltas();
+            };
+
+        // 1. IME 组合中、录制热键中、设置面板打开时，Ctrl+N 不应打开内联新建分组。
+        for setup in [
+            |a: &mut super::PyClipApp| a.ime_composing = true,
+            |a: &mut super::PyClipApp| a.recording_hotkey = true,
+            |a: &mut super::PyClipApp| a.settings_open = true,
+        ] {
+            let mut app = test_app(None);
+            setup(&mut app);
+            dispatch_key(&mut app, egui::Key::N, ctrl);
+            assert!(
+                app.group_inline_mode.is_none(),
+                "处于受保护状态时 Ctrl+N 不应打开内联新建分组"
+            );
+        }
+
+        // 2. 正常状态下 Ctrl+N 打开内联新建分组，阻止失焦自动隐藏，按 Esc 关闭内联条。
+        let mut app = test_app(None);
+        assert!(app.can_auto_hide());
+        dispatch_key(&mut app, egui::Key::N, ctrl);
+        assert!(matches!(
+            app.group_inline_mode,
+            Some(super::GroupInlineMode::Create { .. })
+        ));
+        assert!(!app.can_auto_hide(), "打开内联分组条时不应触发失焦自动隐藏");
+
+        dispatch_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.group_inline_mode.is_none());
+        assert!(app.can_auto_hide());
+    }
+
+    #[test]
+    fn group_inline_bar_renders_and_handles_crud_events() {
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let ctx = egui::Context::default();
+        let mut app = test_app(None);
+
+        // 塞入足够多分组，验证横向滚动条在 420px 宽度下可正常无头渲染。
+        let many_groups: Vec<pyclip_core::ClipGroup> = (1..=12)
+            .map(|i| pyclip_core::ClipGroup {
+                id: i,
+                name: format!("分组项目-{i}"),
+                sort_order: i,
+                created_at: "2026-12-28 08:00:00".to_owned(),
+            })
+            .collect();
+        app.handle_event(
+            &ctx,
+            super::AppEvent::GroupsLoaded {
+                result: Ok(many_groups.clone()),
+            },
+        );
+        assert_eq!(app.groups.len(), 12);
+
+        let modes = vec![
+            None,
+            Some(super::GroupInlineMode::Create {
+                name: "工作模板".to_owned(),
+                error: None,
+                pending_focus: true,
+            }),
+            Some(super::GroupInlineMode::Rename {
+                id: 1,
+                name: "工作常用".to_owned(),
+                error: None,
+                pending_focus: true,
+            }),
+            Some(super::GroupInlineMode::DeleteConfirm {
+                id: 1,
+                name: "分组项目-1".to_owned(),
+            }),
+        ];
+        for mode in modes {
+            app.group_inline_mode = mode;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(super::WINDOW_WIDTH, 800.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_group_bar(ui, &palette);
+                });
+            });
+            output.drop_without_applying_deltas();
+        }
+
+        // 1. 在「全部」视图中删除分组 3：保留条目，仅清空其 group_id。
+        let mut grouped = short_text_entry(101);
+        grouped.group_id = Some(3);
+        app.list.entries = vec![grouped];
+        app.list.filter = crate::list::Filter::All;
+        app.handle_event(
+            &ctx,
+            super::AppEvent::GroupDeleted {
+                id: 3,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(app.list.filter, crate::list::Filter::All);
+        assert!(app.groups.iter().all(|g| g.id != 3));
+        assert_eq!(app.list.entries[0].group_id, None);
+
+        // 2. 删除当前正在查看的分组 2：应切回「全部」并重置分页状态。
+        let mut grouped2 = short_text_entry(102);
+        grouped2.group_id = Some(2);
+        app.list.entries = vec![grouped2];
+        app.list.filter = crate::list::Filter::Group(2);
+        app.handle_event(
+            &ctx,
+            super::AppEvent::GroupDeleted {
+                id: 2,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(app.list.filter, crate::list::Filter::All);
+        assert!(app.groups.iter().all(|g| g.id != 2));
+    }
+
+    #[test]
+    fn clip_editor_group_assignment_dirty_tracking_and_save_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("editor_groups.db");
+        let db = pyclip_core::Db::open(&db_path).unwrap();
+        let entry_id = db
+            .add_entry(
+                "TEXT",
+                "snippet for group",
+                "hash_snippet_for_group",
+                Some("snippet for group"),
+                None,
+            )
+            .unwrap();
+        let group = db.create_group("Snippets").unwrap();
+        drop(db);
+
+        let ctx = egui::Context::default();
+        let session = super::DbSession::open(&db_path, &ctx).unwrap();
+        let mut app = test_app(Some(session));
+        app.groups = vec![group.clone()];
+        let mut summary = short_text_entry(entry_id);
+        summary.preview = Some("snippet for group".to_owned());
+        app.list.entries = vec![summary];
+
+        app.open_editor(entry_id, super::EditorFocusTarget::Content);
+        {
+            let editor = app.editor.as_mut().unwrap();
+            assert_eq!(editor.group_id, None);
+            assert!(!editor.is_dirty());
+            editor.group_id = Some(group.id);
+            assert!(
+                editor.is_dirty(),
+                "仅修改所属分组也应将编辑器标记为有未保存更改"
+            );
+        }
+
+        app.submit_editor_save(false);
+
+        // 轮询后台事件直到保存完成。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.editor.is_some() && Instant::now() < deadline {
+            app.poll_events(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.editor.is_none(), "保存成功后编辑器应关闭");
+
+        let db = pyclip_core::Db::open(&db_path).unwrap();
+        let reloaded = db.get_by_id(entry_id).unwrap().unwrap();
+        assert_eq!(reloaded.group_id, Some(group.id));
+    }
+
+    #[test]
+    fn grouped_row_renders_badge_and_preserves_fixed_row_height() {
+        let group = pyclip_core::ClipGroup {
+            id: 5,
+            name: "开发常用".to_owned(),
+            sort_order: 1,
+            created_at: "2026-12-28 08:00:00".to_owned(),
+        };
+        let mut entry = short_text_entry(55);
+        entry.group_id = Some(5);
+        entry.note = Some("API token template".to_owned());
+        let (rect, actions, popup_open) = click_row_detailed(&entry, &[group], |r| {
+            pos2(r.left() + 24.0, r.bottom() - 16.0)
+        });
+        assert!((rect.height() - ROW_HEIGHT).abs() < 0.01);
+        assert!(!popup_open);
+        assert_eq!(actions, vec![RowAction::Paste(55)]);
+    }
+
+    #[test]
+    fn custom_group_view_preserves_keyboard_shortcuts() {
+        let mut app = test_app(None);
+        let mut a = short_text_entry(10);
+        a.group_id = Some(7);
+        let mut b = short_text_entry(11);
+        b.group_id = Some(7);
+        app.list.filter = crate::list::Filter::Group(7);
+        app.list.entries = vec![a, b];
+        app.list.select_index(0);
+
+        let ctx = egui::Context::default();
+        let send = |app: &mut super::PyClipApp, key: egui::Key, modifiers: egui::Modifiers| {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                app.handle_input(ui.ctx());
+            });
+            output.drop_without_applying_deltas();
+        };
+
+        // ArrowDown -> 选中第 2 项 (id=11)
+        send(&mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(app.list.selected_id(), Some(11));
+
+        // Enter -> 自动粘贴选中项 (id=11)
+        send(&mut app, egui::Key::Enter, egui::Modifiers::NONE);
+        // Ctrl+1 -> 选中并粘贴第 1 项 (id=10)
+        send(&mut app, egui::Key::Num1, egui::Modifiers::COMMAND);
+        // F2 -> 打开编辑当前选中项 (id=10)
+        send(&mut app, egui::Key::F2, egui::Modifiers::NONE);
+        // 关闭编辑器后再测 Delete (id=10)
+        app.editor = None;
+        send(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+
+        assert_eq!(
+            app.dispatched_row_actions,
+            vec![
+                RowAction::PasteAuto(11),
+                RowAction::PasteAuto(10),
+                RowAction::Edit(10),
+                RowAction::Delete(10),
+            ]
         );
     }
 
