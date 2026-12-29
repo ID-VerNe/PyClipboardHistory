@@ -39,6 +39,8 @@ pub struct TextCapture {
     pub content: String,
     /// 该记录当前的收藏状态（重复内容可能早已被收藏）。
     pub is_favorite: bool,
+    /// 该记录当前所属的自定义分组 id（重复内容可能早已归属某分组）。
+    pub group_id: Option<i64>,
     /// 是否携带任意富文本格式（HTML 或 RTF）。
     pub has_rich_text: bool,
     /// 是否携带 `HTML Format` 富文本负载。
@@ -565,6 +567,7 @@ fn persist_text(
                 content_len: text.chars().count(),
                 content: text.to_string(),
                 is_favorite: entry.is_favorite,
+                group_id: entry.group_id,
                 has_rich_text: entry.has_rich_text,
                 has_html: entry.has_html,
                 has_rtf: entry.has_rtf,
@@ -647,6 +650,7 @@ fn persist_files(
                 content: content.to_string(),
                 paths,
                 is_favorite: entry.is_favorite,
+                group_id: entry.group_id,
             })
         }
         Ok((_id, None, db_path, pruned_images)) => {

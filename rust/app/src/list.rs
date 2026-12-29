@@ -24,10 +24,11 @@ pub enum Filter {
     Image,
     Files,
     Favorites,
+    Group(i64),
 }
 
 impl Filter {
-    /// 按界面顺序排列的全部筛选。
+    /// 按界面顺序排列的全部固定筛选。
     pub const ALL: [Filter; 5] = [
         Filter::All,
         Filter::Text,
@@ -44,6 +45,7 @@ impl Filter {
             Filter::Image => "图片",
             Filter::Files => "文件",
             Filter::Favorites => "收藏",
+            Filter::Group(_) => "分组",
         }
     }
 
@@ -55,6 +57,15 @@ impl Filter {
             Filter::Image => HistoryFilter::Image,
             Filter::Files => HistoryFilter::Files,
             Filter::Favorites => HistoryFilter::Favorites,
+            Filter::Group(id) => HistoryFilter::Group(id),
+        }
+    }
+
+    /// 若当前为自定义分组筛选则返回分组 id。
+    pub fn group_id(self) -> Option<i64> {
+        match self {
+            Filter::Group(id) => Some(id),
+            _ => None,
         }
     }
 }
@@ -76,6 +87,8 @@ pub enum RowAction {
     Edit(i64),
     /// 编辑条目备注（Shift+F2）。
     EditNote(i64),
+    /// 设置或取消条目的自定义分组归属。
+    SetGroup(i64, Option<i64>),
     /// 删除记录。
     Delete(i64),
 }
@@ -332,6 +345,35 @@ impl ListState {
         }
     }
 
+    /// 本地更新条目的分组归属；若当前正在查看某个自定义分组且条目不再属于该分组，立即移出列表。
+    pub fn set_entry_group(&mut self, id: i64, group_id: Option<i64>) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.group_id = group_id;
+        }
+        if let Some(active_group) = self.filter.group_id() {
+            if group_id != Some(active_group) {
+                let removed_index = self.entries.iter().position(|entry| entry.id == id);
+                self.entries.retain(|entry| entry.id != id);
+                self.adjust_selection_after_removal(removed_index);
+            }
+        }
+    }
+
+    /// 删除某个分组后，清空已加载条目上对应的 `group_id`；若正在查看该分组则回退到 `Filter::All`。
+    pub fn clear_group(&mut self, group_id: i64) -> bool {
+        for entry in &mut self.entries {
+            if entry.group_id == Some(group_id) {
+                entry.group_id = None;
+            }
+        }
+        if self.filter == Filter::Group(group_id) {
+            self.filter = Filter::All;
+            true
+        } else {
+            false
+        }
+    }
+
     /// 本地移除一条记录。
     pub fn remove_entry(&mut self, id: i64) {
         let removed_index = self.entries.iter().position(|entry| entry.id == id);
@@ -368,13 +410,14 @@ impl ListState {
 
     /// 处理一次捕获（文本、图片或文件）；匹配当前筛选/搜索时增量插到顶部并返回 `true`。
     pub fn on_capture(&mut self, event: &CaptureEvent) -> bool {
-        let (data_type, content, preview, thumbnail, is_favorite) = match event {
+        let (data_type, content, preview, thumbnail, is_favorite, group_id) = match event {
             CaptureEvent::Text(capture) => (
                 "TEXT",
                 capture.content.as_str(),
                 capture.preview.as_str(),
                 None,
                 capture.is_favorite,
+                capture.group_id,
             ),
             CaptureEvent::Image(capture) => (
                 "IMAGE",
@@ -382,6 +425,7 @@ impl ListState {
                 capture.preview.as_str(),
                 capture.thumbnail_path.clone(),
                 capture.is_favorite,
+                capture.group_id,
             ),
             CaptureEvent::Files(capture) => (
                 "FILES",
@@ -389,6 +433,7 @@ impl ListState {
                 capture.preview.as_str(),
                 None,
                 capture.is_favorite,
+                capture.group_id,
             ),
         };
         if !capture_matches(
@@ -398,6 +443,7 @@ impl ListState {
             content,
             preview,
             is_favorite,
+            group_id,
         ) {
             return false;
         }
@@ -458,6 +504,7 @@ impl ListState {
             preview: Some(preview.to_owned()),
             thumbnail_path: thumbnail,
             is_favorite,
+            group_id,
             note: existing_note,
             line_count,
             char_count,
@@ -483,6 +530,7 @@ pub fn capture_matches(
     content: &str,
     preview: &str,
     is_favorite: bool,
+    group_id: Option<i64>,
 ) -> bool {
     let type_matches = match filter {
         Filter::All => true,
@@ -490,6 +538,7 @@ pub fn capture_matches(
         Filter::Image => data_type == "IMAGE",
         Filter::Files => data_type == "FILES",
         Filter::Favorites => is_favorite,
+        Filter::Group(active_group) => group_id == Some(active_group),
     };
     if !type_matches {
         return false;
@@ -544,6 +593,7 @@ mod tests {
             preview: Some(preview),
             thumbnail_path: None,
             is_favorite: false,
+            group_id: None,
             note: None,
             line_count: Some(1),
             char_count: Some(char_count),
@@ -563,6 +613,7 @@ mod tests {
             content_len: text.chars().count(),
             content: text.to_owned(),
             is_favorite: favorite,
+            group_id: None,
             has_rich_text: false,
             has_html: false,
             has_rtf: false,
@@ -579,6 +630,7 @@ mod tests {
             width: 10,
             height: 10,
             is_favorite: favorite,
+            group_id: None,
             duplicate: false,
         })
     }
@@ -594,6 +646,7 @@ mod tests {
             content,
             paths: owned,
             is_favorite: favorite,
+            group_id: None,
         })
     }
 
@@ -608,6 +661,9 @@ mod tests {
         assert_eq!(Filter::Image.history_filter(), HistoryFilter::Image);
         assert_eq!(Filter::Files.history_filter(), HistoryFilter::Files);
         assert_eq!(Filter::Favorites.history_filter(), HistoryFilter::Favorites);
+        assert_eq!(Filter::Group(42).history_filter(), HistoryFilter::Group(42));
+        assert_eq!(Filter::Group(42).group_id(), Some(42));
+        assert_eq!(Filter::All.group_id(), None);
     }
 
     #[test]
@@ -688,7 +744,8 @@ mod tests {
             "TEXT",
             "Hello 世界",
             "Hello 世界",
-            false
+            false,
+            None
         ));
         assert!(capture_matches(
             Filter::Text,
@@ -696,7 +753,8 @@ mod tests {
             "TEXT",
             "Hello 世界",
             "Hello 世界",
-            false
+            false,
+            None
         ));
         assert!(!capture_matches(
             Filter::Image,
@@ -704,7 +762,8 @@ mod tests {
             "TEXT",
             "Hello 世界",
             "Hello 世界",
-            false
+            false,
+            None
         ));
         assert!(!capture_matches(
             Filter::Favorites,
@@ -712,7 +771,8 @@ mod tests {
             "TEXT",
             "Hello 世界",
             "Hello 世界",
-            false
+            false,
+            None
         ));
         assert!(capture_matches(
             Filter::All,
@@ -720,7 +780,8 @@ mod tests {
             "TEXT",
             "Hello 世界",
             "Hello 世界",
-            false
+            false,
+            None
         ));
         assert!(capture_matches(
             Filter::All,
@@ -728,7 +789,8 @@ mod tests {
             "TEXT",
             "Hello 世界",
             "Hello 世界",
-            false
+            false,
+            None
         ));
         assert!(!capture_matches(
             Filter::All,
@@ -736,7 +798,8 @@ mod tests {
             "TEXT",
             "Hello 世界",
             "Hello 世界",
-            false
+            false,
+            None
         ));
 
         assert!(capture_matches(
@@ -745,7 +808,8 @@ mod tests {
             "IMAGE",
             "/img.png",
             "[Image]",
-            false
+            false,
+            None
         ));
         assert!(!capture_matches(
             Filter::Text,
@@ -753,7 +817,8 @@ mod tests {
             "IMAGE",
             "/img.png",
             "[Image]",
-            false
+            false,
+            None
         ));
         assert!(capture_matches(
             Filter::Favorites,
@@ -761,7 +826,8 @@ mod tests {
             "IMAGE",
             "/img.png",
             "[Image]",
-            true
+            true,
+            None
         ));
 
         assert!(capture_matches(
@@ -770,7 +836,8 @@ mod tests {
             "TEXT",
             "收藏过的文本",
             "收藏过的文本",
-            true
+            true,
+            None
         ));
     }
 
@@ -1168,5 +1235,63 @@ mod tests {
         assert!(state.on_capture(&text_capture(2, "edited content", false)));
         assert_eq!(state.entries[0].id, 2);
         assert_eq!(state.entries[0].note.as_deref(), Some("important label"));
+    }
+
+    #[test]
+    fn group_filter_resets_pagination_removes_unassigned_and_filters_captures() {
+        let mut state = ListState::new();
+        state.filter = Filter::Group(7);
+        let (gen1, filter, _) = state.begin_first();
+        assert_eq!(filter, HistoryFilter::Group(7));
+
+        let mut e1 = entry(1);
+        e1.group_id = Some(7);
+        let mut e2 = entry(2);
+        e2.group_id = Some(7);
+        state.apply_first(gen1, vec![e1, e2]);
+        state.has_more = true;
+        state.select_index(1);
+
+        // 实时新捕获（无分组）不应出现在自定义分组视图中。
+        assert!(!state.on_capture(&text_capture(3, "fresh ungrouped", false)));
+        assert_eq!(state.entries.len(), 2);
+
+        // 重复复制的条目若已属于当前分组，应置顶并保留 group_id。
+        let dup_in_group = CaptureEvent::Text(TextCapture {
+            id: 2,
+            timestamp: "2026-12-07 10:59:00".to_owned(),
+            preview: "preview-2".to_owned(),
+            content_len: 9,
+            content: "preview-2".to_owned(),
+            is_favorite: false,
+            group_id: Some(7),
+            has_rich_text: false,
+            has_html: false,
+            has_rtf: false,
+        });
+        assert!(state.on_capture(&dup_in_group));
+        assert_eq!(state.entries[0].id, 2);
+        assert_eq!(state.entries[0].group_id, Some(7));
+
+        // 在当前分组视图中取消条目归组，应立即从列表移除并收敛选中。
+        state.set_entry_group(2, None);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].id, 1);
+        assert_eq!(state.selected_id(), Some(1));
+
+        // 切换到另一个分组时，begin_first 重置分页代次与 has_more。
+        state.filter = Filter::Group(8);
+        let (gen2, next_filter, _) = state.begin_first();
+        assert_ne!(gen1, gen2);
+        assert_eq!(next_filter, HistoryFilter::Group(8));
+        assert!(!state.has_more);
+
+        // 删除当前正在查看的分组会回退到 Filter::All 并清空条目的 group_id。
+        let mut e8 = entry(8);
+        e8.group_id = Some(8);
+        state.apply_first(gen2, vec![e8]);
+        assert!(state.clear_group(8));
+        assert_eq!(state.filter, Filter::All);
+        assert_eq!(state.entries[0].group_id, None);
     }
 }

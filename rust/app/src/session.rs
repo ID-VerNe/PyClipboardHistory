@@ -14,9 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pyclip_core::{
-    CaptureEvent, ClearMode, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT, HistoryEntrySummary,
-    HistoryFilter, ImageStore, MIN_FUZZY_QUERY_CHARS, PrivacyConfig, PruneReport, RetentionPolicy,
-    StorageStats, run_one_shot_cleanup, score_fuzzy_candidates,
+    CaptureEvent, ClearMode, ClipGroup, ClipboardMonitor, Db, FUZZY_RESULT_LIMIT,
+    HistoryEntrySummary, HistoryFilter, ImageStore, MIN_FUZZY_QUERY_CHARS, PrivacyConfig,
+    PruneReport, RetentionPolicy, StorageStats, run_one_shot_cleanup, score_fuzzy_candidates,
 };
 
 use crate::list::PAGE_SIZE;
@@ -74,6 +74,26 @@ pub enum DbRequest {
     FetchHoverContent {
         id: i64,
     },
+    /// 读取全部自定义分组。
+    LoadGroups,
+    /// 新建自定义分组。
+    CreateGroup {
+        name: String,
+    },
+    /// 重命名自定义分组。
+    RenameGroup {
+        id: i64,
+        name: String,
+    },
+    /// 删除自定义分组（保留组内条目，仅置空 `group_id`）。
+    DeleteGroup {
+        id: i64,
+    },
+    /// 设置或清空单条记录的自定义分组归属。
+    SetEntryGroup {
+        id: i64,
+        group_id: Option<i64>,
+    },
 }
 
 /// 查询线程 / 监听线程发回 UI 的事件。
@@ -119,6 +139,24 @@ pub enum AppEvent {
     HoverContentLoaded {
         id: i64,
         result: Result<Option<String>, String>,
+    },
+    GroupsLoaded {
+        result: Result<Vec<ClipGroup>, String>,
+    },
+    GroupCreated {
+        result: Result<ClipGroup, String>,
+    },
+    GroupRenamed {
+        id: i64,
+        result: Result<ClipGroup, String>,
+    },
+    GroupDeleted {
+        id: i64,
+        result: Result<(), String>,
+    },
+    EntryGroupUpdated {
+        id: i64,
+        result: Result<HistoryEntrySummary, String>,
     },
     Captured(CaptureEvent),
 }
@@ -546,6 +584,41 @@ fn handle_request(db: &Arc<Mutex<Db>>, images: &ImageStore, request: DbRequest) 
             AppEvent::HoverContentLoaded {
                 id,
                 result: guard.get_entry_content(id).map_err(|err| err.to_string()),
+            }
+        }
+        DbRequest::LoadGroups => {
+            let guard = lock_db(db);
+            AppEvent::GroupsLoaded {
+                result: guard.list_groups().map_err(|err| err.to_string()),
+            }
+        }
+        DbRequest::CreateGroup { name } => {
+            let guard = lock_db(db);
+            AppEvent::GroupCreated {
+                result: guard.create_group(&name).map_err(|err| err.to_string()),
+            }
+        }
+        DbRequest::RenameGroup { id, name } => {
+            let guard = lock_db(db);
+            AppEvent::GroupRenamed {
+                id,
+                result: guard.rename_group(id, &name).map_err(|err| err.to_string()),
+            }
+        }
+        DbRequest::DeleteGroup { id } => {
+            let guard = lock_db(db);
+            AppEvent::GroupDeleted {
+                id,
+                result: guard.delete_group(id).map_err(|err| err.to_string()),
+            }
+        }
+        DbRequest::SetEntryGroup { id, group_id } => {
+            let guard = lock_db(db);
+            AppEvent::EntryGroupUpdated {
+                id,
+                result: guard
+                    .set_entry_group(id, group_id)
+                    .map_err(|err| err.to_string()),
             }
         }
     }
@@ -1117,5 +1190,105 @@ mod tests {
         assert!(!session.privacy_config().filter_privacy_formats);
         assert!(session.privacy_config().is_process_excluded("Vault.exe"));
         session.shutdown();
+    }
+
+    #[test]
+    fn group_crud_membership_and_fuzzy_requests_round_trip() {
+        let (_dir, db, images) = temp_db();
+        let id_in_group = seed(&db, "welcome sql template", "h-sql");
+        let id_outside = seed(&db, "welcome ungrouped text", "h-out");
+
+        let created = handle_request(
+            &db,
+            &images,
+            DbRequest::CreateGroup {
+                name: "Work SQL".to_owned(),
+            },
+        );
+        let group = match created {
+            AppEvent::GroupCreated { result } => result.expect("创建分组应成功"),
+            other => panic!("期望 GroupCreated，实际 {other:?}"),
+        };
+        assert_eq!(group.name, "Work SQL");
+
+        let renamed = handle_request(
+            &db,
+            &images,
+            DbRequest::RenameGroup {
+                id: group.id,
+                name: "SQL 模板".to_owned(),
+            },
+        );
+        match renamed {
+            AppEvent::GroupRenamed { id, result } => {
+                assert_eq!(id, group.id);
+                assert_eq!(result.expect("重命名应成功").name, "SQL 模板");
+            }
+            other => panic!("期望 GroupRenamed，实际 {other:?}"),
+        }
+
+        let loaded = handle_request(&db, &images, DbRequest::LoadGroups);
+        match loaded {
+            AppEvent::GroupsLoaded { result } => {
+                let groups = result.expect("加载分组应成功");
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].name, "SQL 模板");
+            }
+            other => panic!("期望 GroupsLoaded，实际 {other:?}"),
+        }
+
+        let assigned = handle_request(
+            &db,
+            &images,
+            DbRequest::SetEntryGroup {
+                id: id_in_group,
+                group_id: Some(group.id),
+            },
+        );
+        match assigned {
+            AppEvent::EntryGroupUpdated { id, result } => {
+                assert_eq!(id, id_in_group);
+                assert_eq!(result.expect("归组应成功").group_id, Some(group.id));
+            }
+            other => panic!("期望 EntryGroupUpdated，实际 {other:?}"),
+        }
+
+        let fuzzy = handle_request(
+            &db,
+            &images,
+            DbRequest::FuzzyFallback {
+                generation: 9,
+                filter: HistoryFilter::Group(group.id),
+                query: "welocme".to_owned(),
+            },
+        );
+        match fuzzy {
+            AppEvent::FuzzyResults { generation, result } => {
+                assert_eq!(generation, 9);
+                let entries = result.expect("分组模糊查询应成功");
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].id, id_in_group);
+                assert_ne!(entries[0].id, id_outside);
+            }
+            other => panic!("期望 FuzzyResults，实际 {other:?}"),
+        }
+
+        let deleted = handle_request(&db, &images, DbRequest::DeleteGroup { id: group.id });
+        match deleted {
+            AppEvent::GroupDeleted { id, result } => {
+                assert_eq!(id, group.id);
+                result.expect("删除分组应成功");
+            }
+            other => panic!("期望 GroupDeleted，实际 {other:?}"),
+        }
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .get_by_id(id_in_group)
+                .unwrap()
+                .unwrap()
+                .group_id,
+            None
+        );
     }
 }

@@ -30,4 +30,16 @@ pub enum DbError {
     /// 编辑后的内容与已有历史记录重复，必须拒绝保存以保持去重一致。
     #[error("内容与已有历史记录重复")]
     DuplicateContent,
+
+    /// 分组名称不能为空或仅包含空白字符。
+    #[error("分组名称不能为空")]
+    EmptyGroupName,
+
+    /// 分组名称与已有分组重复（忽略大小写）。
+    #[error("分组名称已存在")]
+    DuplicateGroupName,
+
+    /// 目标分组不存在。
+    #[error("未找到编号为 {0} 的分组")]
+    GroupNotFound(i64),
 }
