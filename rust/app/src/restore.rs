@@ -124,7 +124,7 @@ impl RestoreBackend for LiveRestoreBackend {
 }
 
 /// 在限定超时预算内执行路径存在性检查；超时后回退为全部路径（交由粘贴目标判定）。
-fn check_paths_with_timeout<F>(
+pub(crate) fn check_paths_with_timeout<F>(
     paths: &[String],
     timeout: Duration,
     partition: F,
