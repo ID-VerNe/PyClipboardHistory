@@ -45,7 +45,7 @@ const ACTIVATOR_MESSAGE: u32 = WM_APP + 1;
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Windows 开机自启注册表值名。
 const AUTOSTART_VALUE_W: PCWSTR = w!("PyClipboardHistory");
-/// 安装器注册的计划任务名（与 `installer/autostart.ps1` 保持一致）。
+/// 旧版管理员安装器注册的计划任务名（保留用于升级迁移与清理）。
 const AUTOSTART_TASK_NAME: &str = "PyClipboardHistory";
 /// 计划任务在注册表中的树节点（用于无管理员权限判定任务是否存在）。
 const AUTOSTART_TASK_KEY: PCWSTR = w!(
@@ -452,7 +452,7 @@ fn write_run_value(enabled: bool, exe_path: &Path) -> Result<(), String> {
     }
 }
 
-/// 查询安装器注册的计划任务 `PyClipboardHistory` 是否存在。
+/// 查询旧版安装器注册的计划任务 `PyClipboardHistory` 是否存在。
 ///
 /// 直接读取任务计划程序的注册表树，避免 `schtasks /Query` 把「查询失败」误判为「任务不存在」。
 fn autostart_task_exists() -> Result<bool, String> {
@@ -508,15 +508,29 @@ pub fn autostart_state(exe_path: &Path) -> Result<AutostartState, String> {
     })
 }
 
-/// 开关开机自启：开启时写入 Run 项；关闭时同时清理 Run 项与计划任务并复核结果。
+/// 开关开机自启：开启时写入 Run 项（并尽力移除旧版计划任务）；关闭时同时清理 Run 项与旧版计划任务并复核结果。
 pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<AutostartState, String> {
     if enabled {
         write_run_value(true, exe_path)?;
+        if autostart_task_exists()? {
+            match delete_autostart_task() {
+                Ok(()) => {
+                    println!(
+                        "[autostart] 已移除旧版提权计划任务 {AUTOSTART_TASK_NAME} 并切换为用户级自启"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[autostart] 已写入用户级自启项，但未能移除旧版计划任务 {AUTOSTART_TASK_NAME}: {err}"
+                    );
+                }
+            }
+        }
         return autostart_state(exe_path);
     }
 
     write_run_value(false, exe_path)?;
-    // 关闭必须让两种机制都失效；计划任务删除失败要明确报错而不是静默成功。
+    // 关闭必须让两种机制都失效；旧版计划任务删除失败要明确报错而不是静默成功。
     if autostart_task_exists()? {
         delete_autostart_task()?;
     }
@@ -528,12 +542,32 @@ pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<AutostartState, S
     autostart_state(exe_path)
 }
 
-/// 启动时校验开机自启：Run 项指向已移动的便携版 exe 时自动更新路径。
+/// 启动时校验开机自启：Run 项指向已移动的便携版 exe 时自动更新路径；
+/// 若检测到旧版提权计划任务 `PyClipboardHistory`，则补齐用户级 Run 项并尽力移除旧任务。
 pub fn reconcile_autostart(exe_path: &Path) -> Result<bool, String> {
     let current = read_run_command()?;
-    if !should_reconcile_autostart(current.as_deref(), exe_path) {
-        return Ok(false);
+    let mut updated = false;
+    if should_reconcile_autostart(current.as_deref(), exe_path) {
+        write_run_value(true, exe_path)?;
+        updated = true;
     }
-    write_run_value(true, exe_path)?;
-    Ok(true)
+    if autostart_task_exists()? {
+        if !updated && !autostart_value_matches(current.as_deref(), exe_path) {
+            write_run_value(true, exe_path)?;
+            updated = true;
+        }
+        match delete_autostart_task() {
+            Ok(()) => {
+                println!(
+                    "[autostart] 已将旧版提权计划任务 {AUTOSTART_TASK_NAME} 迁移为用户级注册表自启"
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[autostart] 检测到旧版计划任务 {AUTOSTART_TASK_NAME} 但当前权限无法自动删除（可在「任务计划程序」中手动删除，或以管理员身份运行后在设置中关闭自启）: {err}"
+                );
+            }
+        }
+    }
+    Ok(updated)
 }

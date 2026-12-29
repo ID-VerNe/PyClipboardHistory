@@ -223,7 +223,11 @@ enum UpdateBannerAction {
     ResetIdle,
     RetryCheck,
     OpenReleasePage(String),
-    Install { installer: PathBuf, version: String },
+    Install {
+        installer: PathBuf,
+        version: String,
+        expected_sha256: Option<String>,
+    },
 }
 
 /// 分级批量清空的界面档位。
@@ -2461,6 +2465,7 @@ impl PyClipApp {
                                         action = Some(UpdateBannerAction::Install {
                                             installer: installer.clone(),
                                             version: info.version.clone(),
+                                            expected_sha256: info.sha256.clone(),
                                         });
                                     }
                                     if update_banner_button(ui, palette, "稍后", false).clicked()
@@ -2518,8 +2523,16 @@ impl PyClipApp {
                     self.set_notice(format!("打开发布页失败：{err}"));
                 }
             }
-            Some(UpdateBannerAction::Install { installer, version }) => {
-                match updater::launch_installer(&installer) {
+            Some(UpdateBannerAction::Install {
+                installer,
+                version,
+                expected_sha256,
+            }) => {
+                let launch_result = match expected_sha256.as_deref() {
+                    Some(expected_sha256) => updater::launch_installer(&installer, expected_sha256),
+                    None => Err("更新清单缺少 SHA-256 校验值".to_owned()),
+                };
+                match launch_result {
                     Ok(()) => {
                         println!(
                             "[update] 已启动更新安装器（新版本 v{version}），准备退出当前进程"
