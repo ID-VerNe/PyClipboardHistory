@@ -1,7 +1,9 @@
-//! 剪贴板监听。
+//! 剪贴板监听与写回。
 //!
 //! 与 Electron 版 `checkClipboard` 对齐：轮询读取 → 内存快路径 → 哈希入库去重。
 //! 捕获内容统一为 [`CaptureEvent`]，Windows 下按 `CF_HDROP` 文件 > 图片 > 文本顺序捕获；
+//! 捕获文本时同步读取可选的 `HTML Format` / `Rich Text Format` 富文本负载（单格式上限
+//! [`MAX_RICH_FORMAT_BYTES`]，超限时平滑回退纯文本），并支持原子富文本与 `CF_HDROP` 写回；
 //! 图片编码在独立工作线程完成，绝不阻塞轮询线程。
 
 mod files;
