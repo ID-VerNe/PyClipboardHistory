@@ -1,7 +1,8 @@
 //! PyClipboardHistory 的核心库。
 //!
 //! 本 crate 是纯 Rust 实现（不使用 Tauri / WebView）的核心逻辑层，
-//! 承载 SQLite/FTS5 存储与保留策略（`db`）、剪贴板监听与隐私/文件处理（`clipboard`）、
+//! 承载 SQLite/FTS5 存储、轻量摘要投影、自定义分组与保留策略（`db`）、
+//! 剪贴板监听与隐私/文件/富文本（HTML/RTF）处理（`clipboard`）、
 //! 图片/缩略图管线（`image`）及拼音/模糊搜索（`search`）等模块；
 //! GUI 外壳由 `pyclip-app` 负责，便于核心逻辑独立测试与复用。
 

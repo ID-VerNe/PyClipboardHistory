@@ -1,7 +1,9 @@
-//! Windows 剪贴板读取器：序号变更检测 + 隐私格式过滤 + arboard 读取内容。
+//! Windows 剪贴板读取器与写回实现：序号变更检测 + 隐私/来源进程过滤 +
+//! `CF_HDROP` 文件 / 图片 / 文本及 `HTML Format`、`Rich Text Format` 富文本捕获与写回。
 //!
 //! `GetClipboardSequenceNumber` 是廉价的系统调用，剪贴板内容每次变化序号都会递增；
-//! 只有序号变化时才打开剪贴板检查标准隐私格式，通过后再用 `arboard` 读取图片或文本。
+//! 只有序号变化时才打开剪贴板检查标准隐私格式与来源进程，通过后按文件 > 图片 > 文本
+//! （附带可选 HTML/RTF 负载）顺序读取内容。
 
 use std::sync::OnceLock;
 

@@ -1,9 +1,10 @@
-//! GUI 主界面：历史列表、搜索、筛选与核心交互。
+//! GUI 主界面：历史列表、搜索、筛选与自定义分组、悬停预览、应用内编辑、设置中心与核心交互。
 //!
-//! Step 5 首次接入真实数据库与剪贴板监听：
-//! - 查询在线程池外通过 `DbSession` 异步执行，UI 不阻塞；
+//! 架构要点：
+//! - 查询与写入在独立线程通过 `DbSession` 异步执行，UI 线程不阻塞；
+//! - `IMAGE` / `FILES` 回贴通过 `RestoreWorker` 异步执行，整卡拖出走原生 Win32 OLE `DoDragDrop`；
 //! - 剪贴板捕获通过 mpsc + `request_repaint` 增量刷新列表；
-//! - 列表使用 `ScrollArea::show_rows` 虚拟化，仅渲染可视行。
+//! - 列表使用 `ScrollArea::show_rows` 虚拟化，仅渲染可视行，并提供语义化 WCAG 2.2 AA / 高对比度配色与可见焦点环。
 
 use std::path::PathBuf;
 use std::sync::Arc;

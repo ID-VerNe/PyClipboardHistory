@@ -137,19 +137,19 @@ fn format_hotkey_token(token: &str) -> String {
 pub enum SystemEvent {
     /// 全局快捷键被按下。
     HotkeyPressed,
-    /// 托盘左键单击/双击，或菜单 Show。
+    /// 托盘左键单击/双击，或菜单「显示主窗口」。
     TrayActivate,
-    /// 托盘菜单 Clear History：唤起窗口并打开分级批量清空面板。
+    /// 托盘菜单「清空历史」：唤起窗口并打开分级批量清空面板。
     ClearHistory,
-    /// 托盘菜单 Settings：唤起窗口并打开内联保留策略与存储设置页。
+    /// 托盘菜单「设置…」：唤起窗口并打开内联保留策略与存储设置页。
     OpenSettings,
     /// 第二个实例请求唤起窗口。
     SecondInstance,
-    /// 托盘菜单暂停/恢复捕获切换。
+    /// 托盘菜单「暂停捕获」/「恢复捕获」切换。
     TogglePause,
-    /// 托盘菜单 Check for Updates：唤起窗口并手动检查更新。
+    /// 托盘菜单「检查更新」：唤起窗口并手动检查更新。
     CheckUpdates,
-    /// 托盘菜单 Quit。
+    /// 托盘菜单「退出」。
     Quit,
 }
 
