@@ -132,7 +132,7 @@ fn main() {
 
 /// 启动原生 GUI。
 fn run_gui(options: &Options) {
-    hide_orphan_console_window();
+    detach_orphan_console();
     if let Some(ms) = platform::process_age_ms() {
         println!("[startup] GUI 入口，进程启动后 {ms} ms");
     }
@@ -208,29 +208,50 @@ fn run_gui(options: &Options) {
     }
 }
 
-/// GUI 模式下隐藏随进程新建的孤立控制台窗口，避免它占用任务栏按钮。
+/// GUI 模式下释放随进程自动创建的孤立控制台，避免后台露出终端窗口。
 ///
-/// 从终端启动时控制台仍附着着 shell（进程数 > 1），保留终端窗口；双击或由
-/// 程序单独拉起时控制台只有本进程，隐藏其窗口即可移除多余的任务栏条目，
-/// 日志仍写入原来的标准输出句柄。
+/// 从终端启动时控制台仍附着着 shell（进程数 > 1），保留终端窗口；双击、开机自启
+/// 或安装器拉起时控制台只有本进程，直接 `FreeConsole` 分离，孤立的 conhost 窗口或
+/// Windows Terminal 标签页会随最后一个客户端分离而关闭。
+///
+/// 不能用 `GetConsoleWindow` + `ShowWindow(SW_HIDE)`：Windows 11 默认终端是
+/// Windows Terminal 时拿到的是不可见的伪控制台窗口，隐藏不了用户看到的终端窗口。
+/// 分离后把标准输出/错误改到 NUL，避免后续日志写入已分离的控制台。
 #[cfg(windows)]
-fn hide_orphan_console_window() {
-    use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+fn detach_orphan_console() {
+    use std::fs::OpenOptions;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        FreeConsole, GetConsoleProcessList, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
 
     unsafe {
         let mut pids = [0u32; 8];
-        if GetConsoleProcessList(&mut pids) == 1 {
-            let hwnd = GetConsoleWindow();
+        if GetConsoleProcessList(&mut pids) != 1 {
+            return;
+        }
+        if FreeConsole().is_err() {
+            // 极少数无法分离控制台的场景退回隐藏窗口，至少不把它留在任务栏。
+            let hwnd = windows::Win32::System::Console::GetConsoleWindow();
             if !hwnd.0.is_null() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            return;
+        }
+        if let Ok(nul) = OpenOptions::new().write(true).open("NUL") {
+            let handle = HANDLE(nul.as_raw_handle());
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+            std::mem::forget(nul);
         }
     }
 }
 
 #[cfg(not(windows))]
-fn hide_orphan_console_window() {}
+fn detach_orphan_console() {}
 
 /// 一次性拼音回填：为含中文且拼音列为 NULL 的 TEXT 行补齐搜索列并重建 FTS。
 ///
